@@ -244,7 +244,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         .map_err(|_| INTERNAL)?;
     let mut machines = query(
         &db,
-        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     for machine in &mut machines {
@@ -411,6 +411,18 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             req.prompt = format!("## Parent\n[Parent]({link})\n\n{}", req.prompt);
         }
     }
+    if let Some(effort) = req.effort.as_deref()
+        && !matches!(effort, "low" | "medium" | "high")
+        && !(req.agent == Agent::Codex && effort == "xhigh")
+    {
+        if req.agent!=Agent::Codex || !valid_model(effort) || !db.query_row(
+          "SELECT EXISTS(SELECT 1 FROM machines m,json_each(m.catalog) model,json_each(model.value,'$.supportedReasoningEfforts') level
+            WHERE m.name=?1 AND m.seen>=unixepoch()-15 AND level.value=?3
+            AND iif(?2 IS NULL,model.value->>'isDefault',model.value->>'id'=?2))",
+            params![req.machine,req.model,effort],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     if req
         .worktree
         .as_ref()
@@ -429,9 +441,6 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             } else {
                 !valid_model(model)
             }
-        })
-        || req.effort.as_deref().is_some_and(|e| {
-            !matches!(e, "low" | "medium" | "high") && !(req.agent == Agent::Codex && e == "xhigh")
         })
         || req
             .title
