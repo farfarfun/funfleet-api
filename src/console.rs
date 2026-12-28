@@ -209,7 +209,7 @@ impl Console {
             || !matches!(mode, "default" | "plan")
         {
             return Err(
-                "requires console credentials and an OpenCode session with mode default or plan"
+                "requires console credentials and a Claude or OpenCode session with mode default or plan"
                     .into(),
             );
         }

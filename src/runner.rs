@@ -287,6 +287,15 @@ async fn execute(
             cmd.arg("-");
         }
         Agent::Claude => {
+            if let Some(mode) = &task.claude_mode {
+                cmd.args([
+                    "--permission-mode",
+                    match mode {
+                        ClaudeMode::Default => "default",
+                        ClaudeMode::Plan => "plan",
+                    },
+                ]);
+            }
             let control = env::var("FUNFLEET_CLAUDE_CONTROL").as_deref() == Ok("1");
             if control || !task.files.is_empty() {
                 cmd.args(["--input-format", "stream-json"]);
@@ -479,6 +488,7 @@ async fn run_slot(
         quotas: agents.iter().any(Agent::supports_quotas)
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         opencode_modes: agents.contains(&Agent::Opencode),
+        claude_modes: agents.contains(&Agent::Claude),
         codex_fork: catalog.is_some(),
         pinned_fork: catalog.is_some(),
         codex_plan: catalog.is_some(),

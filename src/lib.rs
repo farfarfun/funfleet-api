@@ -78,8 +78,16 @@ impl Agent {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ClaudeMode {
+    Default,
+    Plan,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Task {
     opencode_mode: Option<String>,
+    claude_mode: Option<ClaudeMode>,
     #[serde(default)]
     codex_fork: bool,
     #[serde(default)]
@@ -138,6 +146,8 @@ struct Poll {
     pinned_fork: bool,
     #[serde(default)]
     opencode_modes: bool,
+    #[serde(default)]
+    claude_modes: bool,
     #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,
