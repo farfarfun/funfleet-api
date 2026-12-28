@@ -1,4 +1,5 @@
 mod activity;
+mod auth;
 mod groups;
 mod read;
 mod scratch;
@@ -26,6 +27,8 @@ struct Inspection {
 }
 
 struct Hub {
+    namespace: String,
+    signer: ring::hmac::Key,
     owner: bool,
     inspections: Mutex<HashMap<String, Inspection>>,
     db: Mutex<Connection>,
@@ -42,8 +45,10 @@ impl FromRequestParts<Registry> for Tenant {
         parts: &mut axum::http::request::Parts,
         state: &Registry,
     ) -> Result<Self, StatusCode> {
+        let token = credential(&parts.headers)?;
         state
-            .get(credential(&parts.headers)?)
+            .get(token)
+            .or_else(|| auth::resolve(state, token))
             .cloned()
             .map(Tenant)
             .ok_or(StatusCode::UNAUTHORIZED)
@@ -110,7 +115,8 @@ impl Hub {
     }
 
     fn authorize(&self, h: &HeaderMap) -> Result<(), StatusCode> {
-        if credential(h)? == self.token {
+        let token = credential(h)?;
+        if token == self.token || auth::verify(self, token) {
             Ok(())
         } else {
             Err(StatusCode::UNAUTHORIZED)
@@ -593,7 +599,7 @@ struct Namespace {
     runners: HashMap<String, String>,
 }
 
-fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
+fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
     let Namespace {
         token,
         runners: config,
@@ -729,6 +735,12 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
             INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
     }
     Ok(Arc::new(Hub {
+        namespace: name.to_owned(),
+        signer: ring::hmac::Key::generate(
+            ring::hmac::HMAC_SHA256,
+            &ring::rand::SystemRandom::new(),
+        )
+        .map_err(|_| "could not generate Hub signing key")?,
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
         db: Mutex::new(db),
@@ -744,7 +756,7 @@ pub async fn hub() -> Result<(), Error> {
         token: env::var("FUNFLEET_TOKEN")?,
         runners: serde_json::from_str(&env::var("FUNFLEET_RUNNERS")?)?,
     };
-    let mut hubs = vec![open("funfleet.sqlite", default)?];
+    let mut hubs = vec![open("funfleet.sqlite", "default", default)?];
     if let Ok(config) = env::var("FUNFLEET_NAMESPACES") {
         let extra: HashMap<String, Namespace> = serde_json::from_str(&config)?;
         for (name, namespace) in extra {
@@ -756,7 +768,12 @@ pub async fn hub() -> Result<(), Error> {
             {
                 return Err("invalid namespace name".into());
             }
-            hubs.push(open(&format!("funfleet-{name}.sqlite"), namespace)?);
+            let ns = if name == "default" {
+                "extra:default"
+            } else {
+                &name
+            };
+            hubs.push(open(&format!("funfleet-{name}.sqlite"), ns, namespace)?);
         }
     }
     let mut registry = HashMap::new();
@@ -768,6 +785,7 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .route("/api/auth", post(auth::exchange))
         .route("/api/hub-settings", get(settings::get).put(settings::put))
         .route(
             "/api/sessions/{id}/scratchlist",

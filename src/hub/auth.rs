@@ -1,0 +1,91 @@
+use super::*;
+use axum::extract::State;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ring::hmac;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+const LIFE: u64 = 4 * 3600;
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    uid: u64,
+    ns: String,
+    iat: u64,
+    exp: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Login {
+    #[serde(rename = "accessToken")]
+    access_token: String,
+}
+
+fn now() -> Option<u64> {
+    Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+pub(super) async fn exchange(
+    State(registry): State<Registry>,
+    Json(login): Json<Login>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    let hub = registry
+        .get(&login.access_token)
+        .filter(|hub| hub.token == login.access_token)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let iat = now().ok_or(INTERNAL)?;
+    let claims = Claims {
+        uid: 1,
+        ns: hub.namespace.clone(),
+        iat,
+        exp: iat + LIFE,
+    };
+    let payload = B64.encode(serde_json::to_vec(&claims).map_err(|_| INTERNAL)?);
+    let input = format!("{HEADER}.{payload}");
+    let signature = B64.encode(hmac::sign(&hub.signer, input.as_bytes()).as_ref());
+    Ok((
+        [("cache-control", "no-store")],
+        Json(
+            json!({"token":format!("{input}.{signature}"),"user":{"id":1,"firstName":"Web User"}}),
+        ),
+    ))
+}
+
+fn claims(token: &str) -> Option<Claims> {
+    if token.len() > 2048 {
+        return None;
+    }
+    let (header, rest) = token.split_once('.')?;
+    if header != HEADER {
+        return None;
+    }
+    let (payload, _) = rest.split_once('.')?;
+    serde_json::from_slice(&B64.decode(payload).ok()?).ok()
+}
+
+pub(super) fn resolve<'a>(registry: &'a Registry, token: &str) -> Option<&'a Arc<Hub>> {
+    let ns = claims(token)?.ns;
+    registry
+        .values()
+        .find(|hub| hub.namespace == ns && verify(hub, token))
+}
+
+pub(super) fn verify(hub: &Hub, token: &str) -> bool {
+    let Some((input, signature)) = token.rsplit_once('.') else {
+        return false;
+    };
+    let Ok(signature) = B64.decode(signature) else {
+        return false;
+    };
+    if hmac::verify(&hub.signer, input.as_bytes(), &signature).is_err() {
+        return false;
+    }
+    let (Some(c), Some(now)) = (claims(token), now()) else {
+        return false;
+    };
+    c.uid == 1
+        && c.ns == hub.namespace
+        && c.iat <= now
+        && now < c.exp
+        && c.exp.checked_sub(c.iat) == Some(LIFE)
+}

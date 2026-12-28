@@ -7,6 +7,7 @@ edition = "2024"
 funfleet-core = { path = "../funfleet-core" }
 axum = "0.8"
 base64 = "0.22"
+ring = "0.17"
 futures-util = {version="0.3",default-features=false,features=["std"]}
 tokio = {version="1", features=["rt-multi-thread","signal"]}
 tower-http = {version="0.6", features=["fs"]}
