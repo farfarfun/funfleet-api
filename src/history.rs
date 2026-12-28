@@ -2,8 +2,10 @@ use super::*;
 use serde_json::Value;
 use std::{env, io::Read, path::Path};
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Turn {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<attachments::File>,
     pub prompt: String,
     pub output: String,
 }
@@ -36,14 +38,76 @@ fn content(v: &Value) -> String {
 }
 
 pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Error> {
-    import_at(agent, root, path, None).await
+    import_at(agent, root, path, None, false).await
 }
 
 pub async fn import_workspace(agent: &str, alias: &str, path: &Path) -> Result<String, Error> {
     let root = runner::workspace_aliases()?
         .remove(alias)
         .ok_or("unknown workspace alias")?;
-    import_at(agent, &root, path, Some(alias.to_owned())).await
+    import_at(agent, &root, path, Some(alias.to_owned()), false).await
+}
+
+pub async fn import_images(
+    agent: &str,
+    source: &str,
+    path: &Path,
+    named: bool,
+) -> Result<String, Error> {
+    if named {
+        let root = runner::workspace_aliases()?
+            .remove(source)
+            .ok_or("unknown workspace alias")?;
+        import_at(agent, &root, path, Some(source.to_owned()), true).await
+    } else {
+        import_at(agent, Path::new(source), path, None, true).await
+    }
+}
+
+fn inline_images(body: &Value) -> Result<Vec<attachments::File>, Error> {
+    let mut files = vec![];
+    for part in body.as_array().into_iter().flatten() {
+        let (mime, data) = match part["type"].as_str() {
+            Some("input_image") => {
+                let url = part["image_url"].as_str().ok_or("missing image data")?;
+                url.strip_prefix("data:")
+                    .and_then(|v| v.split_once(";base64,"))
+                    .ok_or("only inline images can be imported")?
+            }
+            Some("image") => {
+                let source = &part["source"];
+                if source.is_null() {
+                    (
+                        part["mimeType"].as_str().unwrap_or(""),
+                        part["data"].as_str().unwrap_or(""),
+                    )
+                } else if source["type"] == "base64" {
+                    (
+                        source["media_type"].as_str().unwrap_or(""),
+                        source["data"].as_str().unwrap_or(""),
+                    )
+                } else {
+                    return Err("only inline images can be imported".into());
+                }
+            }
+            Some("local_image") => return Err("external files are not read during import".into()),
+            _ => continue,
+        };
+        let ext = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            _ => return Err("unsupported image type".into()),
+        };
+        if files.len() >= 8 {
+            return Err("too many inline images".into());
+        }
+        files.push(attachments::File {
+            name: format!("image-{}.{ext}", files.len() + 1),
+            mime: mime.into(),
+            data: data.into(),
+        });
+    }
+    Ok(files)
 }
 
 async fn import_at(
@@ -51,6 +115,7 @@ async fn import_at(
     root: &Path,
     path: &Path,
     workspace: Option<String>,
+    images: bool,
 ) -> Result<String, Error> {
     let agent = match agent {
         "codex" => Agent::Codex,
@@ -119,11 +184,17 @@ async fn import_at(
             _ => continue,
         };
         let text = content(body);
-        if text.trim().is_empty() {
+        let files = if images && role == Some("user") {
+            inline_images(body)?
+        } else {
+            vec![]
+        };
+        if text.trim().is_empty() && files.is_empty() {
             continue;
         }
         match role {
             Some("user") => turns.push(Turn {
+                files,
                 prompt: text,
                 output: String::new(),
             }),
@@ -149,7 +220,9 @@ async fn import_at(
     }
     let (client, base) = runner::connection()?;
     let result: Value = client
-        .post(base.join(if body.workspace.is_some() {
+        .post(base.join(if images {
+            "/api/v1/runner/import-images"
+        } else if body.workspace.is_some() {
             "/api/v1/runner/import-workspace"
         } else {
             "/api/v1/runner/import"
@@ -174,7 +247,13 @@ impl History {
                 .last()
                 .is_some_and(|t| !t.output.trim().is_empty())
             && self.turns.iter().all(|t| {
-                !t.prompt.trim().is_empty() && t.prompt.len() <= 16384 && t.output.len() <= 196608
+                (!t.prompt.trim().is_empty() || !t.files.is_empty())
+                    && attachments::valid(&t.files)
+                    && t.files
+                        .iter()
+                        .all(|f| matches!(f.mime.as_str(), "image/png" | "image/jpeg"))
+                    && t.prompt.len() <= 16384
+                    && t.output.len() <= 196608
             })
     }
 }

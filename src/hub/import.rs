@@ -12,7 +12,9 @@ pub(super) async fn ingest(
         .get(credential(&h)?)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     if !history.valid()
-        || uri.path().ends_with("/import-workspace") != history.workspace.is_some()
+        || !uri.path().ends_with("/import-images")
+            && (uri.path().ends_with("/import-workspace") != history.workspace.is_some()
+                || history.turns.iter().any(|turn| !turn.files.is_empty()))
         || history.workspace.as_deref() == Some("default")
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -39,7 +41,9 @@ pub(super) async fn ingest(
         Some((_, false)) => return Err(conflict),
         Some((thread, true)) => {
             let mut stmt = tx
-                .prepare("SELECT prompt,output,state FROM sessions WHERE thread=?1 ORDER BY rowid")
+                .prepare(
+                    "SELECT prompt,output,state,files FROM sessions WHERE thread=?1 ORDER BY rowid",
+                )
                 .map_err(|_| INTERNAL)?;
             let mut rows = stmt.query([&thread]).map_err(|_| INTERNAL)?;
             while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
@@ -50,6 +54,8 @@ pub(super) async fn ingest(
                 let turn = history.turns.get(count).ok_or(conflict)?;
                 if row.get::<_, String>(0).map_err(|_| INTERNAL)? != turn.prompt
                     || row.get::<_, String>(1).map_err(|_| INTERNAL)? != turn.output
+                    || row.get::<_, String>(3).map_err(|_| INTERNAL)?
+                        != serde_json::to_string(&turn.files).map_err(|_| INTERNAL)?
                 {
                     return Err(conflict);
                 }
@@ -67,8 +73,8 @@ pub(super) async fn ingest(
             uuid::Uuid::new_v4().to_string()
         };
         tx.execute(
-            "INSERT INTO sessions(id,thread,machine,agent,native,prompt,output,state,archived,workspace)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,'done',?8,?9)",
+            "INSERT INTO sessions(id,thread,machine,agent,native,prompt,output,state,archived,workspace,files)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,'done',?8,?9,?10)",
             params![
                 id,
                 thread,
@@ -77,7 +83,7 @@ pub(super) async fn ingest(
                 root.then_some(&history.native),
                 turn.prompt,
                 turn.output,
-                root && history.agent != Agent::Codex,workspace
+                root && history.agent != Agent::Codex,workspace,serde_json::to_string(&turn.files).map_err(|_|INTERNAL)?
             ],
         )
         .map_err(|_| INTERNAL)?;

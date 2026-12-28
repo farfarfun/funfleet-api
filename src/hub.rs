@@ -1297,6 +1297,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/sessions", post(create))
         .route("/api/v1/machines/{name}/project", post(inspect))
         .route("/api/v1/runner/import", post(import::ingest))
+        .route("/api/v1/runner/import-images",post(import::ingest))
         .route("/api/v1/runner/import-workspace", post(import::ingest))
         .route("/api/v1/runner", get(machine::status))
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
