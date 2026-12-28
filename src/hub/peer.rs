@@ -74,6 +74,19 @@ pub(super) async fn tool(
                 ORDER BY recent DESC LIMIT ?5",params![caller,group,inactive,search,limit])?;
             json!({"caller":caller,"sessions":rows})
         }
+        Some("resolve_peer") => {
+            let prefix = args["prefix"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 200)
+                .ok_or(bad)?;
+            let rows=query(&db,"SELECT json_object('id',id) FROM sessions WHERE id=thread AND archived=0 AND coalesce(leader,id)=?1
+                AND substr(id,1,length(?2))=?2 ORDER BY (id=?2) DESC LIMIT 2",params![group,prefix])?;
+            let first = rows.first().ok_or(StatusCode::FORBIDDEN)?;
+            if rows.len() > 1 && first["id"] != prefix {
+                return Err(bad);
+            }
+            first.clone()
+        }
         Some("inspect_peer") => {
             let target = args["sessionId"].as_str().ok_or(bad)?;
             let session = query(&db, "SELECT json_object('id',id,'name',coalesce(title,substr(prompt,1,100)),

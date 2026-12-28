@@ -66,16 +66,39 @@ impl Console {
         Ok(response.error_for_status()?.json().await?)
     }
 
-    pub async fn set_mode(&self, prefix: &str, mode: &str) -> Result<String, Error> {
-        if self.peer
-            || prefix.is_empty()
-            || prefix.starts_with('-')
-            || !matches!(mode, "default" | "plan")
-        {
-            return Err(
-                "requires console credentials and an OpenCode session with mode default or plan"
-                    .into(),
-            );
+    async fn resolve_session(&self, raw: &str) -> Result<String, Error> {
+        let raw = raw.trim();
+        let prefix = if let Some((_, tail)) = raw.split_once("/sessions/") {
+            if tail.contains("/sessions/") {
+                return Err("multiple session citations".into());
+            }
+            let id = tail
+                .split(|c: char| c.is_whitespace() || "/?#)]\"'".contains(c))
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['.', ',', ';', ':', '!']);
+            if id.len() < 8
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == '-' || b == '_')
+            {
+                return Err("invalid session citation".into());
+            }
+            id
+        } else {
+            raw
+        };
+        if prefix.is_empty() || prefix.len() > 200 {
+            return Err("invalid session prefix".into());
+        }
+        if uuid::Uuid::parse_str(prefix).is_ok_and(|id| id.to_string() == prefix) {
+            return Ok(prefix.to_owned());
+        }
+        if self.peer {
+            let data = self
+                .peer_call("resolve_peer", json!({"prefix":prefix}))
+                .await?;
+            return Ok(data["id"].as_str().ok_or("missing peer id")?.to_owned());
         }
         let list: Value = self
             .client
@@ -92,14 +115,36 @@ impl Console {
             .iter()
             .filter_map(|s| s["id"].as_str())
             .filter(|id| id.starts_with(prefix));
-        let id = matches.next().ok_or("session not found")?;
-        if matches.next().is_some() {
+        let first = matches.next().ok_or("session not found")?;
+        let mut ambiguous = false;
+        for id in matches {
+            if id == prefix {
+                return Ok(id.to_owned());
+            }
+            ambiguous = true;
+        }
+        if first != prefix && ambiguous {
             return Err("ambiguous session prefix".into());
         }
+        Ok(first.to_owned())
+    }
+
+    pub async fn set_mode(&self, prefix: &str, mode: &str) -> Result<String, Error> {
+        if self.peer
+            || prefix.is_empty()
+            || prefix.starts_with('-')
+            || !matches!(mode, "default" | "plan")
+        {
+            return Err(
+                "requires console credentials and an OpenCode session with mode default or plan"
+                    .into(),
+            );
+        }
+        let id = self.resolve_session(prefix).await?;
         let mut url = self.base.join("/api/sessions")?;
         url.path_segments_mut()
             .map_err(|_| "invalid Hub URL")?
-            .push(id)
+            .push(&id)
             .push("permission-mode");
         let response = self
             .client
@@ -261,6 +306,8 @@ impl Console {
         if !(1..=100).contains(&limit) {
             return Err("limit must be between 1 and 100".into());
         }
+        let resolved = self.resolve_session(id).await?;
+        let id = resolved.as_str();
         if self.peer {
             return Ok(self
                 .peer_call("inspect_peer", json!({"sessionId":id,"limit":limit}))
@@ -332,6 +379,8 @@ impl Console {
         if !matches!(mode, "auto" | "steer" | "queue") {
             return Err("invalid delivery mode".into());
         }
+        let resolved = self.resolve_session(id).await?;
+        let id = resolved.as_str();
         if self.peer {
             let args = json!({"sessionId":id,"message":prompt,"wake":wake,"deliveryMode":mode});
             return self.peer_message("ping_peer", args, receipt).await;
