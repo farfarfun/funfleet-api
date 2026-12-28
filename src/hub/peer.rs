@@ -40,7 +40,7 @@ pub(super) async fn tool(
     let bad = StatusCode::BAD_REQUEST;
     let limit = match args.get("limit") {
         None => 30,
-        Some(n) => n.as_u64().filter(|n| (1..=100).contains(n)).ok_or(bad)?,
+        Some(n) => n.as_i64().filter(|n| (1..=100).contains(n)).ok_or(bad)?,
     };
     let result = match req["name"].as_str() {
         Some("list_peers" | "search_peers") => {
@@ -92,6 +92,13 @@ pub(super) async fn tool(
                 "name" => !spawning || !args["name"].is_string(),
                 "sessionId" => spawning,
                 "replyVia" => args["replyVia"] != "hub",
+                "deliveryMode" => {
+                    spawning
+                        || !matches!(
+                            args["deliveryMode"].as_str(),
+                            Some("auto" | "steer" | "queue")
+                        )
+                }
                 "wake" => spawning || !args["wake"].is_boolean(),
                 _ => true,
             }) {
@@ -129,6 +136,32 @@ pub(super) async fn tool(
                     input["prompt"] = json!(format!("{from}\n\n{msg}"));
                 }
             }
+            let mode = args["deliveryMode"].as_str().unwrap_or("auto");
+            if !spawning && mode != "queue" {
+                let text = input["prompt"].as_str().ok_or(bad)?;
+                let task:Option<String> = tx.query_row("SELECT id FROM sessions WHERE thread=?1 AND state='running' AND steerable=1 AND agent='codex'
+                    AND NOT EXISTS(SELECT 1 FROM approvals WHERE task=sessions.id AND allow IS NULL)",[target],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+                if let Some(task) = task
+                    && text.len() <= 4096
+                {
+                    let sid = input["id"].as_str().ok_or(INTERNAL)?;
+                    match steer::insert(&tx, &task, sid, text) {
+                        Ok(()) => {
+                            let mut result = json!({"sessionId":target,"id":sid,"task":task,"deliveryMode":"steer","state":"pending"});
+                            if args["replyVia"] == "hub" {
+                                result["receipt"] = receipts::add(&tx, target, &caller, &task)?;
+                            }
+                            tx.commit().map_err(|_| INTERNAL)?;
+                            hub.notify();
+                            return Ok(Json(result));
+                        }
+                        Err(StatusCode::CONFLICT) if mode == "auto" => (),
+                        Err(e) => return Err(e),
+                    }
+                } else if mode == "steer" {
+                    return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                }
+            }
             let Json(mut result) =
                 enqueue(hub, &tx, serde_json::from_value(input).map_err(|_| bad)?)?;
             if args["replyVia"] == "hub" {
@@ -141,6 +174,7 @@ pub(super) async fn tool(
             }
             tx.commit().map_err(|_| INTERNAL)?;
             result["sessionId"] = result["thread"].clone();
+            result["deliveryMode"] = json!("queue");
             result
         }
         Some("change_title") => {

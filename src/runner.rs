@@ -168,13 +168,19 @@ async fn execute(
     if let Some(token) = task.peer_token.take()
         && env::var("FUNFLEET_PEERS").as_deref() == Ok("1")
     {
-        cmd.env("FUNFLEET_PEER_TOKEN", token);
+        cmd.env("FUNFLEET_PEER_TOKEN", &token);
         if task.agent == Agent::Codex
             && let Ok(exe) = env::current_exe()
             && let Some(path) = exe.to_str()
         {
+            // Only task-scoped delegation permits these two Hub-validated writes.
+            let tools = if token.starts_with("delegate/") {
+                r#",tools={ping_peer={approval_mode="approve"},spawn_peer={approval_mode="approve"}}"#
+            } else {
+                ""
+            };
             // Keep credentials out of arguments, including the MCP server config.
-            cmd.arg("-c").arg(format!(r#"mcp_servers.funfleet={{command={},args=["mcp"],env_vars=["FUNFLEET_PEER_TOKEN","FUNFLEET_URL"]}}"#,serde_json::json!(path)));
+            cmd.arg("-c").arg(format!(r#"mcp_servers.funfleet={{command={},args=["mcp"],env_vars=["FUNFLEET_PEER_TOKEN","FUNFLEET_URL"]{tools}}}"#,serde_json::json!(path)));
         }
     }
     if task.fast

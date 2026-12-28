@@ -37,7 +37,7 @@ fn tools(writes: bool) -> Value {
             (
                 "ping_peer",
                 "Queue a message for a different same-group peer. Set wake only with user consent.",
-                json!({"sessionId":{"type":"string"},"wake":{"type":"boolean"}}),
+                json!({"sessionId":{"type":"string"},"wake":{"type":"boolean"},"deliveryMode":{"type":"string","enum":["auto","queue","steer"]}}),
                 vec!["message", "sessionId"],
             ),
             (

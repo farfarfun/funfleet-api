@@ -14,7 +14,13 @@ pub(super) async fn submit(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    let args = params![task, input.id, input.text];
+    insert(&db, &task, &input.id, &input.text)?;
+    hub.notify();
+    Ok(Json(json!({"id":input.id})))
+}
+
+pub(super) fn insert(db: &Connection, task: &str, id: &str, text: &str) -> Result<(), StatusCode> {
+    let args = params![task, id, text];
     let changed=db.execute("INSERT OR IGNORE INTO steering(task,id,body) SELECT ?1,?2,?3
         WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND state='running' AND agent='codex' AND steerable=1)
         AND NOT EXISTS(SELECT 1 FROM steering WHERE task=?1 AND state='pending')
@@ -30,8 +36,7 @@ pub(super) async fn submit(
     {
         return Err(StatusCode::CONFLICT);
     }
-    hub.notify();
-    Ok(Json(json!({"id":input.id})))
+    Ok(())
 }
 
 pub(super) fn settle(
