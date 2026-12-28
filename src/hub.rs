@@ -744,8 +744,13 @@ async fn catalog(
             let source = match origin {
                 ProjectCommand | ProjectSkill => "project",
                 UserCommand | UserSkill => "user",
+                PluginCommand => "plugin",
             };
-            items.push(json!({"name":name,"source":source}));
+            let mut command = json!({"name":name,"source":source});
+            if matches!(origin, PluginCommand) {
+                command["pluginName"] = json!(name.split(':').next());
+            }
+            items.push(command);
         }
     }
     Ok(Json(if skills {

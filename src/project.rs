@@ -91,6 +91,7 @@ pub(super) enum Origin {
     ProjectCommand,
     ProjectSkill,
     UserCommand,
+    PluginCommand,
     UserSkill,
 }
 
@@ -411,9 +412,103 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
                     &mut remaining,
                 );
             }
+            if matches!(agent, Agent::Claude | Agent::Codex) {
+                scan_plugins(&config, agent, &mut choices, &mut remaining);
+            }
         }
     }
     choices
+}
+
+fn scan_plugins(
+    config: &std::path::Path,
+    agent: Agent,
+    choices: &mut BTreeMap<String, Origin>,
+    remaining: &mut usize,
+) {
+    use std::io::Read;
+    let plugins = config.join("plugins");
+    let cache = plugins.join("cache");
+    let index = plugins.join("installed_plugins.json");
+    if plugins.is_symlink() || cache.is_symlink() || index.is_symlink() || !index.is_file() {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(index) else {
+        return;
+    };
+    let mut data = Vec::new();
+    if file.take(1048577).read_to_end(&mut data).is_err() || data.len() > 1048576 {
+        return;
+    }
+    let Ok(index) = serde_json::from_slice::<serde_json::Value>(&data) else {
+        return;
+    };
+    let Some(entries) = index["plugins"].as_object() else {
+        return;
+    };
+    for (key, versions) in entries {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        let name = key.rsplit_once('@').map_or(key.as_str(), |(name, _)| name);
+        if !hub::valid_model(name) || name.contains(':') || name.starts_with('.') {
+            continue;
+        }
+        let latest = versions.as_array().into_iter().flatten().max_by_key(|v| {
+            v["lastUpdated"]
+                .as_str()
+                .or_else(|| v["installedAt"].as_str())
+                .and_then(|s| {
+                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+        });
+        let Some(dir) = latest
+            .and_then(|v| v["installPath"].as_str())
+            .map(std::path::Path::new)
+        else {
+            continue;
+        };
+        let Ok(relative) = dir.strip_prefix(&cache) else {
+            continue;
+        };
+        let mut base = cache.clone();
+        if relative.as_os_str().is_empty()
+            || relative.components().any(|part| {
+                if !matches!(part, std::path::Component::Normal(_)) {
+                    return true;
+                }
+                base.push(part);
+                base.is_symlink()
+            })
+        {
+            continue;
+        }
+        let mut found = BTreeMap::new();
+        scan_user(
+            &base.join("skills"),
+            if agent == Agent::Claude { "/" } else { "$" },
+            true,
+            &mut found,
+            remaining,
+        );
+        if agent == Agent::Claude {
+            scan_user(
+                &base.join("commands"),
+                &format!("/{name}:"),
+                false,
+                &mut found,
+                remaining,
+            );
+        }
+        for (label, origin) in found {
+            choices.entry(label).or_insert(match origin {
+                Origin::UserCommand => Origin::PluginCommand,
+                _ => origin,
+            });
+        }
+    }
 }
 
 fn scan_user(
