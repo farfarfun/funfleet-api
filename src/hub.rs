@@ -1430,6 +1430,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create).layer(axum::extract::DefaultBodyLimit::max((4*uploads::inline_bytes().div_ceil(3)+131072).max(2097152))))
         .route("/api/v1/machines/{name}/project", post(inspect))
+        .route("/api/opencode/sessions",get(import::list))
+        .route("/api/opencode/import-sessions",post(import::selected))
         .route("/api/v1/runner/import", post(import::ingest))
         .route("/api/v1/runner/import-desktop",post(import::ingest))
         .route("/api/v1/runner/import-tools",post(import::ingest))

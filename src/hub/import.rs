@@ -160,3 +160,68 @@ pub(super) async fn ingest(
         json!({"sessionId":thread,"status":status,"added":added}),
     ))
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Local {
+    machine_id: String,
+    cwd: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Selection {
+    machine_id: String,
+    cwd: Option<String>,
+    session_ids: Vec<String>,
+}
+pub(super) async fn list(tenant: Tenant, h: HeaderMap, Query(q): Query<Local>) -> Reply {
+    let workspace = q.cwd.unwrap_or_else(|| "default".into());
+    let machine = q.machine_id;
+    let Json(data) = inspect(
+        Tenant(tenant.0.clone()),
+        h,
+        Path(machine.clone()),
+        Json(project::View::Opencode {
+            workspace: workspace.clone(),
+            ids: None,
+        }),
+    )
+    .await?;
+    if !data.success {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut rows: Vec<Value> = serde_json::from_str(&data.output).map_err(|_| INTERNAL)?;
+    let db = tenant.0.lock()?;
+    for row in &mut rows {
+        let id = row["id"]
+            .as_str()
+            .filter(|id| history::opencode_id(id))
+            .ok_or(INTERNAL)?;
+        if let Some(thread)=db.query_row("SELECT id FROM sessions WHERE machine=?1 AND workspace=?2 AND agent='opencode' AND id=thread AND native=?3",params![machine,workspace,id],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
+            row["hapiSessionId"]=json!(thread);
+        }
+    }
+    Ok(Json(
+        json!({"machineId":machine,"success":true,"sessions":rows}),
+    ))
+}
+pub(super) async fn selected(tenant: Tenant, h: HeaderMap, Json(q): Json<Selection>) -> Reply {
+    let machine = q.machine_id;
+    let Json(data) = inspect(
+        tenant,
+        h,
+        Path(machine.clone()),
+        Json(project::View::Opencode {
+            workspace: q.cwd.unwrap_or_else(|| "default".into()),
+            ids: Some(q.session_ids),
+        }),
+    )
+    .await?;
+    if !data.success {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let results: Vec<Value> = serde_json::from_str(&data.output).map_err(|_| INTERNAL)?;
+    Ok(Json(
+        json!({"machineId":machine,"success":results.iter().all(|r|r.get("error").is_none()),"results":results}),
+    ))
+}

@@ -6,6 +6,10 @@ use tokio::process::Command;
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
     Quotas,
+    Opencode {
+        workspace: String,
+        ids: Option<Vec<String>>,
+    },
     Status,
     Diff,
     Files,
@@ -31,6 +35,13 @@ pub(super) enum View {
 impl View {
     pub fn valid(&self) -> bool {
         match self {
+            View::Opencode { workspace, ids } => {
+                !workspace.is_empty()
+                    && workspace.len() <= 64
+                    && ids.as_ref().is_none_or(|v| {
+                        (1..=8).contains(&v.len()) && v.iter().all(|id| history::opencode_id(id))
+                    })
+            }
             View::References {
                 workspace,
                 worktree,
@@ -95,9 +106,9 @@ pub(super) async fn read(
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
-        View::References { workspace, .. } | View::Suggestions { workspace, .. } => {
-            workspace.as_str()
-        }
+        View::Opencode { workspace, .. }
+        | View::References { workspace, .. }
+        | View::Suggestions { workspace, .. } => workspace.as_str(),
         _ => "default",
     };
     let Some(root) = roots.get(alias) else {
@@ -108,6 +119,17 @@ pub(super) async fn read(
         if std::env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1") {
             result.output = runner::quotas(agents, root).await.to_string();
             result.success = true;
+        }
+        return result;
+    }
+    if let View::Opencode { workspace, ids } = &request.view {
+        if std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && request.view.valid()
+            && agents.contains(&Agent::Opencode)
+            && let Ok(data) = history::local_opencode(root, workspace, ids.as_deref()).await
+        {
+            result.success = true;
+            result.output = data;
         }
         return result;
     }
@@ -150,7 +172,7 @@ pub(super) async fn read(
             "core.quotePath=false",
         ]);
     match &request.view {
-        View::Quotas => unreachable!(),
+        View::Quotas | View::Opencode { .. } => unreachable!(),
         View::Status => cmd.args(["status", "--short", "--branch", "--ignore-submodules=all"]),
         View::Diff => cmd.args([
             "diff",

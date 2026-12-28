@@ -201,7 +201,78 @@ fn inline_images(body: &Value) -> Result<Vec<attachments::File>, Error> {
     Ok(files)
 }
 
-fn opencode_id(id: &str) -> bool {
+pub(super) async fn local_opencode(
+    root: &Path,
+    workspace: &str,
+    ids: Option<&[String]>,
+) -> Result<String, Error> {
+    let path = std::path::PathBuf::from(
+        env::var_os("FUNFLEET_OPENCODE_DB").ok_or("OpenCode history disabled")?,
+    );
+    if !path.is_absolute() || !path.is_file() || path.is_symlink() {
+        return Err("invalid OpenCode database".into());
+    }
+    if let Some(ids) = ids {
+        let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
+        let mut results = Vec::new();
+        for id in ids {
+            let ingest = async {
+                let body = History {
+                    workspace: (workspace != "default").then(|| workspace.to_owned()),
+                    agent: Agent::Opencode,
+                    native: id.clone(),
+                    turns: opencode(root, &path, id)?,
+                };
+                let reply = submit(body, token.clone(), false, false).await?;
+                Ok::<Value, Error>(serde_json::from_str(&reply)?)
+            };
+            results.push(match ingest.await{
+                Ok(reply)=>serde_json::json!({"opencodeSessionId":id,"hapiSessionId":reply["sessionId"],"action":reply["status"],"appended":reply["added"]}),
+                Err(_)=>serde_json::json!({"opencodeSessionId":id,"error":{"code":"import_failed","message":"Cannot read or merge this session"}}),
+            });
+        }
+        return Ok(serde_json::to_string(&results)?);
+    }
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    let mut summaries = std::collections::BTreeMap::new();
+    for table in ["session", "session_v2"] {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let archived = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='time_archived')",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )?;
+        let filter = if archived {
+            "AND time_archived IS NULL"
+        } else {
+            ""
+        };
+        let mut stmt=db.prepare(&format!("SELECT id,substr(coalesce(title,''),1,100),time_updated FROM {table} WHERE directory=?1 {filter} ORDER BY time_updated DESC LIMIT 100"))?;
+        let mut rows = stmt.query([root.to_str().ok_or("invalid workspace")?])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if opencode_id(&id) {
+                let title: String = row.get(1)?;
+                let modified: i64 = row.get(2)?;
+                summaries.insert(id.clone(),serde_json::json!({"id":id,"title":title,"modifiedAt":modified,"file":"opencode.db","cwd":workspace}));
+            }
+        }
+    }
+    let mut rows: Vec<_> = summaries.into_values().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row["modifiedAt"].as_i64()));
+    rows.truncate(100);
+    Ok(serde_json::to_string(&rows)?)
+}
+
+pub(super) fn opencode_id(id: &str) -> bool {
     id.strip_prefix("ses_").is_some_and(|s| {
         (1..=128).contains(&s.len())
             && s.bytes()
