@@ -280,16 +280,17 @@ async fn snapshot(
                 .collect::<Vec<_>>()
         );
     }
-    let sessions = query(&db,
+    let mut sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
         SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'titleLockSource',CASE r.title_locked WHEN 1 THEN 'user' WHEN 2 THEN 'name_once' END,'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
+        'blocker',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'note',n.note,'status',n.status))),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'collaborationMode',CASE WHEN r.agent='codex' AND r.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id) AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND codex_plan AND seen>=unixepoch()-15) THEN iif(EXISTS(SELECT 1 FROM codex_plans WHERE thread=r.id),'plan','default') END,
         'permissionMode',CASE WHEN r.agent='opencode' AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND opencode_modes AND seen>=unixepoch()-15) THEN coalesce((SELECT mode FROM opencode_modes WHERE thread=r.id),'default') END,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
-        FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
+        FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread LEFT JOIN session_notify n ON n.thread=r.id AND n.ack IS NULL AND r.archived=0
         WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2))
           OR instr(lower(r.manual_summary),lower(?2)) OR instr(lower(r.native),lower(?2)) OR instr(lower(r.workspace),lower(?2))
           OR instr(lower((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1)),lower(?2)) OR EXISTS(
@@ -298,6 +299,13 @@ async fn snapshot(
           SELECT 1 FROM session_jobs WHERE thread=r.id AND body->>'status'='running'))) DESC,
           r.pinned DESC,latest.last DESC LIMIT ?9 OFFSET ?3",
         params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact,progress,limit])?;
+    for row in &mut sessions {
+        if !graph::blocking(row["blocker"]["status"].as_str())
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.remove("blocker");
+        }
+    }
     let notes = if f.notes == Some(true)
         && let Some(id) = &f.thread
     {

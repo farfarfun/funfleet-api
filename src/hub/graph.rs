@@ -260,6 +260,33 @@ pub(super) fn chat(message: &mut Value, show: bool) {
     }
 }
 
+fn placeholder(action: &str) -> bool {
+    matches!(
+        action
+            .trim_end_matches(['.', '-', '!', ' ', '–', '—'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "" | "none"
+            | "n/a"
+            | "na"
+            | "nil"
+            | "nothing"
+            | "no action"
+            | "no further action"
+            | "no followup"
+            | "no follow-up"
+            | "no follow up"
+            | "no-op"
+            | "noop"
+            | "complete"
+            | "completed"
+            | "done"
+            | "finished"
+            | "optional"
+            | "tbd"
+    )
+}
+
 pub(super) fn ingest(
     hub: &Hub,
     db: &Connection,
@@ -292,22 +319,26 @@ pub(super) fn ingest(
         })
         .map_err(|_| INTERNAL)?;
     if let Some(raw) = field("status") {
-        let brief = action.clone().or_else(|| field("summary")).map(|v| {
-            if v.encode_utf16().count() <= 160 {
-                return v;
-            }
-            let mut short = String::new();
-            let mut size = 0;
-            for c in v.chars() {
-                size += c.len_utf16();
-                if size >= 160 {
-                    break;
+        let brief = action
+            .clone()
+            .filter(|s| !placeholder(s))
+            .or_else(|| field("summary"))
+            .map(|v| {
+                if v.encode_utf16().count() <= 160 {
+                    return v;
                 }
-                short.push(c);
-            }
-            short.push('…');
-            short
-        });
+                let mut short = String::new();
+                let mut size = 0;
+                for c in v.chars() {
+                    size += c.len_utf16();
+                    if size >= 160 {
+                        break;
+                    }
+                    short.push(c);
+                }
+                short.push('…');
+                short
+            });
         db.execute(
             "INSERT INTO session_notify(thread,status,note,stamp,updated) VALUES(?1,?2,?3,?4,?4)
           ON CONFLICT(thread) DO UPDATE SET status=excluded.status,note=excluded.note,
@@ -326,6 +357,25 @@ pub(super) fn ingest(
        "idempotency_key":format!("session:{thread}:message:{task}:notify"),"expires_at":now()?+86400000}),
     )?;
     Ok(())
+}
+
+pub(super) fn blocking(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some(
+            "blocked"
+                | "stalled"
+                | "needs_decision"
+                | "needs_review"
+                | "awaiting_review"
+                | "failed"
+                | "error"
+                | "pending"
+                | "waiting"
+                | "needs_input"
+                | "blocked_on_operator"
+        )
+    )
 }
 
 // Only dismiss a displayed footer. An approval still requires its own decision.
@@ -356,22 +406,7 @@ pub(super) async fn acknowledge(
         || body
             .get("observedAt")
             .is_some_and(|at| at.as_i64() != Some(stamp))
-        || !matches!(
-            status.as_deref(),
-            Some(
-                "blocked"
-                    | "stalled"
-                    | "needs_decision"
-                    | "needs_review"
-                    | "awaiting_review"
-                    | "failed"
-                    | "error"
-                    | "pending"
-                    | "waiting"
-                    | "needs_input"
-                    | "blocked_on_operator"
-            )
-        )
+        || !blocking(status.as_deref())
     {
         return Err(conflict);
     }
@@ -431,30 +466,7 @@ async fn open_loops(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Loops>) -
     rows.truncate(limit as usize);
     for row in &mut rows {
         if let Some(action) = row["action"].as_str()
-            && matches!(
-                action
-                    .trim_end_matches(['.', '-', '!', ' ', '–', '—'])
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "" | "none"
-                    | "n/a"
-                    | "na"
-                    | "nil"
-                    | "nothing"
-                    | "no action"
-                    | "no further action"
-                    | "no followup"
-                    | "no follow-up"
-                    | "no follow up"
-                    | "no-op"
-                    | "noop"
-                    | "complete"
-                    | "completed"
-                    | "done"
-                    | "finished"
-                    | "optional"
-                    | "tbd"
-            )
+            && placeholder(action)
         {
             row["action"] = Value::Null;
         }
