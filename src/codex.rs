@@ -317,7 +317,14 @@ pub(super) async fn execute(
                         &approval.tools,
                         &item["id"],
                         item["tool"].as_str().or_else(|| item["type"].as_str()),
-                        item["status"].as_str().unwrap_or("in_progress"),
+                        item["status"]
+                            .as_str()
+                            .unwrap_or(if event["method"] == "item/completed" {
+                                "completed"
+                            } else {
+                                "in_progress"
+                            }),
+                        item,
                     );
                 }
                 Some("thread/tokenUsage/updated") => {

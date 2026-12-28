@@ -120,6 +120,7 @@ impl Session {
                         &update["toolCallId"],
                         update["title"].as_str(),
                         update["status"].as_str().unwrap_or("in_progress"),
+                        update,
                     );
                 }
                 if update["sessionUpdate"] == "agent_message_chunk" {

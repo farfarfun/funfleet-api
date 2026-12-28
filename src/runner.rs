@@ -46,6 +46,7 @@ impl Transcript {
                     &item["id"],
                     item["tool"].as_str().or_else(|| item["type"].as_str()),
                     status,
+                    item,
                 );
                 None
             }
@@ -72,6 +73,7 @@ impl Transcript {
                                 &block["id"],
                                 block["name"].as_str(),
                                 "in_progress",
+                                block,
                             );
                         } else if block["type"] == "tool_result" {
                             tools::record(
@@ -83,6 +85,7 @@ impl Transcript {
                                 } else {
                                     "completed"
                                 },
+                                block,
                             );
                         }
                         if event["type"] == "assistant"

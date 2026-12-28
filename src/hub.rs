@@ -624,7 +624,7 @@ async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) 
 }
 
 fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
-    let tools = tools::encode(&request.tools)?;
+    let tools = tools::encode(request.tools)?;
     let mut db = hub.lock()?;
     let roots = request
         .workspaces
