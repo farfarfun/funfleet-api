@@ -74,20 +74,46 @@ pub(super) async fn usage(
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
     }
-    // shortcut: UTC calendar days until named time zone data is available.
-    if !matches!(filter.time_zone.as_deref(), None | Some("UTC" | "Etc/UTC")) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let db = hub.lock()?;
-    let now: i64 = db
-        .query_row("SELECT unixepoch()*1000", [], |r| r.get(0))
-        .map_err(|_| INTERNAL)?;
-    let from = match filter.range.as_deref().unwrap_or("7d") {
+    use jiff::{Span, Timestamp, tz::TimeZone};
+    use rusqlite::functions::FunctionFlags;
+    let zone_name = filter.time_zone.as_deref().unwrap_or("UTC");
+    let zone = TimeZone::get(zone_name).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let now = Timestamp::now();
+    let days = match filter.range.as_deref().unwrap_or("7d") {
         "all" => None,
-        "7d" => Some(now / 86400000 * 86400000 - 6 * 86400000),
-        "30d" => Some(now / 86400000 * 86400000 - 29 * 86400000),
+        "7d" => Some(6),
+        "30d" => Some(29),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    let from = days
+        .map(|days| {
+            let start = now
+                .to_zoned(zone.clone())
+                .date()
+                .checked_sub(Span::new().days(days))?;
+            Ok::<_, jiff::Error>(
+                start
+                    .at(0, 0, 0, 0)
+                    .to_zoned(zone.clone())?
+                    .timestamp()
+                    .as_millisecond(),
+            )
+        })
+        .transpose()
+        .map_err(|_| INTERNAL)?;
+    let now = now.as_millisecond();
+    let db = hub.lock()?;
+    db.create_scalar_function(
+        "usage_date",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let ended = Timestamp::from_second(ctx.get::<i64>(0)?)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            Ok(ended.to_zoned(zone.clone()).date().to_string())
+        },
+    )
+    .map_err(|_| INTERNAL)?;
     let buckets = |key: &str, group: &str| {
         query(
             &db,
@@ -108,8 +134,8 @@ pub(super) async fn usage(
     };
     let totals = buckets("NULL", "")?.pop().ok_or(INTERNAL)?;
     let daily = buckets(
-        "date(ended,'unixepoch')",
-        "GROUP BY date(ended,'unixepoch') ORDER BY date(ended,'unixepoch')",
+        "usage_date(ended)",
+        "GROUP BY usage_date(ended) ORDER BY usage_date(ended)",
     )?;
     let agents = buckets("agent", "GROUP BY agent ORDER BY sum(i+o) DESC")?;
     let models = buckets(
@@ -117,7 +143,7 @@ pub(super) async fn usage(
         "GROUP BY coalesce(model,'unknown') ORDER BY sum(i+o) DESC",
     )?;
     Ok(Json(
-        json!({"range":{"from":from,"to":now},"totals":totals,"daily":daily,"byAgent":agents,"byModel":models,"updatedAt":now}),
+        json!({"timeZone":zone_name,"range":{"from":from,"to":now},"totals":totals,"daily":daily,"byAgent":agents,"byModel":models,"updatedAt":now}),
     ))
 }
 
