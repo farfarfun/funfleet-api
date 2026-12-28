@@ -129,12 +129,27 @@ impl Console {
     }
 
     pub async fn list(&self, query: &str, active: bool) -> Result<String, Error> {
+        self.list_limit(query, active, if self.peer { 30 } else { 40 })
+            .await
+    }
+    pub async fn list_limit(
+        &self,
+        query: &str,
+        active: bool,
+        limit: usize,
+    ) -> Result<String, Error> {
+        if !(1..=100).contains(&limit) || query.len() > 200 {
+            return Err("expected 1–100 results and at most 200 query bytes".into());
+        }
         if self.peer {
             let data = if query.is_empty() {
-                self.peer_call("list_peers", json!({"includeInactive":!active}))
-                    .await?
+                self.peer_call(
+                    "list_peers",
+                    json!({"includeInactive":!active,"limit":limit}),
+                )
+                .await?
             } else {
-                self.peer_call("search_peers", json!({"query":query}))
+                self.peer_call("search_peers", json!({"query":query,"limit":limit}))
                     .await?
             };
             return Ok(data["sessions"].to_string());
@@ -142,6 +157,7 @@ impl Console {
         let data = self
             .fleet(&[
                 ("q", query),
+                ("limit", &limit.to_string()),
                 ("active", if active { "true" } else { "false" }),
             ])
             .await?;

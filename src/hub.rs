@@ -166,6 +166,7 @@ struct Filter {
     notes: Option<bool>,
     thread: Option<String>,
     offset: Option<u32>,
+    limit: Option<u32>,
     unread: Option<bool>,
     active: Option<bool>,
     exact: Option<String>,
@@ -176,6 +177,10 @@ struct Filter {
 async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
+    let limit = f.limit.unwrap_or(40);
+    if !(1..=100).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let progress = match f.progress.as_deref() {
         None | Some("off") => 0,
         Some("jobs") => 1,
@@ -202,12 +207,14 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
-        WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2)) OR EXISTS(
+        WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2))
+          OR instr(lower(r.native),lower(?2)) OR instr(lower(r.workspace),lower(?2))
+          OR instr(lower((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1)),lower(?2)) OR EXISTS(
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
         ORDER BY (r.archived=0 AND ?8>0 AND ((?8=2 AND latest.active) OR EXISTS(
           SELECT 1 FROM session_jobs WHERE thread=r.id AND body->>'status'='running'))) DESC,
-          r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
-        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact,progress])?;
+          r.pinned DESC,latest.last DESC LIMIT ?9 OFFSET ?3",
+        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact,progress,limit])?;
     let notes = if f.notes == Some(true)
         && let Some(id) = &f.thread
     {
