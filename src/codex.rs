@@ -204,7 +204,7 @@ pub(super) async fn execute(
                     tools::record(
                         &approval.tools,
                         &item["id"],
-                        item["type"].as_str(),
+                        item["tool"].as_str().or_else(|| item["type"].as_str()),
                         item["status"].as_str().unwrap_or("in_progress"),
                     );
                 }
