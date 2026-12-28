@@ -16,6 +16,8 @@ pub(super) struct Branch {
     target_machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_workspace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_scratch: Option<bool>,
 }
 
 pub(super) async fn create(
@@ -82,13 +84,18 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     if req.target_machine.is_some() != req.target_workspace.is_some() {
         return Err(bad.into());
     }
-    if !tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15)",
-            [&machine],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(|_| INTERNAL)?
+    if req.copy_scratch == Some(true) && req.target_machine.is_none() {
+        return Err(bad.into());
+    }
+    // A cross-machine text handoff only needs the Hub transcript and an online target.
+    if req.target_machine.as_ref().is_none_or(|m| m == &machine)
+        && !tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15)",
+                [&machine],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
     {
         return Err(conflict("Source machine offline"));
     }
@@ -199,6 +206,21 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
         AND (?6 IS NULL OR worktrees=1) AND ?3 IN (SELECT value FROM json_each(agents)) AND ?4 IN (SELECT value FROM json_each(workspaces)))",
         params![id,machine,req.agent.name(),workspace,req.model,tree,prompt,req.instruction.chars().take(100).collect::<String>(),request.to_string(),signature]).map_err(|_|INTERNAL)?!=1{
         return Err(conflict("Target machine, workspace or agent unavailable"));
+    }
+    if req.copy_scratch == Some(true) {
+        tx.execute(
+            "INSERT INTO scratch(thread,id,body,created,updated,files)
+            SELECT ?2,id,body,created,updated,files FROM scratch WHERE thread=?1 ORDER BY rowid",
+            params![source, id],
+        )
+        .map_err(|_| INTERNAL)?;
+        tx.execute(
+            "INSERT INTO scratch_files(thread,id,metadata,bytes)
+            SELECT ?2,id,metadata,bytes FROM scratch_files WHERE thread=?1 AND id IN
+            (SELECT f.value->>'id' FROM scratch s,json_each(s.files) f WHERE s.thread=?1)",
+            params![source, id],
+        )
+        .map_err(|_| INTERNAL)?;
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, signature.as_bytes());
     let fingerprint = digest
