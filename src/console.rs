@@ -532,29 +532,6 @@ impl Console {
 }
 
 impl Console {
-    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
-        if error.is::<InactivePeer>() {
-            return 5;
-        }
-        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-            return match http.status().map(|s| s.as_u16()) {
-                Some(400 | 401 | 403 | 404) => 2,
-                _ => 4,
-            };
-        }
-        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::InvalidData
-                    | std::io::ErrorKind::Other
-            )
-        }) {
-            return 4;
-        }
-        2
-    }
-
     fn jobs_url(&self, thread: &str, key: Option<&str>) -> Result<reqwest::Url, Error> {
         uuid::Uuid::parse_str(thread)?;
         let mut url = self.base.join(&format!("/api/sessions/{thread}/jobs"))?;
@@ -776,29 +753,6 @@ impl Console {
 }
 
 impl Console {
-    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
-        if error.is::<InactivePeer>() {
-            return 5;
-        }
-        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-            return match http.status().map(|s| s.as_u16()) {
-                Some(400 | 401 | 403 | 404) => 2,
-                _ => 4,
-            };
-        }
-        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::InvalidData
-                    | std::io::ErrorKind::Other
-            )
-        }) {
-            return 4;
-        }
-        2
-    }
-
     pub async fn change_job(
         &self,
         action: &str,
@@ -839,29 +793,6 @@ impl Console {
 }
 
 impl Console {
-    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
-        if error.is::<InactivePeer>() {
-            return 5;
-        }
-        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-            return match http.status().map(|s| s.as_u16()) {
-                Some(400 | 401 | 403 | 404) => 2,
-                _ => 4,
-            };
-        }
-        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::InvalidData
-                    | std::io::ErrorKind::Other
-            )
-        }) {
-            return 4;
-        }
-        2
-    }
-
     async fn pick_local_session(&self) -> Result<Option<String>, Error> {
         use std::io::IsTerminal;
         let machine: Value = serde_json::from_str(&runner::runner_control(None, false).await?)?;
@@ -1047,29 +978,6 @@ impl Console {
 
 #[cfg(unix)]
 impl Console {
-    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
-        if error.is::<InactivePeer>() {
-            return 5;
-        }
-        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-            return match http.status().map(|s| s.as_u16()) {
-                Some(400 | 401 | 403 | 404) => 2,
-                _ => 4,
-            };
-        }
-        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::InvalidData
-                    | std::io::ErrorKind::Other
-            )
-        }) {
-            return 4;
-        }
-        2
-    }
-
     pub async fn share_pane(&self, id: &str, pane: &str) -> Result<(), Error> {
         uuid::Uuid::parse_str(id)?;
         if self.peer
