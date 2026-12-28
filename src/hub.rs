@@ -9,6 +9,7 @@ mod groups;
 mod import;
 mod jobs;
 mod machine;
+mod passkeys;
 mod peer;
 mod read;
 mod receipts;
@@ -993,6 +994,22 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             hubs.push(open(&format!("funfleet-{name}.sqlite"), ns, namespace)?);
         }
     }
+    let mut passkey_routes = Router::new();
+    if let Ok(raw) = env::var("FUNFLEET_PASSKEY_ORIGIN") {
+        let db = hubs[0].db.lock().map_err(|_| "hub locked")?;
+        let service = passkeys::init(&db, &raw)?;
+        passkey_routes = passkey_routes
+            .route("/api/passkeys", get(passkeys::list))
+            .route(
+                "/api/passkeys/{id}",
+                axum::routing::delete(passkeys::remove),
+            )
+            .route("/api/passkey/local/register/start", post(passkeys::enroll))
+            .route("/api/passkey/local/register/finish", post(passkeys::save))
+            .route("/api/passkey/local/login/start", post(passkeys::start))
+            .route("/api/passkey/local/login/finish", post(passkeys::finish))
+            .layer(axum::Extension(service));
+    }
     let mut registry = HashMap::new();
     for hub in hubs {
         for key in std::iter::once(&hub.token).chain(hub.runners.keys()) {
@@ -1001,7 +1018,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             }
         }
     }
-    let app = Router::new()
+    let app = Router::new().merge(passkey_routes)
         .nest("/api/work-graph", graph::routes())
         .route("/api/sessions/{id}/jobs", get(jobs::list))
         .route(

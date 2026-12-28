@@ -10,8 +10,6 @@ pub(super) struct Binding {
     access_token: String,
 }
 
-pub(super) type LoginResult = Result<axum::response::Response, StatusCode>;
-
 fn validate(raw: &str) -> Result<Value, StatusCode> {
     let invalid = StatusCode::UNAUTHORIZED;
     let bot = env::var("TELEGRAM_BOT_TOKEN")
@@ -77,7 +75,7 @@ fn validate(raw: &str) -> Result<Value, StatusCode> {
 pub(super) async fn bind(
     State(registry): State<Registry>,
     Json(req): Json<Binding>,
-) -> LoginResult {
+) -> auth::LoginResult {
     let hub = registry
         .get(&req.access_token)
         .filter(|hub| hub.token == req.access_token)
@@ -85,7 +83,7 @@ pub(super) async fn bind(
     login(&registry, &req.init_data, Some(&hub.namespace))
 }
 
-pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&str>) -> LoginResult {
+pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&str>) -> auth::LoginResult {
     use axum::response::IntoResponse;
     let user = validate(raw)?;
     let id = user["telegramId"].as_i64().ok_or(INTERNAL)?;

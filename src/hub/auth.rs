@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 const LIFE: u64 = 4 * 3600;
+pub(super) type LoginResult = Result<axum::response::Response, StatusCode>;
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
@@ -34,7 +35,7 @@ pub(super) async fn exchange(
     State(registry): State<Registry>,
     h: HeaderMap,
     Json(login): Json<Login>,
-) -> telegram::LoginResult {
+) -> LoginResult {
     if let Some(raw) = login.init_data {
         if login.access_token.is_some() || login.cloudflare.is_some() {
             return Err(StatusCode::BAD_REQUEST);
@@ -55,7 +56,7 @@ pub(super) async fn exchange(
     issue(hub, json!({"id":1,"firstName":"Web User"}))
 }
 
-pub(super) fn issue(hub: &Hub, user: Value) -> telegram::LoginResult {
+pub(super) fn issue(hub: &Hub, user: Value) -> LoginResult {
     use axum::response::IntoResponse;
     let iat = now().ok_or(INTERNAL)?;
     let claims = Claims {
