@@ -184,5 +184,99 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
             choices.insert(format!("{prefix}{name}"));
         }
     }
+    if std::env::var("FUNFLEET_USER_SUGGESTIONS").as_deref() == Ok("1")
+        && let Some(home) = std::env::home_dir()
+    {
+        let (config, prefix) = match agent {
+            Agent::Codex => (
+                std::env::var_os("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".codex")),
+                "$",
+            ),
+            Agent::Claude => (
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".claude")),
+                "/",
+            ),
+            _ => return choices.into_iter().collect::<Vec<_>>().join("\0"),
+        };
+        let mut remaining = 512;
+        if config.is_absolute() && !config.is_symlink() {
+            scan_user(
+                &config.join("skills"),
+                prefix,
+                true,
+                &mut choices,
+                &mut remaining,
+            );
+            if agent == Agent::Claude {
+                scan_user(
+                    &config.join("commands"),
+                    "/",
+                    false,
+                    &mut choices,
+                    &mut remaining,
+                );
+            }
+        }
+        if agent == Agent::Codex && !home.join(".agents").is_symlink() {
+            scan_user(
+                &home.join(".agents/skills"),
+                prefix,
+                true,
+                &mut choices,
+                &mut remaining,
+            );
+        }
+    }
     choices.into_iter().collect::<Vec<_>>().join("\0")
+}
+
+fn scan_user(
+    dir: &std::path::Path,
+    prefix: &str,
+    skills: bool,
+    choices: &mut std::collections::BTreeSet<String>,
+    remaining: &mut usize,
+) {
+    if dir.is_symlink() || prefix.len() > 100 || *remaining == 0 {
+        return;
+    }
+    let Ok(entries) = dir.read_dir() else { return };
+    for entry in entries.flatten() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name.contains(':') || !hub::valid_model(&name) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if skills && kind.is_dir() {
+            let file = entry.path().join("SKILL.md");
+            if !file.is_symlink() && file.is_file() {
+                choices.insert(format!("{prefix}{name}"));
+            }
+        } else if !skills && kind.is_dir() {
+            scan_user(
+                &entry.path(),
+                &format!("{prefix}{name}:"),
+                false,
+                choices,
+                remaining,
+            );
+        } else if !skills
+            && kind.is_file()
+            && let Some(command) = name.strip_suffix(".md")
+        {
+            choices.insert(format!("{prefix}{command}"));
+        }
+    }
 }
