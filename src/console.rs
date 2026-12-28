@@ -54,10 +54,20 @@ impl Console {
     }
 
     pub async fn spawn_member(&self, title: &str, prompt: &str) -> Result<String, Error> {
-        Ok(self
-            .peer_call("spawn_peer", json!({"name":title,"message":prompt}))
-            .await?
-            .to_string())
+        self.spawn_with_receipt(title, prompt, false).await
+    }
+
+    pub async fn spawn_with_receipt(
+        &self,
+        title: &str,
+        prompt: &str,
+        receipt: bool,
+    ) -> Result<String, Error> {
+        let mut args = json!({"name":title,"message":prompt});
+        if receipt {
+            args["replyVia"] = json!("hub");
+        }
+        Ok(self.peer_call("spawn_peer", args).await?.to_string())
     }
 
     pub async fn usage(&self, since: Option<&str>, until: Option<&str>) -> Result<String, Error> {
@@ -189,19 +199,63 @@ impl Console {
     }
 
     pub async fn ping(&self, id: &str, prompt: &str, wake: bool) -> Result<String, Error> {
+        self.deliver(id, prompt, wake, "auto", false).await
+    }
+
+    pub async fn deliver(
+        &self,
+        id: &str,
+        prompt: &str,
+        wake: bool,
+        mode: &str,
+        receipt: bool,
+    ) -> Result<String, Error> {
+        if !matches!(mode, "auto" | "steer" | "queue") {
+            return Err("invalid delivery mode".into());
+        }
         if self.peer {
-            return Ok(self
-                .peer_call(
-                    "ping_peer",
-                    json!({"sessionId":id,"message":prompt,"wake":wake}),
-                )
-                .await?
-                .to_string());
+            let mut args = json!({"sessionId":id,"message":prompt,"wake":wake,"deliveryMode":mode});
+            if receipt {
+                args["replyVia"] = json!("hub");
+            }
+            return Ok(self.peer_call("ping_peer", args).await?.to_string());
+        }
+        if receipt {
+            return Err("receipt requires a task credential".into());
         }
         let info = self.lookup(id).await?;
         let target = &info["session"];
         if !wake && target["active"] != 1 {
             return Err(InactivePeer.into());
+        }
+        if mode != "queue"
+            && prompt.len() <= 4096
+            && let Some(turn) = info["messages"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["state"] == "running" && r["steerable"] == 1)
+            })
+        {
+            let task = uuid::Uuid::parse_str(turn["id"].as_str().ok_or("missing task")?)?;
+            let key = uuid::Uuid::new_v4().to_string();
+            let response = self
+                .client
+                .post(self.base.join(&format!("/api/v1/sessions/{task}/steer"))?)
+                .bearer_auth(&self.token)
+                .json(&json!({"id":key,"text":prompt}))
+                .send()
+                .await?;
+            if response.status().is_success() {
+                return Ok(
+                    json!({"id":key,"sessionId":id,"deliveryMode":"steer","state":"pending"})
+                        .to_string(),
+                );
+            }
+            if response.status() != reqwest::StatusCode::CONFLICT {
+                return Err("steer not confirmed".into());
+            }
+        }
+        if mode == "steer" {
+            return Err("cannot steer this turn".into());
         }
         self.send(json!({"thread":id,"machine":target["machine"],"workspace":target["workspace"],"agent":target["agent"],"prompt":prompt})).await
     }
