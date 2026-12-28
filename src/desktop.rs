@@ -115,7 +115,11 @@ impl Engine {
                 {
                     continue;
                 }
-                result.push(json!({"id":id,"cwd":cwd,"name":t["name"].as_str()}));
+                let mut item = json!({"id":id,"cwd":cwd,"name":t["name"].as_str()});
+                if only.is_some() && t["historyMode"] == "paginated" {
+                    item["paginated"] = json!(true);
+                }
+                result.push(item);
             }
             let Some(next) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
                 break;
@@ -126,6 +130,44 @@ impl Engine {
             cursor = json!(next);
         }
         Ok(result)
+    }
+    async fn paged_turns(&mut self, id: &str) -> Result<Vec<crate::history::Turn>, Error> {
+        let mut cursor = Value::Null;
+        let mut cursors = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut turns = vec![];
+        let mut bytes = 0;
+        loop {
+            let page=self.call("thread/turns/list",json!({"threadId":id,"cursor":cursor,"sortDirection":"asc","itemsView":"full","limit":32})).await?;
+            let data = page["data"].as_array().ok_or("invalid turn page")?;
+            for turn in data {
+                let key = turn["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .ok_or("invalid turn id")?;
+                if !seen.insert(key.to_owned()) || seen.len() > 500 {
+                    return Err("duplicate or excessive desktop turns".into());
+                }
+            }
+            for turn in visible_turns(data) {
+                bytes += turn.prompt.len() + turn.output.len();
+                if bytes > 16777216 {
+                    return Err("oversized desktop history".into());
+                }
+                turns.push(turn);
+            }
+            if page["nextCursor"].is_null() {
+                return Ok(turns);
+            }
+            let next = page["nextCursor"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 4096)
+                .ok_or("invalid turn cursor")?;
+            if data.is_empty() || !cursors.insert(next.to_owned()) {
+                return Err("invalid turn pagination".into());
+            }
+            cursor = json!(next);
+        }
     }
 }
 
@@ -138,9 +180,9 @@ pub async fn desktop_threads(path: &Path) -> Result<String, Error> {
     .await?
 }
 
-fn visible_turns(thread: &Value) -> Vec<crate::history::Turn> {
+fn visible_turns(items: &[Value]) -> Vec<crate::history::Turn> {
     let mut turns = vec![];
-    for turn in thread["turns"].as_array().into_iter().flatten() {
+    for turn in items {
         if turn["status"] != "completed" {
             continue;
         }
@@ -241,29 +283,37 @@ pub async fn attach_desktop(path: &Path, id: &str, new_view: bool) -> Result<(),
             {
                 return Ok(());
             }
-            let info = tokio::time::timeout(Duration::from_secs(15), async {
+            let turns = tokio::time::timeout(Duration::from_secs(15), async {
                 let loaded = engine.list(Some(id)).await?;
-                if !loaded.iter().any(|t| t["id"] == id) {
-                    return Err::<Value, Error>(
-                        "thread not loaded or not a persistent root".into(),
-                    );
+                let meta = loaded
+                    .iter()
+                    .find(|t| t["id"] == id)
+                    .ok_or("thread not loaded or not a persistent root")?;
+                let verify = |t: &Value| -> Result<(), Error> {
+                    if t["id"] != id
+                        || Path::new(t["cwd"].as_str().ok_or("missing working directory")?)
+                            .canonicalize()?
+                            != cwd
+                    {
+                        return Err("run attach from the external thread working directory".into());
+                    }
+                    Ok(())
+                };
+                verify(meta)?;
+                if meta["paginated"] == true {
+                    return engine.paged_turns(id).await;
                 }
-                engine
+                let info = engine
                     .call("thread/read", json!({"threadId":id,"includeTurns":true}))
-                    .await
+                    .await?;
+                verify(&info["thread"])?;
+                Ok(visible_turns(
+                    info["thread"]["turns"]
+                        .as_array()
+                        .ok_or("invalid desktop turns")?,
+                ))
             })
             .await??;
-            let t = &info["thread"];
-            if t["id"] != id
-                || Path::new(t["cwd"].as_str().ok_or("missing working directory")?)
-                    .canonicalize()?
-                    != cwd
-            {
-                return Err::<(), Error>(
-                    "run attach from the external thread working directory".into(),
-                );
-            }
-            let turns = visible_turns(t);
             if !turns.is_empty() {
                 let body = crate::history::History {
                     workspace: None,
@@ -451,13 +501,65 @@ mod tests {
             {"type":"reasoning","text":"private"},
             {"type":"commandExecution","output":"private"},
             {"type":"agentMessage","text":"visible"}]);
-        let turns = visible_turns(
-            &json!({"turns":[{"status":"completed","items":items},{"status":"inProgress","items":items}]}),
-        );
+        let turns = visible_turns(&[
+            json!({"status":"completed","items":items}),
+            json!({"status":"inProgress","items":items}),
+        ]);
         assert_eq!(
             serde_json::to_value(turns).unwrap(),
             json!([{"prompt":"explain","output":"visible"}])
         );
+    }
+
+    #[tokio::test]
+    async fn page_completed_text_and_refuse_inconsistent_history() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut engine = Engine(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            0,
+        );
+        let serve = async {
+            let mut ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            for (index, (id, next)) in [
+                ("a", Some("more")),
+                ("b", None),
+                ("a", Some("more")),
+                ("a", None),
+                ("a", Some("more")),
+                ("b", Some("more")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let frame = ws.next().await.unwrap().unwrap();
+                let req: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(req["method"], "thread/turns/list");
+                assert_eq!(
+                    req["params"],
+                    json!({"threadId":"root","cursor":(index%2==1).then_some("more"),"sortDirection":"asc","itemsView":"full","limit":32})
+                );
+                let result = json!({"data":[{"id":id,"status":"completed","items":[
+                    {"type":"userMessage","content":[{"type":"text","text":id}]},
+                    {"type":"reasoning","text":"private"},
+                    {"type":"agentMessage","text":"visible"}]}],"nextCursor":next});
+                ws.send(Message::Text(
+                    json!({"id":req["id"],"result":result}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        };
+        let read = async {
+            let turns = engine.paged_turns("root").await.unwrap();
+            assert_eq!(
+                serde_json::to_value(turns).unwrap(),
+                json!([{"prompt":"a","output":"visible"},{"prompt":"b","output":"visible"}])
+            );
+            assert!(engine.paged_turns("root").await.is_err());
+            assert!(engine.paged_turns("root").await.is_err());
+        };
+        tokio::join!(serve, read);
     }
 
     #[tokio::test]
