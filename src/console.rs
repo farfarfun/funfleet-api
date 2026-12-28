@@ -13,6 +13,16 @@ impl std::fmt::Display for InactivePeer {
 }
 impl std::error::Error for InactivePeer {}
 
+#[derive(Default)]
+pub struct SpawnOptions<'a> {
+    pub agent: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub worktree: bool,
+}
+
 pub struct Console {
     peer: bool,
     client: reqwest::Client,
@@ -303,6 +313,26 @@ impl Console {
         parent: Option<&str>,
         prompt: &str,
     ) -> Result<String, Error> {
+        self.spawn_with_options(
+            machine,
+            title,
+            prompt,
+            SpawnOptions {
+                agent,
+                parent,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn spawn_with_options(
+        &self,
+        machine: &str,
+        title: &str,
+        prompt: &str,
+        options: SpawnOptions<'_>,
+    ) -> Result<String, Error> {
         let settings: Value = self
             .client
             .get(self.base.join("/api/hub-settings")?)
@@ -313,11 +343,17 @@ impl Console {
             .json()
             .await?;
         let defaults = &settings["peerSpawnDefaults"];
-        let agent = agent
+        let agent = options
+            .agent
             .or_else(|| defaults["agent"].as_str())
             .ok_or("no default agent")?;
-        self.send(json!({"parentSessionId":parent,"model":defaults["models"][agent],"machine":machine,"agent":agent,"title":title,"prompt":prompt}))
-            .await
+        let model = options.model.or_else(|| defaults["models"][agent].as_str());
+        self.send(
+            json!({"parentSessionId":options.parent,"model":model,"machine":machine,"agent":agent,
+            "title":title,"prompt":prompt,"effort":options.effort,"workspace":options.workspace,
+            "worktreeName":options.worktree.then_some("peer")}),
+        )
+        .await
     }
 }
 

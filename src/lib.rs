@@ -6,7 +6,7 @@ mod desktop;
 pub use desktop::desktop_threads;
 mod console;
 mod project;
-pub use console::{Console, InactivePeer};
+pub use console::{Console, InactivePeer, SpawnOptions};
 mod acp;
 mod history;
 mod hub;
