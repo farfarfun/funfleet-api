@@ -23,8 +23,12 @@ fn tools(writes: bool) -> Value {
         ("change_title", "Rename this session", "title"),
     ] {
         let optional = field == "includeInactive";
+        let mut properties = json!({(field):{"type":if optional {"boolean"} else {"string"}}});
+        if name != "change_title" {
+            properties["limit"] = json!({"type":"integer","minimum":1,"maximum":100,"default":30});
+        }
         tools.push(json!({"name":name,"description":description,"annotations":{"readOnlyHint":name!="change_title","destructiveHint":name=="change_title","openWorldHint":false},"inputSchema":{
-            "type":"object","properties":{(field):{"type":if optional {"boolean"} else {"string"}}},
+            "type":"object","properties":properties,
             "required":if optional {vec![]} else {vec![field]}, "additionalProperties":false
         }}));
     }

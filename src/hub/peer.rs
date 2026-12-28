@@ -38,6 +38,10 @@ pub(super) async fn tool(
     let (caller,group):(String,String)=db.query_row("SELECT r.id,coalesce(r.leader,r.id) FROM sessions t JOIN sessions r ON r.id=t.thread WHERE t.id=?1 AND t.state='running' AND t.peer_nonce=?2",params![id,parts[3]],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(unauthorized)?;
     let args = &req["arguments"];
     let bad = StatusCode::BAD_REQUEST;
+    let limit = match args.get("limit") {
+        None => 30,
+        Some(n) => n.as_u64().filter(|n| (1..=100).contains(n)).ok_or(bad)?,
+    };
     let result = match req["name"].as_str() {
         Some("list_peers" | "search_peers") => {
             let search = if req["name"] == "search_peers" {
@@ -49,22 +53,30 @@ pub(super) async fn tool(
                 ""
             };
             let inactive = !search.is_empty() || args["includeInactive"] == true;
-            let rows=query(&db,"WITH peers AS (SELECT r.id,r.machine,r.agent,r.workspace,r.title,
+            let rows=query(&db,"WITH peers AS (SELECT r.id,r.machine,r.agent,r.workspace,coalesce(r.title,substr(r.prompt,1,100)) title,r.native,
+                (SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1) summary,
+                (SELECT max(rowid) FROM sessions WHERE thread=r.id) recent,
                 EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND state IN ('queued','running')) active
                 FROM sessions r WHERE r.thread=r.id AND r.id!=?1 AND r.archived=0 AND coalesce(r.leader,r.id)=?2)
-                SELECT json_object('id',id,'name',title,'machine',machine,'agent',agent,'workspace',workspace,'active',active)
-                FROM peers WHERE (?3 OR active) AND (instr(lower(coalesce(title,'')),lower(?4)) OR instr(id,?4)) LIMIT 100",params![caller,group,inactive,search])?;
+                SELECT json_object('id',id,'name',title,'machine',machine,'agent',agent,'workspace',workspace,'active',active,'summary',summary)
+                FROM peers WHERE (?3 OR active) AND (instr(lower(coalesce(title,'')),lower(?4)) OR instr(id,?4)
+                    OR instr(lower(workspace),lower(?4)) OR instr(lower(native),lower(?4)) OR instr(lower(summary),lower(?4)))
+                ORDER BY recent DESC LIMIT ?5",params![caller,group,inactive,search,limit])?;
             json!({"caller":caller,"sessions":rows})
         }
         Some("inspect_peer") => {
             let target = args["sessionId"].as_str().ok_or(bad)?;
-            if !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND id=thread AND archived=0 AND coalesce(leader,id)=?2)",params![target,group],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::FORBIDDEN);}
+            let session = query(&db, "SELECT json_object('id',id,'name',coalesce(title,substr(prompt,1,100)),
+                'machine',machine,'workspace',workspace,'agent',agent,
+                'active',EXISTS(SELECT 1 FROM sessions t WHERE t.thread=r.id AND t.state IN ('queued','running')))
+                FROM sessions r WHERE id=?1 AND id=thread AND archived=0 AND coalesce(leader,id)=?2",
+                params![target,group])?.pop().ok_or(StatusCode::FORBIDDEN)?;
             let messages = query(
                 &db,
-                "SELECT json_object('prompt',substr(prompt,1,4096),'output',substr(output,1,8192),'state',state) FROM sessions WHERE thread=?1 ORDER BY rowid DESC LIMIT 30",
-                [target],
+                "SELECT json_object('prompt',substr(prompt,1,4096),'output',substr(output,1,8192),'state',state) FROM sessions WHERE thread=?1 ORDER BY rowid DESC LIMIT ?2",
+                params![target, limit],
             )?;
-            json!({"id":target,"messages":messages})
+            json!({"id":target,"session":session,"messages":messages})
         }
         Some(op @ ("ping_peer" | "spawn_peer")) if parts[0] == "delegate" => {
             let tx = db.transaction().map_err(|_| INTERNAL)?;

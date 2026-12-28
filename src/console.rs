@@ -137,13 +137,40 @@ impl Console {
     }
 
     pub async fn inspect(&self, id: &str) -> Result<String, Error> {
+        self.inspect_limit(id, 30).await
+    }
+
+    pub async fn inspect_limit(&self, id: &str, limit: usize) -> Result<String, Error> {
+        if !(1..=100).contains(&limit) {
+            return Err("limit must be between 1 and 100".into());
+        }
         if self.peer {
             return Ok(self
-                .peer_call("inspect_peer", json!({"sessionId":id}))
+                .peer_call("inspect_peer", json!({"sessionId":id,"limit":limit}))
                 .await?
                 .to_string());
         }
-        Ok(self.lookup(id).await?.to_string())
+        let mut result = self.lookup(id).await?;
+        let messages = result["messages"].as_array_mut().ok_or("invalid history")?;
+        while messages.len() < limit && !messages.is_empty() && messages.len() % 40 == 0 {
+            let before = messages.last().unwrap()["seq"]
+                .as_i64()
+                .ok_or("invalid cursor")?;
+            let page = self
+                .fleet(&[
+                    ("thread", id),
+                    ("exact", id),
+                    ("before", &before.to_string()),
+                ])
+                .await?;
+            let rows = page["messages"].as_array().ok_or("invalid history")?;
+            if rows.is_empty() {
+                break;
+            }
+            messages.extend(rows.iter().cloned());
+        }
+        messages.truncate(limit);
+        Ok(result.to_string())
     }
 
     async fn send(&self, mut body: Value) -> Result<String, Error> {
