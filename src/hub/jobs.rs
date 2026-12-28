@@ -72,6 +72,9 @@ pub(super) async fn write(
     )?
     .pop();
     let now = now()?;
+    let was_running = existing
+        .as_ref()
+        .is_some_and(|old| old["status"] == "running");
     let mut job = if patch {
         let prior = existing.ok_or(StatusCode::NOT_FOUND)?;
         if let Some(run) = body.as_object_mut().unwrap().remove("expectedRunId")
@@ -137,6 +140,8 @@ pub(super) async fn write(
             continue;
         }
         let ok = match field.as_str() {
+            "wakeOnTerminal" if !patch => v.is_boolean(),
+            "wakePrompt" if !patch => valid(v, 2048),
             "label" => valid(v, 200),
             "unit" => valid(v, 64),
             "detail" => v.as_str().is_some_and(|s| s.chars().count() <= 500),
@@ -150,12 +155,33 @@ pub(super) async fn write(
         }
         job[field] = v.clone();
     }
-    if !valid(&job["label"], 200) {
+    if !valid(&job["label"], 200)
+        || job.get("wakePrompt").is_some() && job["wakeOnTerminal"] != true
+    {
         return Err(bad);
     }
     job["heartbeatAt"] = json!(now);
     job["updatedAt"] = json!(now);
     tx.execute("INSERT INTO session_jobs(thread,name,body) VALUES(?1,?2,?3) ON CONFLICT(thread,name) DO UPDATE SET body=excluded.body",params![id,key,job.to_string()]).map_err(|_|INTERNAL)?;
+    if patch && was_running && job["status"] != "running" && job["wakeOnTerminal"] == true {
+        let mut prompt = format!(
+            "Background job {} {}.",
+            json!(key),
+            job["status"].as_str().ok_or(bad)?
+        );
+        if let Some(detail) = job["detail"].as_str() {
+            prompt.push_str(&format!("\nJob detail (data): {}", json!(detail)));
+        }
+        if let Some(next) = job["wakePrompt"].as_str() {
+            prompt.push_str(&format!("\n{next}"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO job_wakes(thread,name,run,prompt,settled)
+          SELECT ?1,?2,?3,?4,EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='running')",
+            params![id, key, job["runId"].as_str().ok_or(INTERNAL)?, prompt],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"job":job})))
@@ -205,4 +231,26 @@ pub(super) async fn clear_stale(
     }
     hub.notify();
     Ok(Json(json!({"ok":true})))
+}
+
+pub(super) fn wake(db: &mut Connection, machine: &str) -> Result<bool, StatusCode> {
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    let row:Option<i64>=tx.query_row("SELECT w.rowid FROM job_wakes w JOIN sessions s ON s.id=w.thread
+        JOIN machines m ON m.name=s.machine
+        WHERE w.settled=0 AND s.machine=?1 AND s.archived=0 AND s.native IS NOT NULL
+        AND s.agent IN (SELECT value FROM json_each(m.agents)) AND s.workspace IN (SELECT value FROM json_each(m.workspaces))
+        AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=s.id AND expires>unixepoch())
+        AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=s.id AND state IN ('running','queued'))
+        ORDER BY w.rowid LIMIT 1",[machine],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+    let Some(row) = row else { return Ok(false) };
+    tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt)
+        SELECT ?1,s.id,s.machine,s.workspace,s.agent,w.prompt FROM job_wakes w JOIN sessions s ON w.thread=s.id WHERE w.rowid=?2",
+        params![uuid::Uuid::new_v4().to_string(),row]).map_err(|_|INTERNAL)?;
+    tx.execute(
+        "UPDATE job_wakes SET settled=1,prompt='' WHERE rowid=?1",
+        [row],
+    )
+    .map_err(|_| INTERNAL)?;
+    tx.commit().map_err(|_| INTERNAL)?;
+    Ok(true)
 }

@@ -340,7 +340,30 @@ impl Console {
         args: &[&str],
     ) -> Result<(), Error> {
         let (program, args) = args.split_first().ok_or("missing job command")?;
-        let (mut body, end, wake) = job_options("run", options)?;
+        let mut inferred = options.to_vec();
+        let deadline;
+        if std::path::Path::new(program)
+            .file_name()
+            .is_some_and(|n| n == "sleep")
+            && !args.is_empty()
+            && args.iter().all(|n| n.parse::<u32>().is_ok())
+        {
+            if options
+                .windows(2)
+                .any(|pair| pair == ["--progress", "unknown"])
+            {
+                return Err("numeric sleep requires countdown progress".into());
+            }
+            if !options.contains(&"--progress") && !options.contains(&"--until") {
+                let seconds: u64 = args
+                    .iter()
+                    .map(|n| u64::from(n.parse::<u32>().unwrap()))
+                    .sum();
+                deadline = format!("{seconds}s");
+                inferred.extend(["--progress", "until", "--until", &deadline]);
+            }
+        }
+        let (mut body, end, wake) = job_options("run", &inferred)?;
         if body.get("status").is_some() || body.get("runId").is_some() {
             return Err("run controls its own status and id".into());
         }
@@ -353,6 +376,9 @@ impl Console {
             .find(|j| j["key"] == key)
             .map(|j| &j["runId"]);
         let run = uuid::Uuid::new_v4().to_string();
+        if wake {
+            body["wakeOnTerminal"] = json!(true);
+        }
         body["runId"] = json!(run);
         body["replaceFromRunId"] = json!(previous);
         self.client
@@ -386,16 +412,19 @@ impl Console {
             }
         }.await;
         let success = result.as_ref().is_ok_and(|s| s.success());
-        patch(json!({"expectedRunId":run,"status":if success{"completed"}else{"failed"}}))
-            .await?
-            .error_for_status()?;
-        if wake {
-            let message = format!(
-                "Background job {} {}.",
-                json!(key),
-                if success { "completed" } else { "failed" }
-            );
-            self.deliver(thread, &message, true, "queue", false).await?;
+        let terminal = json!({"expectedRunId":run,"status":if success{"completed"}else{"failed"}});
+        let started = std::time::Instant::now();
+        loop {
+            let result = patch(terminal.clone()).await;
+            let transient = match &result {
+                Ok(res) => matches!(res.status().as_u16(), 502..=504),
+                Err(e) => e.is_connect() || e.is_timeout(),
+            };
+            if !transient || started.elapsed().as_secs() >= 600 {
+                result?.error_for_status()?;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
         let status = result?;
         if !success {
@@ -643,6 +672,7 @@ fn job_options(action: &str, args: &[&str]) -> Result<(Value, Option<i64>, bool)
                 until = Some(text);
                 continue;
             }
+            "--wake-prompt" if action == "run" => ("wakePrompt", json!(text)),
             "--run-id" => ("runId", json!(text)),
             "--expected-run-id" => ("expectedRunId", json!(text)),
             "--started-at" => ("startedAt", json!(text.parse::<u64>()?)),

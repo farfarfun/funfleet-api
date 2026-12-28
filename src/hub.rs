@@ -443,7 +443,7 @@ async fn edit(
 async fn remove(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
-    if db.execute("DELETE FROM sessions WHERE thread=?1 AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=1)
+    if db.execute("DELETE FROM sessions WHERE thread=?1 AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=1) AND NOT EXISTS(SELECT 1 FROM session_jobs WHERE thread=?1 AND body->>'status'='running')
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running'))",[&id]).map_err(|_| INTERNAL)?==0 {
         return Err(StatusCode::CONFLICT);
     }
@@ -722,6 +722,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     if request.busy {
         return Ok(Json(Value::Null));
     }
+    if jobs::wake(&mut db, name)? {
+        hub.notify();
+    }
     if receipts::deliver(&mut db, name, request.parallel.unwrap_or(1).clamp(1, 4))? {
         hub.notify();
     }
@@ -933,6 +936,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     graph::init(&db)?;
     receipts::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         github::init(&db)?;
