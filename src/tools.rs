@@ -6,6 +6,8 @@ use tokio::sync::watch;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Tool {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
     title: String,
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +69,7 @@ pub(super) fn record(
     title: Option<&str>,
     status: &str,
     event: &Value,
+    parent: Option<&str>,
 ) {
     let Some(id) = id.as_str().filter(|s| !s.is_empty() && s.len() <= 256) else {
         return;
@@ -86,6 +89,7 @@ pub(super) fn record(
             }
             items.push(Tool {
                 id: id.to_string(),
+                parent_id: None,
                 title: "tool".into(),
                 status: String::new(),
                 exit_code: None,
@@ -95,6 +99,11 @@ pub(super) fn record(
             });
             items.last_mut().unwrap()
         };
+        if item.parent_id.is_none()
+            && let Some(parent) = parent.filter(|p| !p.is_empty() && p.len() <= 256 && *p != id)
+        {
+            item.parent_id = Some(parent.to_owned());
+        }
         // ACP may send content or title alone, even after the terminal update.
         let partial = event["sessionUpdate"] == "tool_call_update" && !event["status"].is_string();
         if item.status.is_empty()
@@ -143,6 +152,9 @@ pub(super) fn encode(mut items: Vec<Tool>) -> Result<String, axum::http::StatusC
         || items.iter().any(|t| {
             t.id.is_empty()
                 || t.id.len() > 256
+                || t.parent_id
+                    .as_ref()
+                    .is_some_and(|p| p.is_empty() || p.len() > 256 || p == &t.id)
                 || t.title.len() > 1024
                 || t.command.as_ref().is_some_and(|v| v.len() > 2048)
                 || t.output.as_ref().is_some_and(|v| v.len() > 2048)

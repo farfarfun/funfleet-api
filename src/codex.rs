@@ -402,6 +402,7 @@ pub(super) async fn execute(
                                 "in_progress"
                             }),
                         item,
+                        None,
                     );
                 }
                 Some("thread/tokenUsage/updated") => {
