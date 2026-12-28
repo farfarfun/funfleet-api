@@ -287,7 +287,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL
         UNION ALL SELECT json_object('task',q.task,'key',q.key,'question',1,'details',q.details,'machine',s.machine,'agent',s.agent,'thread',s.thread,'afterTurn',1)
         FROM optional_questions q JOIN sessions s ON q.task=s.id JOIN sessions r ON s.thread=r.id
-        WHERE r.archived=0 AND r.native IS NOT NULL LIMIT 64",[])?;
+        WHERE r.archived=0 AND r.native IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
         json!({"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
@@ -609,7 +610,9 @@ async fn decide(
     {
         let tx = db.transaction().map_err(|_| INTERNAL)?;
         let details:String=tx.query_row(
-            "DELETE FROM optional_questions WHERE task=?1 AND key=?2 RETURNING details",
+            "DELETE FROM optional_questions WHERE task=?1 AND key=?2
+            AND NOT EXISTS(SELECT 1 FROM sessions old JOIN sessions active ON active.thread=old.thread
+                WHERE old.id=?1 AND active.state='running') RETURNING details",
             params![id,req.key],|r|r.get(0)
         ).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)?;
         if req.allow{
