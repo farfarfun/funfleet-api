@@ -203,6 +203,10 @@ pub(super) async fn execute(
                         &json!({"input_tokens":total["inputTokens"],"output_tokens":total["outputTokens"],"cached_input_tokens":total["cachedInputTokens"]}),
                         Agent::Codex,
                     );
+                    if let Some(u) = usage.as_mut() {
+                        u.context_window = p["tokenUsage"]["modelContextWindow"].as_u64();
+                        u.context_used = p["tokenUsage"]["last"]["totalTokens"].as_u64();
+                    }
                 }
                 Some("turn/completed") if p["turn"]["id"] == turn => {
                     if p["turn"]["status"] != "completed" || progress.borrow().is_empty() {

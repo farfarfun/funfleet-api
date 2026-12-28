@@ -135,6 +135,8 @@ pub(super) fn codex_delta(db: &Connection, id: &str, usage: &Usage) -> rusqlite:
     if let Some(previous) = previous.and_then(|s| serde_json::from_str::<Usage>(&s).ok()) {
         let delta = || {
             Some(Usage {
+                context_window: usage.context_window,
+                context_used: usage.context_used,
                 input_tokens: usage.input_tokens.checked_sub(previous.input_tokens)?,
                 output_tokens: usage.output_tokens.checked_sub(previous.output_tokens)?,
                 cache_read_tokens: usage

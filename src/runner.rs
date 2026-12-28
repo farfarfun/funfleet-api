@@ -179,7 +179,8 @@ async fn execute(
             cmd.arg("-");
         }
         Agent::Claude => {
-            if !task.files.is_empty() {
+            let control = env::var("FUNFLEET_CLAUDE_CONTROL").as_deref() == Ok("1");
+            if control || !task.files.is_empty() {
                 cmd.args(["--input-format", "stream-json"]);
                 let mut content = vec![serde_json::json!({"type":"text","text":task.prompt})];
                 for file in &task.files {
@@ -207,6 +208,10 @@ async fn execute(
             }
             if let Some(id) = &task.resume {
                 cmd.args(["--resume", id]);
+            }
+            if control {
+                cmd.args(["--permission-prompt-tool", "stdio"]);
+                return claude_control(cmd, task, progress, approval.tools).await;
             }
         }
         _ => unreachable!(),
@@ -500,6 +505,8 @@ impl Usage {
         }
         let output_tokens = count(output)?;
         (input_tokens >= cached && (input_tokens > 0 || output_tokens > 0)).then_some(Self {
+            context_used: None,
+            context_window: None,
             input_tokens,
             output_tokens,
             cache_read_tokens,
@@ -592,4 +599,89 @@ fn agent_command(agent: Agent) -> Command {
         cmd.env_remove(key);
     }
     cmd
+}
+
+async fn claude_control(
+    cmd: Command,
+    task: Task,
+    progress: watch::Sender<String>,
+    tools: tools::Updates,
+) -> Report {
+    use serde_json::json;
+    use std::io;
+    let mut transcript = Transcript::default();
+    let run = async {
+        let mut io = funfleet_core::Lines::spawn(cmd, 4 * 1024 * 1024)?;
+        let request = json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}});
+        io.send(&serde_json::to_vec(&request)?).await?;
+        let mut initialized = false;
+        loop {
+            let line = io.receive().await?;
+            let event: Value = serde_json::from_slice(&line)?;
+            match event["type"].as_str() {
+                Some("control_request") => {
+                    let denied = json!({"type":"control_response","response":{"subtype":"error","request_id":event["request_id"],"error":"Tool use disabled"}});
+                    io.send(&serde_json::to_vec(&denied)?).await?;
+                }
+                Some("control_response")
+                    if event["response"]["request_id"] == "init" && !initialized =>
+                {
+                    if event["response"]["subtype"] != "success" {
+                        return Err(io::Error::other("Claude initialization refused"));
+                    }
+                    initialized = true;
+                    io.send(task.prompt.trim_end().as_bytes()).await?;
+                }
+                _ if initialized => {
+                    transcript.accept(&line, &tools);
+                    if transcript.output.len() > 196608 {
+                        return Err(io::Error::other("output limit exceeded"));
+                    }
+                    if *progress.borrow() != transcript.output {
+                        progress.send_replace(transcript.output.clone());
+                    }
+                    if event["type"] == "result" {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A failed optional context query must not discard the completed response.
+        if let Some(usage) = transcript.usage.as_mut() {
+            let query = async {
+                io.send(br#"{"type":"control_request","request_id":"context","request":{"subtype":"get_context_usage"}}"#).await?;
+                loop {
+                    let v: Value = serde_json::from_slice(&io.receive().await?)?;
+                    if v["type"] == "control_response" && v["response"]["request_id"] == "context" {
+                        let context = &v["response"]["response"];
+                        usage.context_window = context["maxTokens"].as_u64();
+                        usage.context_used = context["totalTokens"].as_u64();
+                        return Ok::<_, io::Error>(());
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(3), query).await;
+        }
+        Ok(())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(300), run)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let resume = transcript.resume.filter(|id| {
+        uuid::Uuid::parse_str(id).is_ok()
+            && task.resume.as_ref().is_none_or(|original| original == id)
+    });
+    let success =
+        result.is_ok() && !transcript.failed && resume.is_some() && !transcript.output.is_empty();
+    Report {
+        id: task.id,
+        success,
+        resume,
+        usage: transcript.usage,
+        output: match result {
+            Ok(()) => transcript.output,
+            Err(err) => err.to_string().chars().take(4096).collect(),
+        },
+    }
 }
