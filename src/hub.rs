@@ -307,17 +307,18 @@ async fn snapshot(
         "SELECT json_object('id',id,'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'translatedPrompt',translated,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
-    if f.before.is_none()
-        && let Some(source) = &f.thread
+    if let Some(source) = &f.thread
         && let Some(latest) = messages.first_mut()
         && branch::fork_source(&db, source, None).is_ok()
     {
-        latest["canForkLatest"] = json!(true);
+        if f.before.is_none() {
+            latest["canForkLatest"] = json!(true);
+        }
         let rewind = branch::check_rewind(&db, source).is_ok();
         let previous = query(
             &db,
-            "SELECT json_quote(id) FROM (SELECT id,lead(id) OVER(ORDER BY rowid DESC) prior FROM sessions WHERE thread=?1 ORDER BY rowid DESC LIMIT 40) JOIN codex_turns ON task=prior",
-            [source],
+            "SELECT json_quote(id) FROM (SELECT id,lead(id) OVER(ORDER BY rowid DESC) prior FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40) JOIN codex_turns ON task=prior",
+            params![source, f.before.unwrap_or(i64::MAX)],
         )?;
         for row in &mut messages {
             if previous.contains(&row["id"]) {
