@@ -4,6 +4,7 @@ mod branch;
 mod groups;
 mod jobs;
 mod machine;
+mod peer;
 mod read;
 mod scratch;
 mod settings;
@@ -629,15 +630,20 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     if request.busy {
         return Ok(Json(Value::Null));
     }
-    let task=db.query_row("UPDATE sessions SET state='running',started=unixepoch() WHERE rowid=(
+    let nonce = request.peers.then(|| uuid::Uuid::new_v4().to_string());
+    let mut task=db.query_row("UPDATE sessions SET state='running',started=unixepoch(),peer_nonce=?5 WHERE rowid=(
         SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
         WHERE s.machine=?1 AND s.state='queued' AND coalesce(s.scheduled,0)<=unixepoch()
         AND s.workspace IN (SELECT value FROM json_each(?4)) AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
         AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?3
         AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.thread=s.thread AND busy.state='running')
         ORDER BY s.priority DESC,s.rowid LIMIT 1)
-        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread)",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces],|r|Ok(json!({"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
-    if task.is_some() {
+        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread)",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce],|r|Ok(json!({"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
+    if let Some(task) = &mut task {
+        if let Some(nonce) = nonce {
+            let id = task["id"].as_str().ok_or(INTERNAL)?;
+            task["peer_token"] = json!(peer::issue(hub, id, &nonce));
+        }
         hub.notify();
     }
     Ok(Json(task.unwrap_or(Value::Null)))
@@ -801,6 +807,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
           PRAGMA user_version=15; COMMIT;",
         )?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 15 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN peer_nonce TEXT; PRAGMA user_version=16; COMMIT;")?;
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
@@ -869,6 +878,7 @@ pub async fn hub() -> Result<(), Error> {
                 .delete(jobs::clear),
         )
         .route("/api/sessions/{id}/branch", post(branch::create))
+        .route("/api/v1/peer", post(peer::tool))
         .route("/api/auth", post(auth::exchange))
         .route("/api/hub-settings", get(settings::get).put(settings::put))
         .route(

@@ -157,6 +157,11 @@ async fn execute(
     };
     let mut cmd = agent_command(task.agent);
     cmd.current_dir(&root);
+    if let Some(token) = task.peer_token.take()
+        && env::var("FUNFLEET_PEERS").as_deref() == Ok("1")
+    {
+        cmd.env("FUNFLEET_PEER_TOKEN", token);
+    }
     if task.fast
         && (task.agent != Agent::Codex
             || env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() != Ok("1"))
@@ -362,6 +367,7 @@ async fn run_slot(
     codex_models: Option<Vec<String>>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
         codex_models,
         steer_ack: None,
@@ -587,13 +593,8 @@ async fn discover() -> Result<Vec<Agent>, Error> {
         }
     }
     for agent in enabled {
-        let mut check = Command::new(agent.binary());
-        check
-            .arg("--version")
-            .env_remove("FUNFLEET_RUNNER_TOKEN")
-            .env_remove("FUNFLEET_TOKEN")
-            .env_remove("FUNFLEET_NAMESPACES")
-            .env_remove("FUNFLEET_RUNNERS");
+        let mut check = agent_command(agent);
+        check.arg("--version");
         if matches!(
             funfleet_core::capture(check, "", 4096, Duration::from_secs(5)).await,
             Ok((true, output)) if !output.contains("kimi-cli is no longer maintained")
@@ -608,6 +609,7 @@ fn agent_command(agent: Agent) -> Command {
     let mut cmd = Command::new(agent.binary());
 
     for key in [
+        "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_TOKEN",
         "FUNFLEET_RUNNERS",
         "FUNFLEET_NAMESPACES",

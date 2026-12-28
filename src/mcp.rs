@@ -1,0 +1,93 @@
+use super::{Error, runner};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Read, Write};
+
+fn tools() -> Value {
+    let mut tools = Vec::new();
+    for (name, description, field) in [
+        (
+            "list_peers",
+            "List sessions in this group",
+            "includeInactive",
+        ),
+        (
+            "search_peers",
+            "Search group sessions by title or ID",
+            "query",
+        ),
+        (
+            "inspect_peer",
+            "Read recent messages from a group session",
+            "sessionId",
+        ),
+        ("change_title", "Rename this session", "title"),
+    ] {
+        let optional = field == "includeInactive";
+        tools.push(json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","properties":{(field):{"type":if optional {"boolean"} else {"string"}}},
+            "required":if optional {vec![]} else {vec![field]}, "additionalProperties":false
+        }}));
+    }
+    json!({"tools":tools})
+}
+
+pub async fn mcp() -> Result<(), Error> {
+    let token = std::env::var("FUNFLEET_PEER_TOKEN")?;
+    let (client, base) = runner::connection()?;
+    let url = base.join("/api/v1/peer")?;
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let size = input.by_ref().take(65537).read_until(b'\n', &mut line)?;
+        if size == 0 {
+            return Ok(());
+        }
+        if size > 65536 {
+            return Err("oversized MCP frame".into());
+        }
+        let Ok(req) = serde_json::from_slice::<Value>(&line) else {
+            println!(
+                r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32700,"message":"Parse error"}}}}"#
+            );
+            continue;
+        };
+        let mut reply = json!({"jsonrpc":"2.0","id":req["id"]});
+        let params = &req["params"];
+        if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
+            reply["error"] = json!({"code":-32600,"message":"Invalid request"});
+        } else if req.get("id").is_none() {
+            continue;
+        } else {
+            match req["method"].as_str() {
+                Some("initialize") => {
+                    let version = match params["protocolVersion"].as_str() {
+                        Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
+                        _ => "2025-11-25",
+                    };
+                    reply["result"] = json!({"protocolVersion":version,"capabilities":{"tools":{}},
+                        "serverInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}});
+                }
+                Some("ping") => reply["result"] = json!({}),
+                Some("tools/list") => reply["result"] = tools(),
+                Some("tools/call") => {
+                    let response = client
+                        .post(url.clone())
+                        .bearer_auth(&token)
+                        .json(params)
+                        .send()
+                        .await;
+                    let result = match response {
+                        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                        _ => None,
+                    };
+                    reply["result"] = json!({"isError":result.is_none(),"content":[{"type":"text",
+                        "text":result.map(|v|v.to_string()).unwrap_or_else(||"Peer request denied or unavailable".into())}]});
+                }
+                _ => reply["error"] = json!({"code":-32601,"message":"Method not found"}),
+            }
+        }
+        println!("{reply}");
+        io::stdout().flush()?;
+    }
+}

@@ -5,6 +5,8 @@ mod project;
 pub use console::Console;
 mod acp;
 mod hub;
+mod mcp;
+pub use mcp::mcp;
 mod pi;
 mod runner;
 mod tools;
@@ -65,6 +67,7 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    peer_token: Option<String>,
     worktree: Option<String>,
     #[serde(default)]
     fast: bool,
@@ -101,6 +104,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    peers: bool,
     #[serde(default)]
     worktrees: bool,
     codex_models: Option<Vec<String>>,
