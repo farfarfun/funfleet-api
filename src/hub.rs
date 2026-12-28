@@ -1053,6 +1053,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS message_keys(thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,local TEXT NOT NULL,delivery TEXT UNIQUE NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(thread,local));")?;
     uploads::init(&db)?;
     messages::init(&db)?;
+    scratch::init(&db)?;
     devices::init(&db)?;
     graph::init(&db)?;
     receipts::init(&db)?;
@@ -1210,6 +1211,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             post(github::recheck),
         )
         .route("/api/hub-settings", get(settings::get).put(settings::put))
+        .route("/api/sessions/{id}/scratchlist/limits",get(scratch::limits))
+        .route("/api/sessions/{id}/scratchlist/upload",post(scratch::upload))
+        .route("/api/sessions/{id}/scratchlist/attachments/{file}",get(scratch::download).delete(scratch::discard))
         .route(
             "/api/sessions/{id}/scratchlist",
             get(scratch::list).post(scratch::create),

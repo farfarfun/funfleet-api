@@ -43,11 +43,7 @@ pub(super) async fn upload(
     Json(input): Json<Upload>,
 ) -> Reply {
     hub.authorize(&h)?;
-    let file = attachments::File {
-        name: input.filename,
-        mime: input.mime_type,
-        data: input.content,
-    };
+    let file = input.file();
     let size = file
         .bytes()
         .filter(|b| !b.is_empty())
@@ -303,4 +299,14 @@ pub(super) async fn abort(
     )
     .map_err(|_| INTERNAL)?;
     Ok(Json(json!({"success":true})))
+}
+
+impl Upload {
+    pub(super) fn file(self) -> attachments::File {
+        attachments::File {
+            name: self.filename,
+            mime: self.mime_type,
+            data: self.content,
+        }
+    }
 }
