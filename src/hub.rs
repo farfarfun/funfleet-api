@@ -273,7 +273,7 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
         if updated == 1
             && let Some(id) = report.resume.filter(|id| !id.is_empty() && id.len() <= 512)
         {
-            tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL AND (agent NOT IN ('codex','claude') OR ?3)",
+            tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL AND (agent NOT IN ('codex','claude','pi') OR ?3)",
                 params![id,report.id,uuid::Uuid::parse_str(&id).is_ok()]).map_err(|_|INTERNAL)?;
         }
         tx.commit().map_err(|_| INTERNAL)?;

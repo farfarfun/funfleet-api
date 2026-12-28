@@ -1,5 +1,6 @@
 mod acp;
 mod hub;
+mod pi;
 mod runner;
 pub use hub::hub;
 pub use runner::runner;
@@ -11,6 +12,7 @@ type Error = Box<dyn std::error::Error>;
 enum Agent {
     Codex,
     Claude,
+    Pi,
     Cursor,
     Grok,
     Copilot,
@@ -30,7 +32,7 @@ impl Agent {
     }
     fn acp(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Codex | Self::Claude => None,
+            Self::Codex | Self::Claude | Self::Pi => None,
             Self::Grok => Some(&["agent", "stdio"]),
             Self::Copilot => Some(&["--acp", "--stdio"]),
             Self::Dsh => Some(&["--profile", "acp"]),
@@ -42,6 +44,7 @@ impl Agent {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Pi => "pi",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::Copilot => "copilot",

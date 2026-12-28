@@ -75,6 +75,7 @@ async fn execute(
         return acp::execute(cmd, root, task, progress, approval).await;
     }
     match task.agent {
+        Agent::Pi => return pi::execute(cmd, task, progress).await,
         Agent::Codex => {
             cmd.args(["exec", "--json", "--sandbox", "read-only"]);
             if let Some(model) = &task.model {
@@ -169,7 +170,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
         .timeout(Duration::from_secs(6))
         .build()?;
     let mut agents = vec![];
-    let mut enabled = vec![Agent::Codex, Agent::Claude];
+    let mut enabled = vec![Agent::Codex, Agent::Claude, Agent::Pi];
     if let Ok(config) = env::var("FUNFLEET_ACP") {
         for agent in serde_json::from_str::<Vec<Agent>>(&config)? {
             if agent.acp().is_none() || enabled.contains(&agent) {
