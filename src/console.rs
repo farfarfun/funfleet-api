@@ -665,23 +665,8 @@ impl Console {
                 }
                 command.stdin(std::process::Stdio::null());
             }
-            let mut child = command
-                .args(args)
-                .env_remove("FUNFLEET_PEER_TOKEN")
-                .env_remove("FUNFLEET_TOKEN")
-                .env_remove("FUNFLEET_GITHUB_KEY")
-                .env_remove("FUNFLEET_TRANSCRIPTION_KEY")
-                .env_remove("FUNFLEET_OPENAI_TRANSCRIPTION_KEY")
-                .env_remove("FUNFLEET_GROQ_TRANSCRIPTION_KEY")
-                .env_remove("FUNFLEET_ELEVENLABS_TRANSCRIPTION_KEY")
-                .env_remove("FUNFLEET_DEEPGRAM_TRANSCRIPTION_KEY")
-                .env_remove("FUNFLEET_TRANSLATION_KEY")
-                .env_remove("TELEGRAM_BOT_TOKEN")
-                .env_remove("FUNFLEET_RUNNER_TOKEN")
-                .env_remove("FUNFLEET_RUNNERS")
-                .env_remove("FUNFLEET_NAMESPACES")
-                .kill_on_drop(true)
-                .spawn()?;
+            runner::clear_hub_credentials(&mut command);
+            let mut child = command.args(args).kill_on_drop(true).spawn()?;
             let status = child.wait().await?;
             if !status.success() {
                 return Err(format!("job exited with {status}").into());

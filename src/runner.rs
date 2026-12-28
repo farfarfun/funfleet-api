@@ -738,7 +738,11 @@ async fn discover() -> Result<Vec<Agent>, Error> {
 
 pub(super) fn agent_command(agent: Agent) -> Command {
     let mut cmd = Command::new(agent.binary());
+    clear_hub_credentials(&mut cmd);
+    cmd
+}
 
+pub(super) fn clear_hub_credentials(cmd: &mut Command) {
     for key in [
         "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_GITHUB_KEY",
@@ -756,7 +760,6 @@ pub(super) fn agent_command(agent: Agent) -> Command {
     ] {
         cmd.env_remove(key);
     }
-    cmd
 }
 
 fn quota_reset(reset: &Value) -> Option<u64> {
