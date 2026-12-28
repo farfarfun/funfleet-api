@@ -1032,6 +1032,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 18 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN deny_tools INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=19; COMMIT;")?;
     }
+    db.execute_batch("CREATE TEMP TABLE pairing(id INTEGER PRIMARY KEY,digest BLOB NOT NULL,expires INTEGER NOT NULL);")?;
     devices::init(&db)?;
     graph::init(&db)?;
     receipts::init(&db)?;
@@ -1166,6 +1167,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/bind", post(telegram::bind))
         .route("/api/auth", post(auth::exchange))
+        .route("/api/pairing",post(auth::pairing))
         .route(
             "/api/settings/github-credential",
             get(github::get).put(github::put).delete(github::clear),

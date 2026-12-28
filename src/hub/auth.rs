@@ -19,6 +19,8 @@ struct Claims {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Login {
+    #[serde(rename = "pairingCode")]
+    pairing: Option<String>,
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
     #[serde(rename = "passkeySession")]
@@ -38,6 +40,37 @@ pub(super) async fn exchange(
     h: HeaderMap,
     Json(login): Json<Login>,
 ) -> LoginResult {
+    if let Some(code) = login.pairing {
+        if login.access_token.is_some()
+            || login.cloudflare.is_some()
+            || login.init_data.is_some()
+            || login.passkey_session.is_some()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let generation = code
+            .strip_prefix("ffpair1.")
+            .and_then(|v| v.split_once('.'))
+            .and_then(|(id, _)| uuid::Uuid::parse_str(id).ok())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let hub = registry
+            .values()
+            .find(|hub| hub.generation == generation)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, code.as_bytes());
+        if hub
+            .lock()?
+            .execute(
+                "DELETE FROM pairing WHERE digest=?1 AND expires>unixepoch()",
+                [digest.as_ref()],
+            )
+            .map_err(|_| INTERNAL)?
+            != 1
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        return issue(hub, json!({"id":1,"firstName":"Paired device"}));
+    }
     if let Some(session) = login.passkey_session {
         if login.access_token.is_some() || login.cloudflare.is_some() || login.init_data.is_some() {
             return Err(StatusCode::BAD_REQUEST);
@@ -124,4 +157,29 @@ pub(super) fn verify(hub: &Hub, token: &str) -> bool {
         && c.iat <= now
         && now < c.exp
         && c.exp.checked_sub(c.iat) == Some(LIFE)
+}
+
+pub(super) async fn pairing(Tenant(hub): Tenant, h: HeaderMap) -> LoginResult {
+    use axum::response::IntoResponse;
+    use ring::rand::SecureRandom;
+    if credential(&h)? != hub.token {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut secret = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| INTERNAL)?;
+    let code = format!("ffpair1.{}.{}", hub.generation, B64.encode(secret));
+    let digest = ring::digest::digest(&ring::digest::SHA256, code.as_bytes());
+    hub.lock()?
+        .execute(
+            "INSERT OR REPLACE INTO pairing VALUES(1,?1,unixepoch()+300)",
+            [digest.as_ref()],
+        )
+        .map_err(|_| INTERNAL)?;
+    Ok((
+        [("cache-control", "no-store")],
+        Json(json!({"code":code,"expiresIn":300})),
+    )
+        .into_response())
 }
