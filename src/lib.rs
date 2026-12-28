@@ -20,7 +20,7 @@ mod screen;
 mod tools;
 mod worktree;
 pub use hub::{github_pr, hub, hub_with_relay};
-pub use runner::{doctor, managed_runner, runner, runner_control};
+pub use runner::{doctor, managed_runner, runner, runner_control, runner_with_roots};
 use serde::{Deserialize, Serialize};
 
 type Error = Box<dyn std::error::Error>;

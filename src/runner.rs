@@ -397,10 +397,10 @@ pub(super) fn connection() -> Result<(Client, Url), Error> {
     Ok((client, base))
 }
 pub async fn runner(root: PathBuf) -> Result<(), Error> {
-    run(root, None).await
+    runner_with_roots(root, None, None).await
 }
 pub async fn managed_runner(root: PathBuf, ready: PathBuf) -> Result<(), Error> {
-    run(root, Some(ready)).await
+    runner_with_roots(root, None, Some(ready)).await
 }
 pub(super) fn workspace_aliases() -> Result<std::collections::BTreeMap<String, PathBuf>, Error> {
     let mut roots: std::collections::BTreeMap<String, PathBuf> =
@@ -421,7 +421,12 @@ pub(super) fn workspace_aliases() -> Result<std::collections::BTreeMap<String, P
     }
     Ok(roots)
 }
-async fn run(root: PathBuf, ready: Option<PathBuf>) -> Result<(), Error> {
+/// Explicit additional roots replace environment aliases, including when empty.
+pub async fn runner_with_roots(
+    root: PathBuf,
+    extra: Option<Vec<PathBuf>>,
+    ready: Option<PathBuf>,
+) -> Result<(), Error> {
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
     let (client, base) = connection()?;
     let endpoint = base.join("/api/v1/poll")?;
@@ -429,7 +434,20 @@ async fn run(root: PathBuf, ready: Option<PathBuf>) -> Result<(), Error> {
     if agents.is_empty() {
         return Err("no supported agents found on PATH".into());
     }
-    let mut roots = workspace_aliases()?;
+    let mut roots = match extra {
+        None => workspace_aliases()?,
+        Some(paths) if paths.len() < 64 => {
+            let mut roots = std::collections::BTreeMap::new();
+            for (index, path) in paths.into_iter().enumerate() {
+                if !path.is_absolute() || !path.is_dir() {
+                    return Err("invalid workspace directory".into());
+                }
+                roots.insert(format!("root-{}", index + 2), path.canonicalize()?);
+            }
+            roots
+        }
+        Some(_) => return Err("too many workspace roots".into()),
+    };
     roots.insert("default".into(), root);
     let parallel = env::var("FUNFLEET_PARALLEL")
         .unwrap_or_else(|_| "1".into())
