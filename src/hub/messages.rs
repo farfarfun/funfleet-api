@@ -176,7 +176,7 @@ pub(super) async fn cancel(
 ) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
-    let message=query(&db,"SELECT json_object('id',s.id,'localId',m.local,'seq',s.rowid*2,'createdAt',s.created*1000,'invokedAt',s.started*1000,
+    let message=query(&db,"SELECT json_object('id',s.id,'localId',m.local,'seq',s.rowid*128,'createdAt',s.created*1000,'invokedAt',s.started*1000,
         'scheduledAt',s.scheduled*1000,'content',json_object('role','user','content',json_object('type','text','text',s.prompt)))
         FROM sessions s LEFT JOIN message_keys m ON m.thread=s.thread AND m.delivery=s.id
         WHERE s.thread=?1 AND s.id=?2 AND s.thread!=s.id
@@ -210,10 +210,28 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         BEGIN
           INSERT INTO message_epochs VALUES(NEW.thread,1) ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
         END;
+        CREATE TRIGGER IF NOT EXISTS message_tools_changed AFTER UPDATE OF tools ON sessions
+        WHEN NEW.tools!=OLD.tools BEGIN
+          INSERT INTO message_epochs VALUES(NEW.thread,1) ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+        END;
         CREATE TEMP VIEW timeline AS
-        SELECT thread,rowid*2 seq,coalesce(started,created)*1000 stamp,id task,0 reply,state FROM sessions
+        SELECT thread,rowid*128 seq,coalesce(started,created)*1000 stamp,id task,0 reply,state,id mid,NULL tool FROM sessions
         WHERE state!='cancelled' OR started IS NOT NULL
-        UNION ALL SELECT thread,rowid*2+1,coalesce(ended,started,created)*1000,id,1,state FROM sessions WHERE output!='';")
+        UNION ALL SELECT thread,rowid*128+127,coalesce(ended,started,created)*1000,id,1,state,'reply:'||id,NULL FROM sessions WHERE output!=''
+        UNION ALL SELECT s.thread,s.rowid*128+1+2*j.key+result,coalesce(s.started,s.created)*1000,s.id,2+result,s.state,
+          iif(result,'result:','tool:')||s.id||':'||j.key,j.value
+          FROM sessions s JOIN json_each(s.tools) j CROSS JOIN (SELECT 0 result UNION ALL SELECT 1)
+          WHERE result=0 OR j.value->>'status' IN ('completed','failed');")?;
+    // A turn reserves two positions per tool (at most 32) and one final reply.
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 20 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+          INSERT INTO message_epochs SELECT id,1 FROM sessions WHERE id=thread
+            ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+          PRAGMA user_version=21; COMMIT;",
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -355,11 +373,16 @@ fn envelopes(
     include_pending: bool,
 ) -> Result<Vec<Value>, StatusCode> {
     let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
-    let rows=query(db,"SELECT json_object('id',iif(t.reply,'reply:'||s.id,s.id),'seq',t.seq,
+    let rows=query(db,"SELECT json_object('id',t.mid,'seq',t.seq,
         'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,s.created*1000),
         'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
-        'contentRevision',iif(t.reply,s.revision,0),'content',json(iif(t.reply,
-          json_object('role','agent','content',json_object('type','codex','data',json_object('type','message','message',s.output))),
+        'contentRevision',iif(t.reply=1,s.revision,0),'content',json(iif(t.reply,
+          json_object('role','agent','content',json_object('type','codex','data',json(CASE t.reply
+            WHEN 1 THEN json_object('type','message','message',s.output)
+            WHEN 2 THEN json_object('type','tool-call','callId',t.tool->>'id','name',t.tool->>'title',
+              'input',json(iif(t.tool->>'command' IS NULL,'{}',json_object('command',t.tool->>'command'))))
+            ELSE json_object('type','tool-call-result','callId',t.tool->>'id','output',coalesce(t.tool->>'output',''),
+              'is_error',json(iif(t.tool->>'status'='failed','true','false'))) END))),
           json_object('role','user','content',json_object('type','text','text',s.prompt)))))
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=s.id
         WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state='queued' AND k.local IS NOT NULL AND t.reply=0))
@@ -375,15 +398,12 @@ pub(super) async fn context(
     hub.authorize(&h)?;
     let db = hub.lock()?;
     let (epoch, _, head) = metadata(&db, &thread)?;
-    let target: Option<Position> = db
-        .query_row(
-            "SELECT stamp,seq FROM timeline WHERE thread=?1 AND iif(reply,'reply:'||task,task)=?2",
-            params![thread, id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| INTERNAL)?;
-    let Some(target) = target else {
+    let tool = id.strip_prefix("tool-call:").map(str::trim);
+    let target:Option<(Position,String)>=db.query_row(
+        "SELECT stamp,seq,mid FROM timeline WHERE thread=?1 AND (mid=?2 OR (reply=2 AND tool->>'id'=?3))
+         ORDER BY mid=?2 DESC,stamp DESC,seq DESC LIMIT 1",
+        params![thread,id,tool],|r|Ok(((r.get(0)?,r.get(1)?),r.get(2)?))).optional().map_err(|_|INTERNAL)?;
+    let Some((target, id)) = target else {
         return Ok(Json(Value::Null));
     };
     let end = head.ok_or(INTERNAL)?;
