@@ -174,7 +174,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'seq',rowid,'priority',priority,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'seq',rowid,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
@@ -187,6 +187,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(default)]
+    files: Vec<attachments::File>,
     id: String,
     thread: Option<String>,
     title: Option<String>,
@@ -218,7 +220,9 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
             .title
             .as_ref()
             .is_some_and(|s| req.thread.is_some() || s.len() > 512 || s.trim().is_empty())
-        || req.prompt.trim().is_empty()
+        || (req.prompt.trim().is_empty() && req.files.is_empty())
+        || (!req.files.is_empty() && req.scheduled.is_some())
+        || !attachments::valid(&req.files)
         || req.prompt.len() > 16384
         || req
             .scheduled
@@ -227,6 +231,7 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
+    let encoded = serde_json::to_string(&req.files).map_err(|_| INTERNAL)?;
     let thread = req.thread.as_ref().unwrap_or(&req.id);
     let args = params![
         req.id,
@@ -237,19 +242,20 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
         req.scheduled,
         req.model,
         req.effort,
-        req.title
+        req.title,
+        encoded
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND seen>=unixepoch()-15 AND value=?3)
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
         AND agent=?3 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10)",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -519,7 +525,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         WHERE s.machine=?1 AND s.state='queued' AND coalesce(s.scheduled,0)<=unixepoch()
         AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running') ORDER BY s.priority DESC,s.rowid LIMIT 1)
-        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort",params![name,agents],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?}))).optional().map_err(|_|INTERNAL)?;
+        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files",params![name,agents],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
     if task.is_some() {
         hub.notify();
     }
@@ -604,6 +610,12 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
         db.execute_batch(
             "BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
           PRAGMA user_version=4; COMMIT;",
+        )?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 4 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN files TEXT NOT NULL DEFAULT '[]';
+          PRAGMA user_version=5; COMMIT;",
         )?;
     }
     Ok(Arc::new(Hub {

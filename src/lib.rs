@@ -1,3 +1,4 @@
+mod attachments;
 mod console;
 mod project;
 pub use console::Console;
@@ -61,6 +62,8 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    #[serde(default)]
+    files: Vec<attachments::File>,
     model: Option<String>,
     effort: Option<String>,
     resume: Option<String>,

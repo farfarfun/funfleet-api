@@ -1,0 +1,115 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct File {
+    pub name: String,
+    pub mime: String,
+    pub data: String,
+}
+
+impl File {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 255
+            || self.name.contains(['/', '\\'])
+            || self.name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let bytes = STANDARD.decode(&self.data).ok()?;
+        match self.mime.as_str() {
+            "image/png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Some(bytes),
+            "image/jpeg" if bytes.starts_with(&[0xff, 0xd8, 0xff]) => Some(bytes),
+            "text/plain" if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() => {
+                Some(bytes)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn valid(files: &[File]) -> bool {
+    files.len() <= 8
+        && files.iter().map(|f| f.data.len()).sum::<usize>() <= 1_398_104
+        && files
+            .iter()
+            .try_fold(0usize, |size, f| {
+                let bytes = f.bytes()?;
+                (!bytes.is_empty()).then_some(size + bytes.len())
+            })
+            .is_some_and(|n| n <= 1048576)
+}
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+
+pub(super) struct ImagePath(pub PathBuf);
+
+impl Drop for ImagePath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl File {
+    pub fn image(&self) -> Value {
+        json!({"type":"image","mimeType":self.mime,"data":self.data})
+    }
+
+    pub fn temporary_image(&self) -> io::Result<ImagePath> {
+        let ext = if self.mime == "image/png" {
+            "png"
+        } else {
+            "jpg"
+        };
+        let path = std::env::temp_dir().join(format!("funfleet-{}.{ext}", uuid::Uuid::new_v4()));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        let guard = ImagePath(path);
+        let bytes = self
+            .bytes()
+            .ok_or_else(|| io::Error::other("invalid image"))?;
+        let result = file.write_all(&bytes);
+        drop(file);
+        result?;
+        Ok(guard)
+    }
+}
+
+pub(super) fn prepare(task: &mut super::Task) -> io::Result<Vec<ImagePath>> {
+    if !valid(&task.files) {
+        return Err(io::Error::other("invalid attachments"));
+    }
+    if task.prompt.trim().is_empty() {
+        task.prompt = "Review the attached files.".into();
+    }
+    let mut paths = vec![];
+    for file in std::mem::take(&mut task.files) {
+        if file.mime == "text/plain" {
+            let text = String::from_utf8(
+                file.bytes()
+                    .ok_or_else(|| io::Error::other("invalid text attachment"))?,
+            )
+            .map_err(io::Error::other)?;
+            task.prompt
+                .push_str(&format!("\n\n{}\n{}", file.name, text));
+        } else if task.agent == super::Agent::Codex {
+            paths.push(file.temporary_image()?);
+        } else {
+            task.files.push(file);
+        }
+    }
+    Ok(paths)
+}

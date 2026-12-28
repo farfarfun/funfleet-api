@@ -24,7 +24,7 @@ async fn run(cmd: Command, task: &Task, progress: &watch::Sender<String>) -> io:
         }
     };
     io.send(&serde_json::to_vec(
-        &json!({"type":"prompt","id":"prompt","message":task.prompt}),
+        &json!({"type":"prompt","id":"prompt","message":task.prompt,"images":task.files.iter().map(attachments::File::image).collect::<Vec<_>>()}),
     )?)
     .await?;
     loop {

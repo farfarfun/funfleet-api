@@ -57,10 +57,21 @@ impl Transcript {
 
 async fn execute(
     root: PathBuf,
-    task: Task,
+    mut task: Task,
     progress: watch::Sender<String>,
     approval: acp::Approval,
 ) -> Report {
+    let images = match attachments::prepare(&mut task) {
+        Ok(images) => images,
+        Err(err) => {
+            return Report {
+                id: task.id,
+                success: false,
+                output: err.to_string(),
+                resume: None,
+            };
+        }
+    };
     let mut cmd = Command::new(task.agent.binary());
     cmd.current_dir(&root);
     for key in [
@@ -88,9 +99,23 @@ async fn execute(
             if let Some(id) = &task.resume {
                 cmd.args(["resume", id]);
             }
+            for image in &images {
+                cmd.arg("--image").arg(&image.0);
+            }
             cmd.arg("-");
         }
         Agent::Claude => {
+            if !task.files.is_empty() {
+                cmd.args(["--input-format", "stream-json"]);
+                let mut content = vec![serde_json::json!({"type":"text","text":task.prompt})];
+                for file in &task.files {
+                    content.push(serde_json::json!({"type":"image","source":{"type":"base64","media_type":file.mime,"data":file.data}}));
+                }
+                task.prompt =
+                    serde_json::json!({"type":"user","message":{"role":"user","content":content}})
+                        .to_string()
+                        + "\n";
+            }
             cmd.args([
                 "-p",
                 "--tools",

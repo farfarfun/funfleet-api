@@ -144,11 +144,13 @@ impl Session {
             )
             .await?;
         }
+        let mut prompt = vec![json!({"type":"text","text":task.prompt})];
+        prompt.extend(task.files.iter().map(attachments::File::image));
         let result = self
             .call(
                 4,
                 "session/prompt",
-                json!({"sessionId":session,"prompt":[{"type":"text","text":task.prompt}]}),
+                json!({"sessionId":session,"prompt":prompt}),
             )
             .await?;
         if result["stopReason"] != "end_turn" {
