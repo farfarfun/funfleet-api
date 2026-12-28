@@ -830,6 +830,10 @@ pub async fn hub() -> Result<(), Error> {
     let app = Router::new()
         .route("/api/sessions/{id}/jobs", get(jobs::list))
         .route(
+            "/api/sessions/{id}/jobs/{key}/clear-stale",
+            post(jobs::clear_stale),
+        )
+        .route(
             "/api/sessions/{id}/jobs/{key}",
             axum::routing::put(jobs::write)
                 .patch(jobs::write)

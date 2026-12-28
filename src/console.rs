@@ -224,3 +224,60 @@ impl Console {
         Ok(())
     }
 }
+
+impl Console {
+    pub async fn change_job(
+        &self,
+        action: &str,
+        thread: &str,
+        key: &str,
+        args: &[&str],
+    ) -> Result<String, Error> {
+        let url = self.jobs_url(thread, Some(key))?;
+        let mut body = json!({});
+        let mut args = args.iter().copied();
+        while let Some(arg) = args.next() {
+            let text = args.next().ok_or("missing job option value")?;
+            let (name, value) = match arg {
+                "--label" | "--unit" | "--detail" | "--status" => (&arg[2..], json!(text)),
+                "--done" | "--remaining" | "--total" => {
+                    let value = text.parse::<f64>()?;
+                    if !value.is_finite() {
+                        return Err("invalid count".into());
+                    }
+                    (&arg[2..], json!(value))
+                }
+                "--progress" if matches!(text, "unknown" | "fraction" | "until") => continue,
+                "--run-id" => ("runId", json!(text)),
+                "--expected-run-id" => ("expectedRunId", json!(text)),
+                "--started-at" => ("startedAt", json!(text.parse::<u64>()?)),
+                _ => return Err("invalid job option".into()),
+            };
+            if body.get(name).is_some() {
+                return Err("duplicate job option".into());
+            }
+            body[name] = value;
+        }
+        let request = match action {
+            "set" => self.client.put(url).json(&body),
+            "update" => self.client.patch(url).json(&body),
+            "clear"
+                if body
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| key == "expectedRunId") =>
+            {
+                self.client.delete(url).query(&body)
+            }
+            _ => return Err("invalid job action or option".into()),
+        };
+        Ok(request
+            .bearer_auth(&self.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?)
+    }
+}

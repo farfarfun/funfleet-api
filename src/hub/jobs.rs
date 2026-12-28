@@ -55,7 +55,11 @@ pub(super) async fn write(
     hub.authorize(&h)?;
     let patch = method == axum::http::Method::PATCH;
     let bad = StatusCode::BAD_REQUEST;
-    if !valid(&json!(key), 128) || key.contains(['/', '\\']) || !body.is_object() {
+    if matches!(key.as_str(), "." | "..")
+        || !valid(&json!(key), 128)
+        || key.contains(['/', '\\'])
+        || !body.is_object()
+    {
         return Err(bad);
     }
     let mut db = hub.lock()?;
@@ -173,6 +177,32 @@ pub(super) async fn clear(
     let db = hub.lock()?;
     check(&db, &id)?;
     if db.execute("DELETE FROM session_jobs WHERE thread=?1 AND name=?2 AND (?3 IS NULL OR body->>'runId'=?3)",params![id,key,f.expected_run_id]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Observed {
+    started_at: i64,
+    heartbeat_at: i64,
+    run_id: String,
+}
+
+pub(super) async fn clear_stale(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((id, key)): Path<(String, String)>,
+    Json(seen): Json<Observed>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    check(&db, &id)?;
+    if db.execute("DELETE FROM session_jobs WHERE thread=?1 AND name=?2 AND body->>'runId'=?3
+        AND body->>'startedAt'=?4 AND body->>'heartbeatAt'=?5 AND body->>'status'='running' AND ?5<?6",
+        params![id,key,seen.run_id,seen.started_at,seen.heartbeat_at,now()?-STALE]).map_err(|_|INTERNAL)?==0{
+        return Err(StatusCode::CONFLICT);
+    }
     hub.notify();
     Ok(Json(json!({"ok":true})))
 }
