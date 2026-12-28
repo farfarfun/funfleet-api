@@ -69,7 +69,7 @@ pub(super) async fn ingest(
                 root.then_some(&history.native),
                 turn.prompt,
                 turn.output,
-                root && history.agent == Agent::Claude
+                root && history.agent != Agent::Codex
             ],
         )
         .map_err(|_| INTERNAL)?;

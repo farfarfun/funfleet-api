@@ -37,6 +37,7 @@ pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Err
     let agent = match agent {
         "codex" => Agent::Codex,
         "claude" => Agent::Claude,
+        "pi" => Agent::Pi,
         _ => return Err("unsupported transcript".into()),
     };
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
@@ -51,12 +52,25 @@ pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Err
         return Err("transcript exceeds 16 MiB".into());
     }
     let mut native = None;
+    let mut previous = Value::Null;
     let mut turns = Vec::<Turn>::new();
     for line in input.lines().filter(|s| !s.trim().is_empty()) {
         let row: Value = serde_json::from_str(line)?;
         let kind = row["type"].as_str().unwrap_or_default();
+        if agent == Agent::Pi && kind != "session" {
+            if native.is_none() || !row["id"].is_string() || row["parentId"] != previous {
+                return Err("non-linear Pi history requires explicit branch selection".into());
+            }
+            previous = row["id"].clone();
+        }
         let payload = &row["payload"];
         let meta = match (agent, kind) {
+            (Agent::Pi, "session") => {
+                if native.is_some() || !row["parentSession"].is_null() {
+                    return Err("unsupported Pi fork".into());
+                }
+                Some((&row["id"], &row["cwd"]))
+            }
             (Agent::Codex, "session_meta") => {
                 if !payload["forked_from_id"].is_null() {
                     return Err("fork history requires its parent transcript".into());
@@ -77,6 +91,7 @@ pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Err
             }
         }
         let (role, body) = match (agent, kind) {
+            (Agent::Pi, "message") => (row["message"]["role"].as_str(), &row["message"]["content"]),
             (Agent::Codex, "response_item") if payload["type"] == "message" => {
                 (payload["role"].as_str(), &payload["content"])
             }
@@ -128,7 +143,7 @@ pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Err
 
 impl History {
     pub(super) fn valid(&self) -> bool {
-        matches!(self.agent, Agent::Codex | Agent::Claude)
+        matches!(self.agent, Agent::Codex | Agent::Claude | Agent::Pi)
             && uuid::Uuid::parse_str(&self.native).is_ok_and(|id| id.to_string() == self.native)
             && (1..=500).contains(&self.turns.len())
             && self
