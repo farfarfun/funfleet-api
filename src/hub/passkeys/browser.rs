@@ -96,16 +96,18 @@ fn authorize(
     response: Value,
     pkce: &str,
 ) -> Result<String, StatusCode> {
-    let login = matches!(op, Ceremony::Login(_));
-    let (ns, id) = match op {
-        Ceremony::Login(state) => authenticate(registry, s, state, response)?,
+    let (ns, credential, registration_name) = match op {
+        Ceremony::Login(state) => {
+            let (ns, id) = authenticate(registry, s, state, response)?;
+            (ns, id, None)
+        }
         Ceremony::Enroll { ns, name, state } => {
-            let hub = registry
-                .values()
-                .find(|hub| hub.namespace == ns)
-                .ok_or(DENIED)?;
-            let id = register(registry, s, hub, name, state, response)?;
-            (ns, id)
+            let pass = verify_registration(s, state, response)?;
+            (
+                ns,
+                serde_json::to_string(&pass).map_err(|_| INTERNAL)?,
+                Some(name),
+            )
         }
         _ => return Err(DENIED),
     };
@@ -113,7 +115,7 @@ fn authorize(
     db.execute("DELETE FROM browser_codes WHERE expires<=unixepoch()", [])
         .map_err(|_| INTERNAL)?;
     let code = random_token()?;
-    if db.execute("INSERT INTO browser_codes SELECT ?1,?2,?3,?4,?5,unixepoch()+60 WHERE (SELECT count(*) FROM browser_codes)<256",params![digest(&code)?,pkce,ns,id,login]).map_err(|_|INTERNAL)?!=1{return Err(StatusCode::TOO_MANY_REQUESTS)}
+    if db.execute("INSERT INTO browser_codes SELECT ?1,?2,?3,?4,?5,unixepoch()+60 WHERE (SELECT count(*) FROM browser_codes)<256",params![digest(&code)?,pkce,ns,credential,registration_name]).map_err(|_|INTERNAL)?!=1{return Err(StatusCode::TOO_MANY_REQUESTS)}
     Ok(code)
 }
 
@@ -169,11 +171,32 @@ pub(in crate::hub) async fn exchange(
         data.verifier.as_bytes(),
     ));
     let db = owner(&registry)?.lock()?;
-    let (ns,id,login):(String,String,bool)=db.query_row("DELETE FROM browser_codes WHERE digest=?1 AND pkce=?2 AND expires>unixepoch() RETURNING namespace,credential,login",params![digest(&data.code)?,pkce],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(DENIED)?;
-    let hub = active_key(&registry, &db, &s, &ns, &id)?;
-    if !login {
+    let (ns, credential, name): (String, String, Option<String>) = db
+        .query_row(
+            "DELETE FROM browser_codes WHERE digest=?1 AND pkce=?2 AND expires>unixepoch()
+         RETURNING namespace,credential,registration_name",
+            params![digest(&data.code)?, pkce],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(DENIED)?;
+    if let Some(name) = name {
+        let hub = registry
+            .values()
+            .find(|hub| hub.namespace == ns)
+            .ok_or(DENIED)?;
+        register(
+            &db,
+            &s,
+            hub,
+            name,
+            serde_json::from_str(&credential).map_err(|_| INTERNAL)?,
+        )?;
         return Ok(Json(json!({"operation":"register"})));
     }
+    let id = credential;
+    let hub = active_key(&registry, &db, &s, &ns, &id)?;
     let mut body = new_session(&db, hub, &s, &id)?;
     body["operation"] = json!("login");
     Ok(Json(body))

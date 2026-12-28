@@ -36,7 +36,7 @@ pub(super) fn init(db: &Connection, raw: &str) -> Result<Arc<Service>, Error> {
     let web = WebauthnBuilder::new(rp, &url)?
         .rp_name("FunFleet")
         .build()?;
-    db.execute_batch("CREATE TEMP TABLE browser_codes(digest BLOB PRIMARY KEY,pkce TEXT NOT NULL,namespace TEXT NOT NULL,credential TEXT NOT NULL,login INTEGER NOT NULL,expires INTEGER NOT NULL);
+    db.execute_batch("CREATE TEMP TABLE browser_codes(digest BLOB PRIMARY KEY,pkce TEXT NOT NULL,namespace TEXT NOT NULL,credential TEXT NOT NULL,registration_name TEXT,expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS passkeys(
       id TEXT PRIMARY KEY,namespace TEXT NOT NULL,rp TEXT NOT NULL,fingerprint TEXT NOT NULL,
       name TEXT NOT NULL,credential TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()*1000),used INTEGER);
@@ -161,24 +161,30 @@ pub(super) async fn save(
     if ns != hub.namespace {
         return Err(DENIED);
     }
-    let id = register(&registry, &s, &hub, name, state, data.response)?;
+    let pass = verify_registration(&s, state, data.response)?;
+    let db = owner(&registry)?.lock()?;
+    let id = register(&db, &s, &hub, name, pass)?;
     Ok(Json(json!({"ok":true,"id":id})))
 }
 
+fn verify_registration(
+    s: &Service,
+    state: PasskeyRegistration,
+    response: Value,
+) -> Result<Passkey, StatusCode> {
+    s.web
+        .finish_passkey_registration(&serde_json::from_value(response).map_err(|_| BAD)?, &state)
+        .map_err(|_| DENIED)
+}
+
 fn register(
-    registry: &Registry,
+    db: &Connection,
     s: &Service,
     hub: &Hub,
     name: String,
-    state: PasskeyRegistration,
-    response: Value,
+    pass: Passkey,
 ) -> Result<String, StatusCode> {
     let ns = &hub.namespace;
-    let pass = s
-        .web
-        .finish_passkey_registration(&serde_json::from_value(response).map_err(|_| BAD)?, &state)
-        .map_err(|_| DENIED)?;
-    let db = owner(&registry)?.lock()?;
     let id = B64.encode(pass.cred_id());
     if db.execute("INSERT OR IGNORE INTO passkeys(id,namespace,rp,fingerprint,name,credential) SELECT ?1,?2,?3,?4,?5,?6
       WHERE (SELECT count(*) FROM passkeys WHERE namespace=?2 AND rp=?3)<20",
