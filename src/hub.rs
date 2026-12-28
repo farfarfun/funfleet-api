@@ -1185,6 +1185,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/bind", post(telegram::bind))
         .route("/api/sessions/{id}/messages",post(messages::send))
+        .route("/api/sessions/{id}/messages/queued-state",post(messages::queued_state))
+        .route("/api/sessions/{id}/messages/{message}",axum::routing::delete(messages::cancel))
         .route("/api/auth", post(auth::exchange))
         .route("/api/pairing",post(auth::pairing))
         .route(
