@@ -69,6 +69,16 @@ pub(super) async fn create(
     if req.target_machine.is_some() != req.target_workspace.is_some() {
         return Err(bad);
     }
+    if !tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15)",
+            [&machine],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|_| INTERNAL)?
+    {
+        return Err(conflict);
+    }
     let machine = req.target_machine.as_ref().unwrap_or(&machine);
     let workspace = req.target_workspace.as_ref().unwrap_or(&workspace);
     if original.is_some() && !isolated {
@@ -78,12 +88,17 @@ pub(super) async fn create(
     if busy {
         return Err(conflict);
     }
-    let mark = req.message_id.as_ref().or(req.message_local_id.as_ref());
-    let cutoff = if let Some(id) = mark {
+    // Imported turns have no runner start time. Never include uninvoked queued input.
+    let invoked = "thread=?1 AND id NOT GLOB 'job-wake:*' AND (started IS NOT NULL OR
+        (state='done' AND EXISTS(SELECT 1 FROM imported WHERE thread=?1)))";
+    let cutoff = if req.message_id.is_some() || req.message_local_id.is_some() {
         let n: i64 = tx
             .query_row(
-                "SELECT rowid FROM sessions WHERE thread=?1 AND id=?2 AND started IS NOT NULL",
-                params![source, id],
+                &format!(
+                    "SELECT rowid FROM sessions WHERE {invoked} AND id=coalesce(?2,
+                    (SELECT delivery FROM message_keys WHERE thread=?1 AND local=?3))"
+                ),
+                params![source, req.message_id, req.message_local_id],
                 |r| r.get(0),
             )
             .optional()
@@ -95,7 +110,9 @@ pub(super) async fn create(
     };
     let mut prompt = String::from("Previous conversation for reference (JSON lines):\n");
     {
-        let mut stmt=tx.prepare("SELECT prompt,output,files FROM sessions WHERE thread=?1 AND rowid<=?2 AND started IS NOT NULL ORDER BY rowid").map_err(|_|INTERNAL)?;
+        let mut stmt=tx.prepare(&format!("SELECT prompt,output,files,
+            (SELECT json_group_array(json_object('title',value->>'title','status',value->>'status')) FROM json_each(tools))
+            FROM sessions WHERE {invoked} AND rowid<=?2 ORDER BY rowid")).map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![source, cutoff]).map_err(|_| INTERNAL)?;
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
             if row.get::<_, String>(2).map_err(|_| INTERNAL)? != "[]" {
@@ -106,7 +123,12 @@ pub(super) async fn create(
                 return Err(conflict);
             }
             let message: String = row.get(0).map_err(|_| INTERNAL)?;
-            prompt.push_str(&json!({"user":message,"assistant":text}).to_string());
+            let mut turn = json!({"user":message,"assistant":text});
+            let tools: String = row.get(3).map_err(|_| INTERNAL)?;
+            if tools != "[]" {
+                turn["tools"] = serde_json::from_str(&tools).map_err(|_| INTERNAL)?;
+            }
+            prompt.push_str(&turn.to_string());
             prompt.push('\n');
             if prompt.len() > 262144 {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
