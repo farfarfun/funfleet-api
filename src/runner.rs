@@ -681,7 +681,7 @@ async fn claude_decision(request: &Value, approval: &mut acp::Approval) -> Value
         let Some(label) = q["question"].as_str().filter(|s| !s.trim().is_empty()) else {
             return denied;
         };
-        if q["multiSelect"] == true || q["isSecret"] == true || answers.get(label).is_some() {
+        if q["isSecret"] == true || answers.get(label).is_some() {
             return denied;
         }
         let Some(text) = approval.ask(q.to_string(), true).await else {
