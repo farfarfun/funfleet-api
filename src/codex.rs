@@ -11,6 +11,9 @@ async fn send(io: &mut Lines, body: Value) -> io::Result<()> {
 async fn receive(io: &mut Lines) -> io::Result<Value> {
     loop {
         let event: Value = serde_json::from_slice(&io.receive().await?)?;
+        if event["method"] == "item/tool/requestUserInput" && event.get("id").is_some() {
+            return Ok(event);
+        }
         if event.get("method").is_some() && event.get("id").is_some() {
             // A read-only run never upgrades permissions on a server request.
             let answer = match event["method"].as_str() {
@@ -37,6 +40,14 @@ async fn call(io: &mut Lines, id: u32, method: &str, params: Value) -> io::Resul
     send(io, json!({"id":id,"method":method,"params":params})).await?;
     loop {
         let event = receive(io).await?;
+        if event.get("method").is_some() && event.get("id").is_some() {
+            send(
+                io,
+                json!({"id":event["id"],"error":{"code":-32601,"message":"No active turn"}}),
+            )
+            .await?;
+            continue;
+        }
         if event["id"] == id {
             return Ok(event["result"].clone());
         }
@@ -49,7 +60,7 @@ pub(super) async fn execute(
     task: Task,
     images: &[attachments::ImagePath],
     progress: watch::Sender<String>,
-    tools: tools::Updates,
+    mut approval: acp::Approval,
 ) -> Report {
     let mut usage = None;
     let mut resume = None;
@@ -101,6 +112,32 @@ pub(super) async fn execute(
         loop {
             let event = receive(&mut io).await?;
             let p = &event["params"];
+            if event["method"] == "item/tool/requestUserInput" && event.get("id").is_some() {
+                let mut answers = json!({});
+                if p["threadId"] == thread
+                    && p["turnId"] == turn
+                    && let Some(questions) = p["questions"].as_array().filter(|q| q.len() <= 8)
+                {
+                    for q in questions {
+                        let Some(id) = q["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)
+                        else {
+                            continue;
+                        };
+                        if q["isSecret"] == true || !q["question"].is_string() {
+                            continue;
+                        }
+                        if let Some(text) = approval.ask(q.to_string(), true).await {
+                            answers[id] = json!({"answers":[text]});
+                        }
+                    }
+                }
+                send(
+                    &mut io,
+                    json!({"id":event["id"],"result":{"answers":answers}}),
+                )
+                .await?;
+                continue;
+            }
             if p["threadId"] != thread || (p["turnId"].is_string() && p["turnId"] != turn) {
                 continue;
             }
@@ -133,7 +170,7 @@ pub(super) async fn execute(
                     ) =>
                 {
                     tools::record(
-                        &tools,
+                        &approval.tools,
                         &item["id"],
                         item["type"].as_str(),
                         item["status"].as_str().unwrap_or("in_progress"),

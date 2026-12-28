@@ -117,6 +117,8 @@ struct Progress {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Ask {
+    #[serde(default)]
+    question: bool,
     key: String,
     details: String,
 }

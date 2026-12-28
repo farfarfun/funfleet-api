@@ -7,7 +7,7 @@ use tokio::{process::Command, sync::watch};
 pub(super) struct Approval {
     pub tools: tools::Updates,
     pub asks: watch::Sender<Option<Ask>>,
-    pub decisions: watch::Receiver<Option<(String, bool)>>,
+    pub decisions: watch::Receiver<Option<(String, bool, Option<String>)>>,
 }
 
 impl Approval {
@@ -24,24 +24,36 @@ impl Approval {
         if details.len() > 16384 || !params["toolCall"].is_object() {
             return denied;
         }
+        if self.ask(details, false).await.is_some() {
+            json!({"outcome":"selected","optionId":option})
+        } else {
+            denied
+        }
+    }
+
+    pub(super) async fn ask(&mut self, details: String, question: bool) -> Option<String> {
+        if details.len() > 16384 {
+            return None;
+        }
         let key = uuid::Uuid::new_v4().to_string();
         self.asks.send_replace(Some(Ask {
+            question,
             key: key.clone(),
             details,
         }));
         while self.decisions.changed().await.is_ok() {
-            if let Some((id, allow)) = &*self.decisions.borrow_and_update()
+            if let Some((id, allow, text)) = &*self.decisions.borrow_and_update()
                 && id == &key
             {
                 self.asks.send_replace(None);
-                return if *allow {
-                    json!({"outcome":"selected","optionId":option})
-                } else {
-                    denied
+                return match (*allow, question) {
+                    (false, _) => None,
+                    (true, false) => Some(String::new()),
+                    (true, true) => text.clone(),
                 };
             }
         }
-        denied
+        None
     }
 }
 

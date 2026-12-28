@@ -196,7 +196,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     } else {
         None
     };
-    let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
+    let approvals=query(&db,"SELECT json_object('task',task,'key',key,'question',question,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
         json!({"owner":hub.owner,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
@@ -382,6 +382,7 @@ async fn cancel(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Re
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Decision {
+    answer: Option<String>,
     key: String,
     allow: bool,
 }
@@ -393,11 +394,18 @@ async fn decide(
     Json(req): Json<Decision>,
 ) -> Reply {
     hub.authorize(&h)?;
+    if req
+        .answer
+        .as_ref()
+        .is_some_and(|s| !req.allow || s.trim().is_empty() || s.len() > 4096)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let db = hub.lock()?;
     if db
         .execute(
-            "UPDATE approvals SET allow=?3 WHERE task=?1 AND key=?2 AND allow IS NULL",
-            params![id, req.key, req.allow],
+            "UPDATE approvals SET allow=?3,answer=?4 WHERE task=?1 AND key=?2 AND allow IS NULL AND (?3=0 OR question=(?4 IS NOT NULL))",
+            params![id, req.key, req.allow,req.answer],
         )
         .map_err(|_| INTERNAL)?
         != 1
@@ -555,22 +563,22 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                 return Err(StatusCode::BAD_REQUEST);
             }
             db.execute(
-                "INSERT INTO approvals(task,key,details) VALUES(?1,?2,?3)
-                ON CONFLICT(task) DO UPDATE SET key=?2,details=?3,allow=NULL WHERE key!=?2",
-                params![progress.id, ask.key, ask.details],
+                "INSERT INTO approvals(task,key,details,question) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(task) DO UPDATE SET key=?2,details=?3,question=?4,allow=NULL,answer=NULL WHERE key!=?2",
+                params![progress.id, ask.key, ask.details,ask.question],
             )
             .map_err(|_| INTERNAL)?;
             db.execute("INSERT OR IGNORE INTO waits(task,key,start,tool)
                 VALUES(?1,?2,unixepoch()*1000,CASE WHEN json_valid(?3) THEN substr(json_extract(?3,'$.title'),1,200) END)",
                 params![progress.id,ask.key,ask.details]).map_err(|_|INTERNAL)?;
-            let allow: Option<bool> = db
+            let (allow,answer):(Option<bool>,Option<String>) = db
                 .query_row(
-                    "SELECT allow FROM approvals WHERE task=?1 AND key=?2 AND details=?3",
-                    params![progress.id, ask.key, ask.details],
-                    |r| r.get(0),
+                    "SELECT allow,answer FROM approvals WHERE task=?1 AND key=?2 AND details=?3 AND question=?4",
+                    params![progress.id, ask.key, ask.details,ask.question],
+                    |r| Ok((r.get(0)?,r.get(1)?)),
                 )
                 .map_err(|_| StatusCode::CONFLICT)?;
-            return Ok(Json(json!({"key":ask.key,"allow":allow})));
+            return Ok(Json(json!({"key":ask.key,"allow":allow,"answer":answer})));
         }
         db.execute("DELETE FROM approvals WHERE task=?1", [progress.id])
             .map_err(|_| INTERNAL)?;
@@ -619,7 +627,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         }
     }
     let db = Connection::open(path)?;
-    db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER);
+    db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;

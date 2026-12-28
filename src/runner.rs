@@ -141,7 +141,7 @@ async fn execute(
         Agent::Pi => return pi::execute(cmd, task, progress).await,
         Agent::Codex => {
             if env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1") {
-                return codex::execute(cmd, root, task, &images, progress, approval.tools).await;
+                return codex::execute(cmd, root, task, &images, progress, approval).await;
             }
             cmd.args(["exec", "--json", "--sandbox", "read-only"]);
             if let Some(model) = &task.model {
@@ -350,7 +350,11 @@ async fn run_slot(
                     if let (Some(key), Some(allow)) =
                         (next["key"].as_str(), next["allow"].as_bool())
                     {
-                        decide.send_replace(Some((key.to_string(), allow)));
+                        decide.send_replace(Some((
+                            key.to_string(),
+                            allow,
+                            next["answer"].as_str().map(String::from),
+                        )));
                     }
                     pending.report = None;
                     pending.result = None;
