@@ -1,3 +1,4 @@
+mod acp;
 mod hub;
 mod runner;
 pub use hub::hub;
@@ -10,13 +11,44 @@ type Error = Box<dyn std::error::Error>;
 enum Agent {
     Codex,
     Claude,
+    Cursor,
+    Grok,
+    Copilot,
+    Kimi,
+    Opencode,
+    Dsh,
+    Antigravity,
 }
 
 impl Agent {
+    fn binary(self) -> &'static str {
+        match self {
+            Self::Cursor => "agent",
+            Self::Antigravity => "agy",
+            _ => self.name(),
+        }
+    }
+    fn acp(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Codex | Self::Claude => None,
+            Self::Grok => Some(&["agent", "stdio"]),
+            Self::Copilot => Some(&["--acp", "--stdio"]),
+            Self::Dsh => Some(&["--profile", "acp"]),
+            _ => Some(&["acp"]),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Grok => "grok",
+            Self::Copilot => "copilot",
+            Self::Kimi => "kimi",
+            Self::Opencode => "opencode",
+            Self::Dsh => "dsh",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -49,6 +81,13 @@ struct Poll {
 
 #[derive(Serialize, Deserialize)]
 struct Progress {
+    ask: Option<Ask>,
     id: String,
     output: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Ask {
+    key: String,
+    details: String,
 }

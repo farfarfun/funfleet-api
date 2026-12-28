@@ -55,15 +55,24 @@ impl Transcript {
     }
 }
 
-async fn execute(root: PathBuf, task: Task, progress: watch::Sender<String>) -> Report {
-    let mut cmd = Command::new(task.agent.name());
-    cmd.current_dir(root);
+async fn execute(
+    root: PathBuf,
+    task: Task,
+    progress: watch::Sender<String>,
+    approval: acp::Approval,
+) -> Report {
+    let mut cmd = Command::new(task.agent.binary());
+    cmd.current_dir(&root);
     for key in [
         "FUNFLEET_TOKEN",
         "FUNFLEET_RUNNERS",
         "FUNFLEET_RUNNER_TOKEN",
     ] {
         cmd.env_remove(key);
+    }
+    if let Some(args) = task.agent.acp() {
+        cmd.args(args);
+        return acp::execute(cmd, root, task, progress, approval).await;
     }
     match task.agent {
         Agent::Codex => {
@@ -98,6 +107,7 @@ async fn execute(root: PathBuf, task: Task, progress: watch::Sender<String>) -> 
                 cmd.args(["--resume", id]);
             }
         }
+        _ => unreachable!(),
     }
     let mut pending = Vec::new();
     let mut transcript = Transcript::default();
@@ -159,8 +169,17 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
         .timeout(Duration::from_secs(6))
         .build()?;
     let mut agents = vec![];
-    for agent in [Agent::Codex, Agent::Claude] {
-        let mut check = Command::new(agent.name());
+    let mut enabled = vec![Agent::Codex, Agent::Claude];
+    if let Ok(config) = env::var("FUNFLEET_ACP") {
+        for agent in serde_json::from_str::<Vec<Agent>>(&config)? {
+            if agent.acp().is_none() || enabled.contains(&agent) {
+                return Err("invalid or duplicate ACP agent".into());
+            }
+            enabled.push(agent);
+        }
+    }
+    for agent in enabled {
+        let mut check = Command::new(agent.binary());
         check
             .arg("--version")
             .env_remove("FUNFLEET_RUNNER_TOKEN")
@@ -184,12 +203,15 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
     };
     let mut worker: Option<tokio::task::JoinHandle<Report>> = None;
     let mut updates = watch::channel(String::new()).1;
+    let (asks, requests) = watch::channel(None);
+    let (decide, decisions) = watch::channel(None);
     loop {
         if worker.as_ref().is_some_and(|w| w.is_finished()) {
             pending.report = Some(worker.take().unwrap().await?);
             pending.busy = false;
             pending.progress = None;
         } else if let Some(progress) = &mut pending.progress {
+            progress.ask = requests.borrow().clone();
             progress.output.clone_from(&updates.borrow());
         }
         let response = client
@@ -212,18 +234,30 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
                         pending.progress = None;
                         pending.busy = false;
                     }
+                    if let (Some(key), Some(allow)) =
+                        (next["key"].as_str(), next["allow"].as_bool())
+                    {
+                        decide.send_replace(Some((key.to_string(), allow)));
+                    }
                     pending.report = None;
                     if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()
                     {
                         pending.busy = true;
                         pending.progress = Some(Progress {
+                            ask: None,
                             id: task.id.clone(),
                             output: String::new(),
                         });
                         let (tx, rx) = watch::channel(String::new());
                         updates = rx;
-                        worker = Some(tokio::spawn(execute(root.clone(), task, tx)));
+                        asks.send_replace(None);
+                        decide.send_replace(None);
+                        let approval = acp::Approval {
+                            asks: asks.clone(),
+                            decisions: decisions.clone(),
+                        };
+                        worker = Some(tokio::spawn(execute(root.clone(), task, tx, approval)));
                     }
                 }
             }

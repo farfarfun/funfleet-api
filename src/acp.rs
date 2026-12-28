@@ -1,0 +1,181 @@
+use super::*;
+use funfleet_core::Lines;
+use serde_json::{Value, json};
+use std::{io, path::PathBuf, time::Duration};
+use tokio::{process::Command, sync::watch};
+
+pub(super) struct Approval {
+    pub asks: watch::Sender<Option<Ask>>,
+    pub decisions: watch::Receiver<Option<(String, bool)>>,
+}
+
+impl Approval {
+    async fn request(&mut self, params: &Value) -> Value {
+        let denied = json!({"outcome":"cancelled"});
+        let Some(option) = params["options"]
+            .as_array()
+            .and_then(|options| options.iter().find(|o| o["kind"] == "allow_once"))
+            .and_then(|o| o["optionId"].as_str())
+        else {
+            return denied;
+        };
+        let details = params["toolCall"].to_string();
+        if details.len() > 16384 || !params["toolCall"].is_object() {
+            return denied;
+        }
+        let key = uuid::Uuid::new_v4().to_string();
+        self.asks.send_replace(Some(Ask {
+            key: key.clone(),
+            details,
+        }));
+        while self.decisions.changed().await.is_ok() {
+            if let Some((id, allow)) = &*self.decisions.borrow_and_update()
+                && id == &key
+            {
+                self.asks.send_replace(None);
+                return if *allow {
+                    json!({"outcome":"selected","optionId":option})
+                } else {
+                    denied
+                };
+            }
+        }
+        denied
+    }
+}
+
+struct Session {
+    io: Lines,
+    progress: watch::Sender<String>,
+    approval: Approval,
+}
+
+impl Session {
+    async fn call(&mut self, id: u32, method: &str, params: Value) -> io::Result<Value> {
+        self.io
+            .send(&serde_json::to_vec(
+                &json!({"jsonrpc":"2.0","method":method,"id":id,"params":params}),
+            )?)
+            .await?;
+        loop {
+            let event: Value = serde_json::from_slice(&self.io.receive().await?)?;
+            if event.get("method").is_none() && event["id"] == id {
+                if let Some(error) = event.get("error") {
+                    return Err(io::Error::other(
+                        error["message"].as_str().unwrap_or("ACP error").to_owned(),
+                    ));
+                }
+                return event
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| io::Error::other("invalid ACP response"));
+            }
+            if let Some(key) = event.get("id") {
+                let response = if method == "session/prompt"
+                    && event["method"] == "session/request_permission"
+                    && event["params"]["sessionId"] == params["sessionId"]
+                {
+                    let outcome = self.approval.request(&event["params"]).await;
+                    json!({"jsonrpc":"2.0","id":key,"result":{"outcome":outcome}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":key,"error":{"code":-32601,"message":"Unsupported request"}})
+                };
+                self.io.send(&serde_json::to_vec(&response)?).await?;
+            } else if method == "session/prompt"
+                && event["method"] == "session/update"
+                && event["params"]["sessionId"] == params["sessionId"]
+            {
+                let update = &event["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk"
+                    && let Some(text) = update["content"]["text"].as_str()
+                {
+                    if self.progress.borrow().len() + text.len() > 196608 {
+                        return Err(io::Error::other("output limit exceeded"));
+                    }
+                    self.progress.send_modify(|s| s.push_str(text));
+                }
+            }
+        }
+    }
+
+    async fn run(&mut self, root: PathBuf, task: &Task) -> io::Result<Option<String>> {
+        let init = self
+            .call(
+                1,
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            )
+            .await?;
+        if init["protocolVersion"] != 1 {
+            return Err(io::Error::other("unsupported ACP version"));
+        }
+        let load = init["agentCapabilities"]["loadSession"] == true;
+        let mut options = json!({"cwd":root,"mcpServers":[]});
+        let session = if let Some(id) = &task.resume {
+            if !load {
+                return Err(io::Error::other("agent cannot load sessions"));
+            }
+            options["sessionId"] = json!(id);
+            self.call(2, "session/load", options).await?;
+            id.clone()
+        } else {
+            let created = self.call(2, "session/new", options).await?;
+            created["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+                .ok_or_else(|| io::Error::other("missing ACP session ID"))?
+                .to_owned()
+        };
+        if let Some(model) = &task.model {
+            self.call(
+                3,
+                "session/set_model",
+                json!({"sessionId":session,"modelId":model}),
+            )
+            .await?;
+        }
+        let result = self
+            .call(
+                4,
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":task.prompt}]}),
+            )
+            .await?;
+        if result["stopReason"] != "end_turn" {
+            return Err(io::Error::other(format!(
+                "ACP stopped: {}",
+                result["stopReason"]
+            )));
+        }
+        Ok(load.then_some(session))
+    }
+}
+
+pub(super) async fn execute(
+    cmd: Command,
+    root: PathBuf,
+    task: Task,
+    progress: watch::Sender<String>,
+    approval: Approval,
+) -> Report {
+    let result = tokio::time::timeout(Duration::from_secs(300), async {
+        let mut session = Session {
+            io: Lines::spawn(cmd, 1048576)?,
+            progress: progress.clone(),
+            approval,
+        };
+        session.run(root, &task).await
+    })
+    .await
+    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let (success, output, resume) = match result {
+        Ok(id) => (true, progress.borrow().clone(), id),
+        Err(e) => (false, e.to_string().chars().take(4096).collect(), None),
+    };
+    Report {
+        id: task.id,
+        success,
+        output,
+        resume,
+    }
+}

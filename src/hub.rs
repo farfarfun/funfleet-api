@@ -43,6 +43,7 @@ impl Hub {
         db.execute("UPDATE sessions SET state='interrupted' WHERE (state='running' AND started<unixepoch()-330) OR (state='queued' AND max(created,coalesce(scheduled,0))<unixepoch()-600)",[]).map_err(|_|INTERNAL)?;
         db.execute("UPDATE sessions SET state='interrupted' WHERE state='queued' AND thread!=id AND thread IN
         (SELECT id FROM sessions WHERE id=thread AND native IS NULL AND state NOT IN ('queued','running'))",[]).map_err(|_|INTERNAL)?;
+        db.execute("DELETE FROM approvals WHERE task NOT IN(SELECT id FROM sessions WHERE state='running')",[]).map_err(|_|INTERNAL)?;
         Ok(db)
     }
 }
@@ -91,8 +92,10 @@ async fn snapshot(State(hub): State<Shared>, h: HeaderMap, Query(f): Query<Filte
         "SELECT json_object('id',id,'seq',rowid,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
+    let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
+        FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
-        json!({"machines":machines,"sessions":sessions,"messages":messages}),
+        json!({"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -124,6 +127,7 @@ async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>
             .effort
             .as_deref()
             .is_some_and(|e| !matches!(e, "low" | "medium" | "high"))
+        || (req.agent.acp().is_some() && req.effort.is_some())
         || req.prompt.trim().is_empty()
         || req.prompt.len() > 16384
         || req
@@ -213,6 +217,34 @@ async fn cancel(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>)
     if db.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND state IN ('queued','running','cancelled')",[&id]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
     Ok(Json(json!({"id":id})))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    key: String,
+    allow: bool,
+}
+
+async fn decide(
+    State(hub): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Decision>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    if db
+        .execute(
+            "UPDATE approvals SET allow=?3 WHERE task=?1 AND key=?2 AND allow IS NULL",
+            params![id, req.key, req.allow],
+        )
+        .map_err(|_| INTERNAL)?
+        != 1
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(json!({"id":id})))
+}
+
 async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>) -> Reply {
     let token = credential(&h)?;
     let name = hub.runners.get(token).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -239,10 +271,10 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
         )
         .map_err(|_| INTERNAL)?;
         if updated == 1
-            && let Some(id) = report.resume.and_then(|id| uuid::Uuid::parse_str(&id).ok())
+            && let Some(id) = report.resume.filter(|id| !id.is_empty() && id.len() <= 512)
         {
-            tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL",
-                params![id.to_string(),report.id]).map_err(|_|INTERNAL)?;
+            tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL AND (agent NOT IN ('codex','claude') OR ?3)",
+                params![id,report.id,uuid::Uuid::parse_str(&id).is_ok()]).map_err(|_|INTERNAL)?;
         }
         tx.commit().map_err(|_| INTERNAL)?;
         return Ok(Json(Value::Null));
@@ -261,6 +293,27 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
         {
             return Ok(Json(json!({"stop":progress.id})));
         }
+        if let Some(ask) = progress.ask {
+            if ask.details.len() > 16384 || uuid::Uuid::parse_str(&ask.key).is_err() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            db.execute(
+                "INSERT INTO approvals(task,key,details) VALUES(?1,?2,?3)
+                ON CONFLICT(task) DO UPDATE SET key=?2,details=?3,allow=NULL WHERE key!=?2",
+                params![progress.id, ask.key, ask.details],
+            )
+            .map_err(|_| INTERNAL)?;
+            let allow: Option<bool> = db
+                .query_row(
+                    "SELECT allow FROM approvals WHERE task=?1 AND key=?2 AND details=?3",
+                    params![progress.id, ask.key, ask.details],
+                    |r| r.get(0),
+                )
+                .map_err(|_| StatusCode::CONFLICT)?;
+            return Ok(Json(json!({"key":ask.key,"allow":allow})));
+        }
+        db.execute("DELETE FROM approvals WHERE task=?1", [progress.id])
+            .map_err(|_| INTERNAL)?;
         return Ok(Json(Value::Null));
     }
     if request.busy {
@@ -292,7 +345,8 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let db = Connection::open("funfleet.sqlite")?;
-    db.execute_batch("CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER);
+    db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 0 {
@@ -323,6 +377,7 @@ pub async fn hub() -> Result<(), Error> {
     }
     let app = Router::new()
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
+        .route("/api/v1/sessions/{id}/decision", post(decide))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
