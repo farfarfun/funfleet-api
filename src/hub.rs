@@ -290,7 +290,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"maxInlineBytes":uploads::inline_bytes(),"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -334,6 +334,15 @@ pub(super) fn valid_model(model: &str) -> bool {
 
 async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
+    if req
+        .files
+        .iter()
+        .map(|f| f.data.trim_end_matches('=').len() * 3 / 4)
+        .sum::<usize>()
+        > uploads::inline_bytes()
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let db = hub.lock()?;
     control::check(
         &db,
@@ -1371,7 +1380,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/events", get(events))
         .route("/api/v1/fleet", get(snapshot))
-        .route("/api/v1/sessions", post(create))
+        .route("/api/v1/sessions", post(create).layer(axum::extract::DefaultBodyLimit::max((4*uploads::inline_bytes().div_ceil(3)+131072).max(2097152))))
         .route("/api/v1/machines/{name}/project", post(inspect))
         .route("/api/v1/runner/import", post(import::ingest))
         .route("/api/v1/runner/import-tools",post(import::ingest))

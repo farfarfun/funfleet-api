@@ -146,6 +146,9 @@ pub(super) fn max_bytes() -> usize {
         .unwrap_or(1048576)
         .min(attachments::MAX_TRANSFER)
 }
+pub(super) fn inline_bytes() -> usize {
+    max_bytes().min(8 * 1024 * 1024)
+}
 pub(super) const CHUNK_MAX: usize = 8 * 1024 * 1024;
 const CHUNK: usize = 4 * 1024 * 1024;
 type UploadReply = Result<Json<Value>, (StatusCode, Json<Value>)>;
