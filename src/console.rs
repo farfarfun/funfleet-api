@@ -71,6 +71,29 @@ fn session_prefix(raw: &str) -> Result<String, Error> {
 }
 
 impl Console {
+    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error.is::<InactivePeer>() {
+            return 5;
+        }
+        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+            return match http.status().map(|s| s.as_u16()) {
+                Some(400 | 401 | 403 | 404) => 2,
+                _ => 4,
+            };
+        }
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::Other
+            )
+        }) {
+            return 4;
+        }
+        2
+    }
+
     pub fn connect() -> Result<Self, Error> {
         let (client, base) = runner::connection()?;
         let peer = std::env::var_os("FUNFLEET_PEER_TOKEN").is_some();
@@ -175,9 +198,15 @@ impl Console {
             .send()
             .await?;
         if response.status() == reqwest::StatusCode::CONFLICT {
-            return Err("cannot change mode while a turn is running".into());
+            return Err(std::io::Error::other(
+                "mode requires an idle session and an online runner with mode support",
+            )
+            .into());
         }
-        response.error_for_status()?;
+        let result: Value = response.error_for_status()?.json().await?;
+        if result["ok"] != true {
+            return Err(std::io::Error::other("mode change not confirmed").into());
+        }
         Ok(id.to_owned())
     }
 
@@ -239,7 +268,11 @@ impl Console {
                     break;
                 }
                 if tokio::time::Instant::now() >= end {
-                    return Err("reply wait expired, inspect the peer before retrying".into());
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "reply wait expired, inspect the peer before retrying",
+                    )
+                    .into());
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
@@ -437,7 +470,7 @@ impl Console {
                 );
             }
             if response.status() != reqwest::StatusCode::CONFLICT {
-                return Err("steer not confirmed".into());
+                return Err(std::io::Error::other("steer not confirmed").into());
             }
         }
         if mode == "steer" {
@@ -499,6 +532,29 @@ impl Console {
 }
 
 impl Console {
+    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error.is::<InactivePeer>() {
+            return 5;
+        }
+        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+            return match http.status().map(|s| s.as_u16()) {
+                Some(400 | 401 | 403 | 404) => 2,
+                _ => 4,
+            };
+        }
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::Other
+            )
+        }) {
+            return 4;
+        }
+        2
+    }
+
     fn jobs_url(&self, thread: &str, key: Option<&str>) -> Result<reqwest::Url, Error> {
         uuid::Uuid::parse_str(thread)?;
         let mut url = self.base.join(&format!("/api/sessions/{thread}/jobs"))?;
@@ -720,6 +776,29 @@ impl Console {
 }
 
 impl Console {
+    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error.is::<InactivePeer>() {
+            return 5;
+        }
+        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+            return match http.status().map(|s| s.as_u16()) {
+                Some(400 | 401 | 403 | 404) => 2,
+                _ => 4,
+            };
+        }
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::Other
+            )
+        }) {
+            return 4;
+        }
+        2
+    }
+
     pub async fn change_job(
         &self,
         action: &str,
@@ -760,6 +839,29 @@ impl Console {
 }
 
 impl Console {
+    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error.is::<InactivePeer>() {
+            return 5;
+        }
+        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+            return match http.status().map(|s| s.as_u16()) {
+                Some(400 | 401 | 403 | 404) => 2,
+                _ => 4,
+            };
+        }
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::Other
+            )
+        }) {
+            return 4;
+        }
+        2
+    }
+
     async fn pick_local_session(&self) -> Result<Option<String>, Error> {
         use std::io::IsTerminal;
         let machine: Value = serde_json::from_str(&runner::runner_control(None, false).await?)?;
@@ -945,6 +1047,29 @@ impl Console {
 
 #[cfg(unix)]
 impl Console {
+    pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error.is::<InactivePeer>() {
+            return 5;
+        }
+        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+            return match http.status().map(|s| s.as_u16()) {
+                Some(400 | 401 | 403 | 404) => 2,
+                _ => 4,
+            };
+        }
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::Other
+            )
+        }) {
+            return 4;
+        }
+        2
+    }
+
     pub async fn share_pane(&self, id: &str, pane: &str) -> Result<(), Error> {
         uuid::Uuid::parse_str(id)?;
         if self.peer
