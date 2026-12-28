@@ -10,6 +10,7 @@ struct Transcript {
     resume: Option<String>,
     output: String,
     failed: bool,
+    streamed: bool,
 }
 
 impl Transcript {
@@ -48,6 +49,20 @@ impl Transcript {
                 );
                 None
             }
+            Some("stream_event") => {
+                let nested = &event["event"];
+                if nested["type"] == "message_start" {
+                    self.streamed = false;
+                }
+                if nested["type"] == "content_block_delta"
+                    && nested["delta"]["type"] == "text_delta"
+                    && let Some(text) = nested["delta"]["text"].as_str()
+                {
+                    self.streamed = true;
+                    self.output.push_str(text);
+                }
+                None
+            }
             Some("assistant" | "user") => {
                 if let Some(blocks) = event["message"]["content"].as_array() {
                     for block in blocks {
@@ -71,6 +86,7 @@ impl Transcript {
                             );
                         }
                         if event["type"] == "assistant"
+                            && !self.streamed
                             && let Some(text) = block["text"].as_str()
                         {
                             self.output.push_str(text);
@@ -177,6 +193,7 @@ async fn execute(
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--include-partial-messages",
             ]);
             if let Some(model) = &task.model {
                 cmd.args(["--model", model]);
