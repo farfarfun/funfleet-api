@@ -25,9 +25,10 @@ pub(super) async fn send(
     let bad = StatusCode::BAD_REQUEST;
     let mode = msg.delivery_mode.as_deref().unwrap_or("queue");
     if !matches!(mode, "queue" | "default" | "steer")
-        || msg.text.trim().is_empty()
+        || msg.text.trim().is_empty() && msg.attachments.is_empty()
         || msg.text.len() > 16384
-        || !msg.attachments.is_empty()
+        || msg.attachments.len() > 8
+        || !msg.attachments.is_empty() && (msg.scheduled_at.is_some() || mode == "steer")
         || msg
             .local_id
             .as_ref()
@@ -86,7 +87,7 @@ pub(super) async fn send(
         }
     }
     control::check(&tx, &thread, None)?;
-    if prefer_steer && msg.text.len() <= 4096 {
+    if prefer_steer && msg.attachments.is_empty() && msg.text.len() <= 4096 {
         let task = active(&tx, &thread)?;
         if let Some(task) = task {
             match steer::insert(&tx, &task, &id, &msg.text) {
@@ -112,8 +113,16 @@ pub(super) async fn send(
     } else {
         None
     };
-    let input=serde_json::from_value(json!({"id":id,"thread":thread,"machine":machine,"workspace":workspace,"agent":agent,"prompt":msg.text,"scheduled":scheduled})).map_err(|_|bad)?;
+    let (files, metadata) = uploads::take(&tx, &thread, &msg.attachments)?;
+    let input=serde_json::from_value(json!({"files":files,"id":id,"thread":thread,"machine":machine,"workspace":workspace,"agent":agent,"prompt":msg.text,"scheduled":scheduled})).map_err(|_|bad)?;
     let _ = enqueue(&hub, &tx, input)?;
+    if !metadata.is_empty() {
+        tx.execute(
+            "INSERT INTO message_files VALUES(?1,?2)",
+            params![id, json!(metadata).to_string()],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
     tx.commit().map_err(|_| INTERNAL)?;
     ok()
 }
@@ -577,9 +586,11 @@ fn envelopes(
               'input',json(iif(t.tool->>'command' IS NULL,'{}',json_object('command',t.tool->>'command'))))
             ELSE json_object('type','tool-call-result','callId',t.tool->>'id','output',coalesce(t.tool->>'output',''),
               'is_error',json(iif(t.tool->>'status'='failed','true','false'))) END))),
-          json_patch(json_object('role','user','content',json_object('type','text','text',s.prompt)),
+          json_patch(json_object('role','user','content',json_patch(json_object('type','text','text',s.prompt),
+            iif(f.metadata IS NULL,'{}',json_object('attachments',json(f.metadata))))),
             iif(k.local IS NULL,'{}',json_object('meta',json_object('sentFrom','webapp','deliveryMode','queue'))))))) END
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=t.mid AND k.thread=t.thread
+        LEFT JOIN message_files f ON f.delivery=t.mid AND t.reply=0
         LEFT JOIN steering a ON t.reply=4 AND a.task=t.task AND a.id=t.mid
         WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state IN ('queued','dispatching','indeterminate') AND k.local IS NOT NULL))
         ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),include_pending])?;

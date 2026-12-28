@@ -19,6 +19,7 @@ mod scratch;
 mod settings;
 mod steer;
 mod telegram;
+mod uploads;
 use super::*;
 use axum::{
     Json, Router,
@@ -1050,6 +1051,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     db.execute_batch("CREATE TEMP TABLE pairing(id INTEGER PRIMARY KEY,digest BLOB NOT NULL,expires INTEGER NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS message_keys(thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,local TEXT NOT NULL,delivery TEXT UNIQUE NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(thread,local));")?;
+    uploads::init(&db)?;
     messages::init(&db)?;
     devices::init(&db)?;
     graph::init(&db)?;
@@ -1185,6 +1187,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             post(devices::register).delete(devices::unregister),
         )
         .route("/api/bind", post(telegram::bind))
+        .route("/api/sessions/{id}/upload",post(uploads::upload))
+        .route("/api/sessions/{id}/upload/delete",post(uploads::remove))
         .route("/api/sessions/{id}/messages",get(messages::history).post(messages::send))
         .route("/api/sessions/{id}/messages/{message}/retry",post(messages::retry))
         .route("/api/sessions/{id}/messages/{message}/steer",post(messages::redirect))
