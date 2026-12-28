@@ -1,6 +1,7 @@
 mod activity;
 mod auth;
 mod groups;
+mod jobs;
 mod machine;
 mod read;
 mod scratch;
@@ -169,7 +170,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'metadata',json_object('groupLeaderId',r.leader),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('groupLeaderId',r.leader),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
@@ -771,6 +772,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 12 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN fast INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=13; COMMIT;")?;
     }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
             INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
@@ -826,6 +828,13 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .route("/api/sessions/{id}/jobs", get(jobs::list))
+        .route(
+            "/api/sessions/{id}/jobs/{key}",
+            axum::routing::put(jobs::write)
+                .patch(jobs::write)
+                .delete(jobs::clear),
+        )
         .route("/api/auth", post(auth::exchange))
         .route("/api/hub-settings", get(settings::get).put(settings::put))
         .route(

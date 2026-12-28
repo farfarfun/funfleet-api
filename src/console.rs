@@ -136,3 +136,91 @@ impl Console {
             .await
     }
 }
+
+impl Console {
+    fn jobs_url(&self, thread: &str, key: Option<&str>) -> Result<reqwest::Url, Error> {
+        uuid::Uuid::parse_str(thread)?;
+        let mut url = self.base.join(&format!("/api/sessions/{thread}/jobs"))?;
+        if let Some(key) = key {
+            if matches!(key, "" | "." | "..") || key.contains(['/', '\\']) {
+                return Err("invalid job key".into());
+            }
+            url.path_segments_mut()
+                .map_err(|_| "invalid Hub URL")?
+                .push(key);
+        }
+        Ok(url)
+    }
+
+    async fn jobs(&self, thread: &str) -> Result<Value, Error> {
+        Ok(self
+            .client
+            .get(self.jobs_url(thread, None)?)
+            .bearer_auth(&self.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    pub async fn list_jobs(&self, thread: &str) -> Result<String, Error> {
+        Ok(self.jobs(thread).await?.to_string())
+    }
+
+    pub async fn run_job(
+        &self,
+        thread: &str,
+        key: &str,
+        label: &str,
+        args: &[&str],
+    ) -> Result<(), Error> {
+        let (program, args) = args.split_first().ok_or("missing job command")?;
+        let url = self.jobs_url(thread, Some(key))?;
+        let prior = self.jobs(thread).await?;
+        let previous = prior["jobs"]
+            .as_array()
+            .ok_or("missing jobs")?
+            .iter()
+            .find(|j| j["key"] == key)
+            .map(|j| &j["runId"]);
+        let run = uuid::Uuid::new_v4().to_string();
+        self.client
+            .put(url.clone())
+            .bearer_auth(&self.token)
+            .json(&json!({"label":label,"runId":run,"replaceFromRunId":previous}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let patch = |body: Value| {
+            self.client
+                .patch(url.clone())
+                .bearer_auth(&self.token)
+                .json(&body)
+                .send()
+        };
+        let result=async {
+            let mut child=tokio::process::Command::new(*program).args(args).env_remove("FUNFLEET_TOKEN")
+                .env_remove("FUNFLEET_RUNNER_TOKEN").env_remove("FUNFLEET_RUNNERS").env_remove("FUNFLEET_NAMESPACES").kill_on_drop(true).spawn()?;
+            loop{
+                tokio::select!{
+                    result=child.wait()=>return result,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
+                        if !patch(json!({"expectedRunId":run})).await.is_ok_and(|r|r.status().is_success()){
+                            eprintln!("Job heartbeat not acknowledged");
+                        }
+                    }
+                }
+            }
+        }.await;
+        let success = result.as_ref().is_ok_and(|s| s.success());
+        patch(json!({"expectedRunId":run,"status":if success{"completed"}else{"failed"}}))
+            .await?
+            .error_for_status()?;
+        let status = result?;
+        if !success {
+            return Err(format!("job exited with {status}").into());
+        }
+        Ok(())
+    }
+}
