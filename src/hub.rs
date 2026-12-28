@@ -1948,6 +1948,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/fork-preview",post(branch::preview))
         .route("/api/sessions/{id}/fork", post(branch::fork))
+        .route("/api/sessions/{id}/rewind", post(branch::rewind))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish))

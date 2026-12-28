@@ -583,6 +583,7 @@ pub(super) fn fork_boundary(
     thread: &str,
     turn: &str,
     local: Option<(&str, &str)>,
+    rewind: bool,
 ) -> Result<Value, StatusCode> {
     let (epoch, _, _) = metadata(db, thread)?;
     let seq: i64 = db
@@ -594,7 +595,7 @@ pub(super) fn fork_boundary(
         .map_err(|_| INTERNAL)?;
     let mut boundary = json!({"v":1,"mode":"latestCompleted","epoch":epoch,"tailSeq":seq,"nativeTurnId":turn,"sourceActive":false});
     if let Some((field, local)) = local {
-        boundary["mode"] = json!("message");
+        boundary["mode"] = json!(if rewind { "rewind" } else { "message" });
         boundary[field] = json!(local);
     }
     Ok(boundary)
@@ -606,8 +607,9 @@ pub(super) fn fork_preview(
     turn: &str,
     cut: i64,
     local: Option<(&str, &str)>,
+    rewind: bool,
 ) -> Reply {
-    let boundary = fork_boundary(db, thread, turn, local)?;
+    let boundary = fork_boundary(db, thread, turn, local, rewind)?;
     let seq = cut.saturating_mul(128);
     let (kept, total): (i64, i64) = db
         .query_row(
@@ -619,7 +621,11 @@ pub(super) fn fork_preview(
     let tail:Vec<_>=db.prepare("SELECT stamp,seq FROM timeline WHERE thread=?1 AND seq<?2 ORDER BY stamp DESC,seq DESC LIMIT 12").map_err(|_|INTERNAL)?
         .query_map(params![thread,seq],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|INTERNAL)?.collect::<rusqlite::Result<_>>().map_err(|_|INTERNAL)?;
     let rows = envelopes(db, thread, &tail, false)?;
-    let excluded = if local.is_some() {
+    let excluded = if rewind {
+        let first:Vec<_>=db.prepare("SELECT stamp,seq FROM timeline WHERE thread=?1 AND seq>=?2 ORDER BY stamp,seq LIMIT 12").map_err(|_|INTERNAL)?
+        .query_map(params![thread,seq],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|INTERNAL)?.collect::<rusqlite::Result<_>>().map_err(|_|INTERNAL)?;
+        envelopes(db, thread, &first, false)?
+    } else if local.is_some() {
         envelopes(db, thread, &[(0, seq)], false)?
     } else {
         vec![]

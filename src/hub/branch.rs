@@ -265,13 +265,20 @@ pub(super) async fn preview(
     let at = target(req.message_local_id.as_deref(), req.message_id.as_deref())?;
     if !matches!(
         (req.intent.as_str(), at),
-        ("current", None) | ("message", Some(_))
+        ("current", None) | ("message" | "rewind", Some(_))
     ) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
     let snapshot = fork_source(&db, &source, at)?;
-    messages::fork_preview(&db, &source, &snapshot.turn, snapshot.cut, at)
+    messages::fork_preview(
+        &db,
+        &source,
+        &snapshot.turn,
+        snapshot.cut,
+        at,
+        req.intent == "rewind",
+    )
 }
 
 #[derive(PartialEq)]
@@ -310,36 +317,57 @@ pub(super) fn fork_source(
         .optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)
 }
 
+pub(super) async fn rewind(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(source): Path<String>,
+    Json(options): Json<Fork>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    fork_native(hub, h, source, options, true)
+        .await
+        .map_err(fork_error)
+}
+
 pub(super) async fn fork(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(source): Path<String>,
     Json(options): Json<Fork>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    fork_native(hub, h, source, options)
+    fork_native(hub, h, source, options, false)
         .await
-        .map_err(|status| {
-            if status == StatusCode::PRECONDITION_FAILED {
-                (
-                    StatusCode::CONFLICT,
-                    Json(json!({"error":"Source changed since preview","code":"boundary_moved"})),
-                )
-            } else {
-                (
-                    status,
-                    Json(json!({"error":status.canonical_reason().unwrap_or("Fork failed")})),
-                )
-            }
-        })
+        .map_err(fork_error)
 }
 
-async fn fork_native(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork) -> Reply {
+fn fork_error(status: StatusCode) -> (StatusCode, Json<Value>) {
+    if status == StatusCode::PRECONDITION_FAILED {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"Source changed since preview","code":"boundary_moved"})),
+        )
+    } else {
+        (
+            status,
+            Json(json!({"error":status.canonical_reason().unwrap_or("Fork failed")})),
+        )
+    }
+}
+
+async fn fork_native(
+    hub: Arc<Hub>,
+    h: HeaderMap,
+    source: String,
+    options: Fork,
+    rewind: bool,
+) -> Reply {
     hub.authorize(&h)?;
     let local = target(
         options.message_local_id.as_deref(),
         options.message_id.as_deref(),
     )?;
-    if options.latest_completed == local.is_some() {
+    if options.latest_completed == local.is_some()
+        || rewind && (local.is_none() || options.boundary.is_none())
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let validated = |db: &Connection| {
@@ -351,9 +379,15 @@ async fn fork_native(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
             }
         })?;
         if let Some(boundary) = &options.boundary {
-            if *boundary != messages::fork_boundary(db, &source, &snapshot.turn, local)? {
+            if *boundary != messages::fork_boundary(db, &source, &snapshot.turn, local, rewind)? {
                 return Err(StatusCode::PRECONDITION_FAILED);
             }
+        }
+        if rewind && db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE (thread=?1 AND (leader IS NOT NULL OR tools!='[]' OR peer_writes)) OR leader=?1
+            UNION ALL SELECT 1 FROM receipts WHERE parent=?1 OR child=?1
+            UNION ALL SELECT 1 FROM session_jobs WHERE thread=?1
+            UNION ALL SELECT 1 FROM optional_questions WHERE task IN (SELECT id FROM sessions WHERE thread=?1))",[&source],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+            return Err(StatusCode::CONFLICT);
         }
         Ok(snapshot)
     };
@@ -395,7 +429,7 @@ async fn fork_native(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
     let ids = query(
         &tx,
         "SELECT json_quote(id) FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid",
-        params![source, cut],
+        params![source, if rewind { i64::MAX } else { *cut }],
     )?;
     for id in ids {
         let root = id.as_str() == Some(source.as_str());
@@ -404,11 +438,34 @@ async fn fork_native(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort)
-          SELECT ?1,?2,machine,workspace,agent,prompt,output,'done',?3,?4,model,effort FROM sessions WHERE id=?5",
-          params![key,thread,root.then_some(&child),root.then(||json!({"source":source,"nativeFork":true}).to_string()),id.as_str().ok_or(INTERNAL)?]).map_err(|_|INTERNAL)?;
+        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort,archived,usage,started,ended,created)
+          SELECT ?1,?2,machine,workspace,agent,prompt,output,'done',?3,?4,model,effort,?6 AND id=thread,
+            CASE WHEN ?6 AND rowid>=?7 THEN usage END, CASE WHEN ?6 AND rowid>=?7 THEN started END,
+            CASE WHEN ?6 AND rowid>=?7 THEN ended END, CASE WHEN ?6 THEN created ELSE unixepoch() END
+            FROM sessions WHERE id=?5",
+          params![key,thread,root.then_some(if rewind {native}else{&child}),root.then(||json!({"source":source,"nativeFork":true}).to_string()),id.as_str().ok_or(INTERNAL)?,rewind,cut]).map_err(|_|INTERNAL)?;
+    }
+    if rewind {
+        // Preserve the original native history in the archive. Keep local-id receipts to block duplicate sends.
+        tx.execute("UPDATE sessions SET native=?2,manual=0,read_rev=head,read_version=read_version+1 WHERE id=?1",params![source,child]).map_err(|_|INTERNAL)?;
+        if tx
+            .execute(
+                "DELETE FROM sessions WHERE thread=?1 AND rowid>=?2 AND id!=thread",
+                params![source, cut],
+            )
+            .map_err(|_| INTERNAL)?
+            == 0
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        tx.execute("UPDATE broadcast SET kind='messages-invalidated',payload=NULL WHERE target=?1 AND payload IS NOT NULL",[&source]).map_err(|_|INTERNAL)?;
+        tx.execute("INSERT INTO broadcast(kind,target) VALUES('messages-invalidated',?1),('session-updated',?1)",[&source]).map_err(|_|INTERNAL)?;
     }
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
-    Ok(Json(json!({"sessionId":thread})))
+    Ok(Json(if rewind {
+        json!({"success":true})
+    } else {
+        json!({"sessionId":thread})
+    }))
 }
