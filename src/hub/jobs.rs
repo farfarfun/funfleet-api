@@ -270,7 +270,7 @@ pub(super) fn wake(db: &mut Connection, machine: &str) -> Result<bool, StatusCod
     let Some(row) = row else { return Ok(false) };
     tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt)
         SELECT ?1,s.id,s.machine,s.workspace,s.agent,w.prompt FROM job_wakes w JOIN sessions s ON w.thread=s.id WHERE w.rowid=?2",
-        params![uuid::Uuid::new_v4().to_string(),row]).map_err(|_|INTERNAL)?;
+        params![format!("job-wake:{}",uuid::Uuid::new_v4()),row]).map_err(|_|INTERNAL)?;
     tx.execute(
         "UPDATE job_wakes SET settled=1,prompt='' WHERE rowid=?1",
         [row],
