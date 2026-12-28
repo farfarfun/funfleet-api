@@ -1021,9 +1021,12 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         WHERE s.machine=?1 AND s.state='queued' AND (s.plan=0 OR ?6) AND coalesce(s.scheduled,0)<=unixepoch()
         AND s.workspace IN (SELECT value FROM json_each(?4)) AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
         AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?3
-        AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.thread=s.thread AND busy.state='running')
+        AND NOT EXISTS(SELECT 1 FROM sessions busy JOIN sessions owner ON owner.id=busy.thread
+          WHERE busy.state='running' AND (busy.thread=s.thread OR
+          (r.worktree IS NOT NULL AND owner.machine=r.machine AND owner.worktree=r.worktree)))
         ORDER BY s.priority DESC,s.rowid LIMIT 1)
-        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan],|r|Ok(json!({"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
+        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan,
+        worktree IS NOT NULL AND branch IS NOT NULL AND coalesce(branch->>'$.options.workspace','current')='current'",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan],|r|Ok(json!({"reuse_worktree":r.get::<_,bool>(11)?,"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
     if let Some(task) = &mut task {
         if let Some(nonce) = nonce {
             let id = task["id"].as_str().ok_or(INTERNAL)?;

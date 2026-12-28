@@ -150,7 +150,7 @@ async fn execute(
     approval: acp::Approval,
 ) -> Report {
     let root = if let Some(name) = &task.worktree {
-        match worktree::prepare(&root, name, task.resume.is_some()).await {
+        match worktree::prepare(&root, name, task.resume.is_some() || task.reuse_worktree).await {
             Ok(path) => path,
             Err(error) => {
                 return Report {

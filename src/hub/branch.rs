@@ -91,11 +91,13 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     {
         return Err(conflict("Source machine offline"));
     }
+    let same_checkout = req.target_machine.as_ref().is_none_or(|m| m == &machine)
+        && req
+            .target_workspace
+            .as_ref()
+            .is_none_or(|w| w == &workspace);
     let machine = req.target_machine.as_ref().unwrap_or(&machine);
     let workspace = req.target_workspace.as_ref().unwrap_or(&workspace);
-    if original.is_some() && !isolated {
-        return Err(conflict("Source checkout requires a separate worktree"));
-    }
     let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('running','queued'))",[&source],|r|r.get(0)).map_err(|_|INTERNAL)?;
     if busy {
         return Err(conflict("Source has pending or running tasks"));
@@ -159,13 +161,17 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
         ));
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let tree = isolated.then(|| {
-        format!(
+    let tree = if isolated {
+        Some(format!(
             "{}-{}",
             req.worktree_name.as_deref().unwrap_or("branch"),
             id
-        )
-    });
+        ))
+    } else if same_checkout {
+        original
+    } else {
+        None
+    };
     if tx.execute("INSERT INTO sessions(id,thread,machine,agent,workspace,model,worktree,prompt,title,branch_key,branch)
         SELECT ?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS(SELECT 1 FROM machines WHERE name=?2 AND seen>=unixepoch()-15
         AND (?6 IS NULL OR worktrees=1) AND ?3 IN (SELECT value FROM json_each(agents)) AND ?4 IN (SELECT value FROM json_each(workspaces)))",

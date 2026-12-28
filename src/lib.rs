@@ -79,6 +79,8 @@ struct Task {
     peer_token: Option<String>,
     worktree: Option<String>,
     #[serde(default)]
+    reuse_worktree: bool,
+    #[serde(default)]
     fast: bool,
     workspace: String,
     #[serde(default)]
