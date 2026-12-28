@@ -60,8 +60,8 @@ pub(super) async fn tool(
                 ""
             };
             let inactive = !search.is_empty() || args["includeInactive"] == true;
-            let rows=query(&db,"WITH peers AS (SELECT r.id,r.machine,r.agent,r.workspace,coalesce(r.title,substr(r.prompt,1,100)) title,r.native,
-                (SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1) summary,
+            let rows=query(&db,"WITH peers AS (SELECT r.id,r.machine,r.agent,r.workspace,coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)) title,r.native,
+                coalesce(r.manual_summary,(SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1)) summary,
                 (SELECT max(rowid) FROM sessions WHERE thread=r.id) recent,
                 EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND state IN ('queued','running')) active
                 FROM sessions r WHERE r.thread=r.id AND r.id!=?1 AND r.archived=0 AND coalesce(r.leader,r.id)=?2)

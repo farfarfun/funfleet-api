@@ -613,7 +613,7 @@ fn summaries(
         FROM (SELECT *,row_number() OVER(PARTITION BY thread ORDER BY since,key) n FROM requests) GROUP BY thread)
       SELECT json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
         'createdAt',r.created*1000,'lastUserMessageAt',t.last_input,'updatedAt',t.updated,'activeAt',t.updated,
-        'metadata',json_object('name',coalesce(r.title,substr(r.prompt,1,100)),'path',r.workspace,
+        'metadata',json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
           'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
         'pinned',json(iif(r.pinned,'true','false')),'metadataVersion',r.head,'contentRevision',r.head,
         'agentStateVersion',0,'todoProgress',NULL,'todosUpdatedAt',0,
@@ -781,8 +781,8 @@ pub(super) async fn inventory(Tenant(hub): Tenant, h: HeaderMap, Json(body): Jso
     .clamp(1., 500.) as i64;
     let db = hub.lock()?;
     let mut ranked = HashMap::new();
-    let mut stmt=db.prepare("SELECT r.id,coalesce(r.title,substr(r.prompt,1,100)),r.workspace,coalesce(r.native,''),
-      coalesce((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1),'')
+    let mut stmt=db.prepare("SELECT r.id,coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),r.workspace,coalesce(r.native,''),
+      coalesce(r.manual_summary,'') || ' ' || coalesce((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1),'')
       FROM sessions r WHERE r.thread=r.id AND r.archived=0").map_err(|_|INTERNAL)?;
     let rows = stmt
         .query_map([], |r| {
@@ -837,8 +837,8 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
         'createdAt',r.created*1000,'updatedAt',stats.updated,'activeAt',stats.updated,
         'active',json(iif(stats.active,'true','false')),'thinking',json(iif(stats.thinking,'true','false')),
         'thinkingAt',stats.updated,'pinned',json(iif(r.pinned,'true','false')),
-        'metadata',json_object('path',r.workspace,'host',r.machine,'machineId',r.machine,
-          'flavor',r.agent,'name',coalesce(r.title,substr(r.prompt,1,100))),
+        'metadata',json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'path',r.workspace,'host',r.machine,'machineId',r.machine,
+          'flavor',r.agent,'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100))),
         'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
         'model',s.model,'modelReasoningEffort',s.effort)
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last
