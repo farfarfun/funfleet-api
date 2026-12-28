@@ -30,6 +30,46 @@ pub struct Console {
     token: String,
 }
 
+fn session_prefix(raw: &str) -> Result<String, Error> {
+    const HINT: &str = ". HAPI hub peer - call inspect_peer with that session id; do not Grep/Glob/Read /sessions/ as a local file.";
+    let text = raw.strip_suffix(HINT).unwrap_or(raw);
+    if !text.contains("/sessions/") {
+        return Ok(text.to_owned());
+    }
+    // A copied title may itself mention a different session.
+    let mut paths = text;
+    if let Some(copy) = text.strip_prefix("See session ")
+        && let Some(copy) = copy.strip_suffix(") for context")
+        && let Some((title, path)) = copy.rsplit_once("\" (")
+        && serde_json::from_str::<String>(&format!("{title}\"")).is_ok()
+        && !path.contains(')')
+    {
+        paths = path;
+    }
+    let mut prefix = String::new();
+    for (i, marker) in paths.match_indices("/sessions/") {
+        let tail = &paths[i + marker.len()..];
+        let segment = tail
+            .split(|c: char| c.is_whitespace() || "/?#)]\"'".contains(c))
+            .next()
+            .unwrap_or("");
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8()?;
+        let id = decoded.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if !(8..=200).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid session citation".into());
+        }
+        if !prefix.is_empty() && prefix != id {
+            return Err("multiple session citations".into());
+        }
+        prefix = id.to_owned();
+    }
+    Ok(prefix)
+}
+
 impl Console {
     pub fn connect() -> Result<Self, Error> {
         let (client, base) = runner::connection()?;
@@ -67,27 +107,8 @@ impl Console {
     }
 
     async fn resolve_session(&self, raw: &str) -> Result<String, Error> {
-        let raw = raw.trim();
-        let prefix = if let Some((_, tail)) = raw.split_once("/sessions/") {
-            if tail.contains("/sessions/") {
-                return Err("multiple session citations".into());
-            }
-            let id = tail
-                .split(|c: char| c.is_whitespace() || "/?#)]\"'".contains(c))
-                .next()
-                .unwrap_or("")
-                .trim_end_matches(['.', ',', ';', ':', '!']);
-            if id.len() < 8
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                return Err("invalid session citation".into());
-            }
-            id
-        } else {
-            raw
-        };
+        let normalized = session_prefix(raw.trim())?;
+        let prefix = normalized.as_str();
         if prefix.is_empty() || prefix.len() > 200 {
             return Err("invalid session prefix".into());
         }
