@@ -54,7 +54,10 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             req.workspace.as_deref(),
             None | Some("current" | "worktree")
         )
-        || req.model.as_deref().is_some_and(|m| !valid_model(m))
+        || req
+            .model
+            .as_deref()
+            .is_some_and(|m| !valid_agent_model(req.agent, m))
         || req
             .worktree_name
             .as_deref()

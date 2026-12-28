@@ -312,15 +312,21 @@ pub(super) async fn set_model(
     }
     let mut guard = hub.lock()?;
     let db = guard.transaction().map_err(|_| INTERNAL)?;
-    let (agent, mut model, mut effort, idle): (String, Option<String>, Option<String>, bool) = db
+    let (agent, mut model, mut effort, idle, machine): (
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+        String,
+    ) = db
         .query_row(
             "SELECT s.agent,c.model,c.effort,s.native IS NOT NULL
            AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('running','queued'))
-           AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1)
+           AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1),s.machine
          FROM sessions s LEFT JOIN session_config c ON c.thread=s.id
          WHERE s.id=?1 AND s.id=s.thread AND s.archived=0",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|_| INTERNAL)?
@@ -353,12 +359,17 @@ pub(super) async fn set_model(
             } else {
                 let s = value.as_str().ok_or(bad)?.trim();
                 if key == "model" {
-                    if !valid_model(s) {
+                    if !valid_agent_model(
+                        if agent == "claude" {
+                            Agent::Claude
+                        } else {
+                            Agent::Codex
+                        },
+                        s,
+                    ) {
                         return Err(bad);
                     }
-                } else if !matches!(s, "low" | "medium" | "high")
-                    && !(agent == "codex" && s == "xhigh")
-                {
+                } else if agent == "codex" && !matches!(s, "low" | "medium" | "high" | "xhigh") {
                     return Err(bad);
                 }
                 Some(s.to_owned())
@@ -368,6 +379,11 @@ pub(super) async fn set_model(
             } else {
                 effort = setting;
             }
+        }
+        if agent == "claude"
+            && let Some(level) = effort.as_deref()
+        {
+            check_claude_effort(&db, &machine, model.as_deref(), level)?;
         }
         db.execute(
             "INSERT OR REPLACE INTO session_config VALUES(?1,?2,?3)",

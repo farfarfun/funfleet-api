@@ -431,6 +431,21 @@ pub(super) fn valid_agent_model(agent: Agent, model: &str) -> bool {
     }
 }
 
+fn check_claude_effort(
+    db: &Connection,
+    machine: &str,
+    model: Option<&str>,
+    effort: &str,
+) -> Result<(), StatusCode> {
+    let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.effortLevels') WHERE value=?3)
+            FROM agent_catalog,json_each(models) model WHERE machine=?1 AND agent='claude' AND model.value->>'value'=?2 AND json_type(model.value,'$.effortLevels')='array'",
+            params![machine,model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+    if !supported.unwrap_or(matches!(effort, "low" | "medium" | "high")) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
 async fn create(
     Tenant(hub): Tenant,
     axum::extract::State(registry): axum::extract::State<Registry>,
@@ -605,12 +620,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
     } else if req.agent == Agent::Claude
         && let Some(effort) = req.effort.as_deref()
     {
-        let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.effortLevels') WHERE value=?3)
-            FROM agent_catalog,json_each(models) model WHERE machine=?1 AND agent='claude' AND model.value->>'value'=?2 AND json_type(model.value,'$.effortLevels')='array'",
-            params![req.machine,req.model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
-        if !supported.unwrap_or(matches!(effort, "low" | "medium" | "high")) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+        check_claude_effort(db, &req.machine, req.model.as_deref(), effort)?;
     } else if let Some(effort) = req.effort.as_deref()
         && !matches!(effort, "low" | "medium" | "high")
         && !(req.agent == Agent::Codex && effort == "xhigh")
