@@ -1,4 +1,5 @@
 mod attachments;
+mod codex;
 mod console;
 mod project;
 pub use console::Console;

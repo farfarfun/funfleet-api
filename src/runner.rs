@@ -140,6 +140,9 @@ async fn execute(
     match task.agent {
         Agent::Pi => return pi::execute(cmd, task, progress).await,
         Agent::Codex => {
+            if env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1") {
+                return codex::execute(cmd, root, task, &images, progress, approval.tools).await;
+            }
             cmd.args(["exec", "--json", "--sandbox", "read-only"]);
             if let Some(model) = &task.model {
                 cmd.args(["--model", model]);

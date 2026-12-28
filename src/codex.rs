@@ -1,0 +1,174 @@
+use super::*;
+use funfleet_core::Lines;
+use serde_json::{Value, json};
+use std::{io, path::PathBuf, time::Duration};
+use tokio::{process::Command, sync::watch};
+
+async fn send(io: &mut Lines, body: Value) -> io::Result<()> {
+    io.send(&serde_json::to_vec(&body)?).await
+}
+
+async fn receive(io: &mut Lines) -> io::Result<Value> {
+    loop {
+        let event: Value = serde_json::from_slice(&io.receive().await?)?;
+        if event.get("method").is_some() && event.get("id").is_some() {
+            // A read-only run never upgrades permissions on a server request.
+            let answer = match event["method"].as_str() {
+                Some(
+                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+                ) => json!({"id":event["id"],"result":{"decision":"decline"}}),
+                _ => {
+                    json!({"id":event["id"],"error":{"code":-32601,"message":"Unsupported request"}})
+                }
+            };
+            send(io, answer).await?;
+            continue;
+        }
+        if let Some(message) = event["error"]["message"].as_str() {
+            return Err(io::Error::other(
+                message.chars().take(512).collect::<String>(),
+            ));
+        }
+        return Ok(event);
+    }
+}
+
+async fn call(io: &mut Lines, id: u32, method: &str, params: Value) -> io::Result<Value> {
+    send(io, json!({"id":id,"method":method,"params":params})).await?;
+    loop {
+        let event = receive(io).await?;
+        if event["id"] == id {
+            return Ok(event["result"].clone());
+        }
+    }
+}
+
+pub(super) async fn execute(
+    mut cmd: Command,
+    root: PathBuf,
+    task: Task,
+    images: &[attachments::ImagePath],
+    progress: watch::Sender<String>,
+    tools: tools::Updates,
+) -> Report {
+    let mut usage = None;
+    let mut resume = None;
+    let run = async {
+        cmd.arg("app-server");
+        let mut io = Lines::spawn(cmd, 8 * 1024 * 1024)?;
+        call(
+            &mut io,
+            1,
+            "initialize",
+            json!({"clientInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}}),
+        )
+        .await?;
+        send(&mut io, json!({"method":"initialized","params":{}})).await?;
+        let mut settings =
+            json!({"cwd":root,"sandbox":"read-only","approvalPolicy":"never","model":task.model});
+        let method = if let Some(id) = &task.resume {
+            settings["threadId"] = json!(id);
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let ready = call(&mut io, 2, method, settings).await?;
+        let thread = ready["thread"]["id"]
+            .as_str()
+            .filter(|id| {
+                uuid::Uuid::parse_str(id).is_ok()
+                    && task.resume.as_deref().is_none_or(|old| old == *id)
+            })
+            .ok_or_else(|| io::Error::other("invalid Codex thread"))?;
+        resume = Some(thread.to_owned());
+        let mut input = vec![json!({"type":"text","text":task.prompt})];
+        input.extend(
+            images
+                .iter()
+                .map(|path| json!({"type":"localImage","path":path.0})),
+        );
+        let response = call(
+            &mut io,
+            3,
+            "turn/start",
+            json!({"threadId":thread,"input":input,"effort":task.effort}),
+        )
+        .await?;
+        let turn = response["turn"]["id"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing Codex turn"))?;
+        let mut finished = String::new();
+        loop {
+            let event = receive(&mut io).await?;
+            let p = &event["params"];
+            if p["threadId"] != thread || (p["turnId"].is_string() && p["turnId"] != turn) {
+                continue;
+            }
+            let item = &p["item"];
+            match event["method"].as_str() {
+                Some("item/agentMessage/delta") => {
+                    if let Some(delta) = p["delta"].as_str() {
+                        if progress.borrow().len() + delta.len() > 196608 {
+                            return Err(io::Error::other("output limit exceeded"));
+                        }
+                        progress.send_modify(|text| text.push_str(delta));
+                    }
+                }
+                Some("item/completed") if item["type"] == "agentMessage" => {
+                    if let Some(text) = item["text"].as_str() {
+                        if !finished.is_empty() {
+                            finished.push('\n');
+                        }
+                        finished.push_str(text);
+                        if finished.len() > 196608 {
+                            return Err(io::Error::other("output limit exceeded"));
+                        }
+                        progress.send_replace(finished.clone());
+                    }
+                }
+                Some("item/started" | "item/completed")
+                    if matches!(
+                        item["type"].as_str(),
+                        Some("commandExecution" | "mcpToolCall" | "fileChange" | "webSearch")
+                    ) =>
+                {
+                    tools::record(
+                        &tools,
+                        &item["id"],
+                        item["type"].as_str(),
+                        item["status"].as_str().unwrap_or("in_progress"),
+                    );
+                }
+                Some("thread/tokenUsage/updated") => {
+                    let total = &p["tokenUsage"]["total"];
+                    usage = Usage::parse(
+                        &json!({"input_tokens":total["inputTokens"],"output_tokens":total["outputTokens"],"cached_input_tokens":total["cachedInputTokens"]}),
+                        Agent::Codex,
+                    );
+                }
+                Some("turn/completed") if p["turn"]["id"] == turn => {
+                    if p["turn"]["status"] != "completed" || progress.borrow().is_empty() {
+                        return Err(io::Error::other(
+                            p["turn"]["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Codex turn incomplete")
+                                .to_owned(),
+                        ));
+                    }
+                    return Ok(progress.borrow().clone());
+                }
+                _ => {}
+            }
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(300), run)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    Report {
+        id: task.id,
+        success: result.is_ok(),
+        output: result.unwrap_or_else(|e| e.to_string().chars().take(4096).collect()),
+        usage,
+        resume,
+    }
+}
