@@ -223,7 +223,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'sentFrom',iif(id GLOB 'job-wake:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'sentFrom',iif(id GLOB 'job-wake:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let receipt = if f.before.is_none()
@@ -247,6 +247,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(default, rename = "denyToolRequests")]
+    deny_tools: bool,
     #[serde(default, rename = "allowPeerWrites")]
     peer_writes: bool,
     #[serde(rename = "worktreeName")]
@@ -318,6 +320,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         .worktree
         .as_ref()
         .is_some_and(|name| req.thread.is_some() || name.len() > 48 || !worktree::valid(name))
+        || (req.deny_tools && (req.agent.acp().is_none() || req.peer_writes))
         || (req.fast && req.agent != Agent::Codex)
         || req.parent.is_some() && req.thread.is_some()
         || uuid::Uuid::parse_str(&req.id).is_err()
@@ -363,12 +366,13 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             "{name}-{}",
             uuid::Uuid::parse_str(&req.id).unwrap().simple()
         )),
-        req.peer_writes
+        req.peer_writes,
+        req.deny_tools
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes,deny_tools)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15,?16
         WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
@@ -376,7 +380,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND deny_tools=?16 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -763,6 +767,17 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             if ask.details.len() > 16384 || uuid::Uuid::parse_str(&ask.key).is_err() {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            if !ask.question
+                && db
+                    .query_row(
+                        "SELECT deny_tools FROM sessions WHERE id=?1",
+                        [&progress.id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|_| INTERNAL)?
+            {
+                return Ok(Json(json!({"key":ask.key,"allow":false,"answer":null})));
+            }
             db.execute(
                 "INSERT INTO approvals(task,key,details,question) VALUES(?1,?2,?3,?4)
                 ON CONFLICT(task) DO UPDATE SET key=?2,details=?3,question=?4,allow=NULL,answer=NULL WHERE key!=?2",
@@ -1003,6 +1018,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 17 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=18; COMMIT;")?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 18 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN deny_tools INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=19; COMMIT;")?;
     }
     devices::init(&db)?;
     graph::init(&db)?;
