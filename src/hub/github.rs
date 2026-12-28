@@ -1,0 +1,282 @@
+use super::*;
+use axum::response::{IntoResponse, Response};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::{
+    aead,
+    rand::{SecureRandom, SystemRandom},
+};
+
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const MAX_REV: i64 = 9007199254740991;
+type Status = Result<Response, StatusCode>;
+
+pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS github_credential(
+        id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,secret BLOB,summary TEXT);
+        INSERT OR IGNORE INTO github_credential VALUES(1,0,NULL,NULL);",
+    )
+}
+
+fn key() -> Result<aead::LessSafeKey, StatusCode> {
+    let raw = STANDARD
+        .decode(
+            env::var("FUNFLEET_GITHUB_KEY")
+                .map_err(|_| UNAVAILABLE)?
+                .trim(),
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| UNAVAILABLE)?,
+    ))
+}
+
+fn encrypt(key: &aead::LessSafeKey, token: &str) -> Result<Vec<u8>, StatusCode> {
+    let mut nonce = [0; 12];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| INTERNAL)?;
+    let mut buf = token.as_bytes().to_vec();
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::from(b"funfleet/github"),
+        &mut buf,
+    )
+    .map_err(|_| INTERNAL)?;
+    buf.extend(nonce);
+    Ok(buf)
+}
+
+fn decrypt(key: &aead::LessSafeKey, data: &mut [u8]) -> Result<String, StatusCode> {
+    let (buf, nonce) = data.split_at_mut(data.len().checked_sub(12).ok_or(INTERNAL)?);
+    let token = key
+        .open_in_place(
+            aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| INTERNAL)?,
+            aead::Aad::from(b"funfleet/github"),
+            buf,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    String::from_utf8(token.to_vec()).map_err(|_| INTERNAL)
+}
+
+fn owner(hub: &Hub, h: &HeaderMap) -> Result<(), StatusCode> {
+    hub.authorize(h)?;
+    if !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+fn status(db: &Connection) -> Result<Value, StatusCode> {
+    let (rev, summary): (i64, Option<String>) = db
+        .query_row(
+            "SELECT revision,summary FROM github_credential WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| INTERNAL)?;
+    let mut value = match summary {
+        Some(s) => serde_json::from_str(&s).map_err(|_| INTERNAL)?,
+        None => {
+            json!({"configured":false,"hint":null,"check":null,"broadScopeWarning":false,"confirmedExpiresAt":null})
+        }
+    };
+    value["revision"] = json!(rev);
+    Ok(value)
+}
+
+fn response(value: Value, conflict: bool) -> Response {
+    let (code, body) = if conflict {
+        (
+            StatusCode::CONFLICT,
+            json!({"code":"conflict","error":"Credential changed","status":value}),
+        )
+    } else {
+        (StatusCode::OK, value)
+    };
+    (code, [("cache-control", "no-store")], Json(body)).into_response()
+}
+
+fn save(db: &Connection, rev: i64, secret: Option<Vec<u8>>, summary: Option<Value>) -> Status {
+    if !(0..MAX_REV).contains(&rev) {
+        return Err(BAD);
+    }
+    let changed=db.execute("UPDATE github_credential SET revision=revision+1,secret=?1,summary=?2 WHERE id=1 AND revision=?3",
+        params![secret,summary.map(|s|s.to_string()),rev]).map_err(|_|INTERNAL)?;
+    Ok(response(status(db)?, changed == 0))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Update {
+    token: String,
+    expected_revision: i64,
+}
+
+pub(super) async fn get(Tenant(hub): Tenant, h: HeaderMap) -> Status {
+    owner(&hub, &h)?;
+    let db = hub.lock()?;
+    Ok(response(status(&db)?, false))
+}
+
+pub(super) async fn clear(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Status {
+    owner(&hub, &h)?;
+    let rev = params
+        .get("expectedRevision")
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or(BAD)?
+        .parse()
+        .map_err(|_| BAD)?;
+    let db = hub.lock()?;
+    save(&db, rev, None, None)
+}
+
+pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(input): Json<Value>) -> Status {
+    owner(&hub, &h)?;
+    let data: Update = serde_json::from_value(input).map_err(|_| BAD)?;
+    let token = data.token.trim();
+    if !(0..MAX_REV).contains(&data.expected_revision)
+        || !(16..=512).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(BAD);
+    }
+    {
+        let db = hub.lock()?;
+        let current = status(&db)?;
+        if current["revision"] != data.expected_revision {
+            return Ok(response(current, true));
+        }
+    }
+    let secret = encrypt(&key()?, token)?;
+    check(&hub, token, secret, data.expected_revision, false).await
+}
+
+pub(super) async fn recheck(Tenant(hub): Tenant, h: HeaderMap) -> Status {
+    owner(&hub, &h)?;
+    let (rev, secret): (i64, Option<Vec<u8>>) = hub
+        .lock()?
+        .query_row(
+            "SELECT revision,secret FROM github_credential WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| INTERNAL)?;
+    let Some(secret) = secret else {
+        return Err(BAD);
+    };
+    let token = decrypt(&key()?, &mut secret.clone())?;
+    check(&hub, &token, secret, rev, true).await
+}
+
+async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bool) -> Status {
+    let client = reqwest::Client::builder()
+        .user_agent("FunFleet")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|_| INTERNAL)?;
+    let user = client
+        .get("https://api.github.com/user")
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let scopes: Vec<_> = user
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let broad = scopes
+        .iter()
+        .any(|s| s == "repo" || s.starts_with("admin:"));
+    let mut repos = Vec::new();
+    let mut repo_error = None;
+    let (result, login) = match user.status().as_u16() {
+        200 => {
+            #[derive(Deserialize)]
+            struct Identity {
+                login: String,
+            }
+            #[derive(Deserialize)]
+            struct Repository {
+                full_name: String,
+            }
+            let user = user
+                .json::<Identity>()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let visible = async {
+                client
+                    .get("https://api.github.com/user/repos?per_page=11")
+                    .bearer_auth(token)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Vec<Repository>>()
+                    .await
+            }
+            .await;
+            match visible {
+                Ok(rows) => repos = rows.into_iter().map(|r| r.full_name).collect(),
+                Err(_) => repo_error = Some("Repository lookup failed"),
+            }
+            ("valid", Some(user.login))
+        }
+        401 if !rechecking => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+        401 => ("invalid", None),
+        403 | 429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+        _ => return Err(StatusCode::BAD_GATEWAY),
+    };
+    let more = repos.len() > 10;
+    repos.truncate(10);
+    let db = hub.lock()?;
+    let checked: String = db
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+            r.get(0)
+        })
+        .map_err(|_| INTERNAL)?;
+    let summary = json!({"configured":true,"hint":format!("••••{}",&token[token.len()-4..]),"broadScopeWarning":broad,
+      "confirmedExpiresAt":null,"check":{"result":result,"login":login,"expiresAt":null,"visibleRepoCount":(repo_error.is_none() && login.is_some() && !more).then_some(repos.len()),
+      "visibleRepos":repos,"hasMoreRepos":more,"visibleReposError":repo_error,"classicScopes":scopes,"error":null,"checkedAt":checked}});
+    save(&db, rev, Some(secret), Some(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn owner_secret_and_stale_edits() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let key =
+            aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &[1; 32]).unwrap());
+        let token = "fixture-token-never-in-status";
+        let secret = encrypt(&key, token).unwrap();
+        assert_ne!(secret, token.as_bytes());
+        let written = save(&db, 0, Some(secret), Some(json!({"configured":true}))).unwrap();
+        assert_eq!(written.headers()["cache-control"], "no-store");
+        assert_eq!(
+            save(&db, 0, None, None).unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let mut stored: Vec<u8> = db
+            .query_row("SELECT secret FROM github_credential", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(decrypt(&key, &mut stored).unwrap(), token);
+        assert_eq!(
+            status(&db).unwrap(),
+            json!({"configured":true,"revision":1})
+        );
+        assert_eq!(save(&db, 1, None, None).unwrap().status(), StatusCode::OK);
+        assert_eq!(status(&db).unwrap()["configured"], false);
+    }
+}

@@ -2,6 +2,7 @@ mod activity;
 mod auth;
 mod branch;
 mod cloudflare;
+mod github;
 mod graph;
 mod groups;
 mod import;
@@ -863,6 +864,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
+        github::init(&db)?;
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
             INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
     }
@@ -945,6 +947,14 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/peer", post(peer::tool))
         .route("/api/auth", post(auth::exchange))
+        .route(
+            "/api/settings/github-credential",
+            get(github::get).put(github::put).delete(github::clear),
+        )
+        .route(
+            "/api/settings/github-credential/recheck",
+            post(github::recheck),
+        )
         .route("/api/hub-settings", get(settings::get).put(settings::put))
         .route(
             "/api/sessions/{id}/scratchlist",
