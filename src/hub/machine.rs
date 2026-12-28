@@ -317,13 +317,15 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     Ok(Json(json!({"type":"success","sessionId":id})))
 }
 
-pub(super) async fn pi_models(
+pub(super) async fn agent_models(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(id): Path<String>,
     uri: axum::http::Uri,
 ) -> Reply {
     hub.authorize(&h)?;
+    let claude = uri.path().ends_with("/claude-models");
+    let kind = if claude { "claude" } else { "pi" };
     let name = {
         let db = hub.lock()?;
         let name = if uri.path().starts_with("/api/sessions/") {
@@ -343,7 +345,7 @@ pub(super) async fn pi_models(
         } else {
             id
         };
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value='pi' AND project AND pi_models AND seen>=unixepoch()-15)",[&name],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value=?2 AND project AND iif(?2='pi',pi_models,claude_models) AND seen>=unixepoch()-15)",params![name,kind],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
             return Err(StatusCode::CONFLICT);
         }
         name
@@ -351,8 +353,8 @@ pub(super) async fn pi_models(
     let cached: Option<String> = hub
         .lock()?
         .query_row(
-            "SELECT models FROM pi_catalog WHERE machine=?1 AND fetched>unixepoch()-60",
-            [&name],
+            "SELECT models FROM agent_catalog WHERE machine=?1 AND agent=?2 AND fetched>unixepoch()-60",
+            params![name,kind],
             |r| r.get(0),
         )
         .optional()
@@ -362,21 +364,35 @@ pub(super) async fn pi_models(
             json!({"success":true,"availableModels":serde_json::from_str::<Value>(&data).map_err(|_|INTERNAL)?}),
         ));
     }
-    let Json(data) = request_inspection(&hub, name.clone(), project::View::PiModels).await?;
+    let Json(data) = request_inspection(
+        &hub,
+        name.clone(),
+        if claude {
+            project::View::ClaudeModels
+        } else {
+            project::View::PiModels
+        },
+    )
+    .await?;
     if !data.success {
         return Err(StatusCode::BAD_GATEWAY);
     }
     let models: Vec<Value> =
         serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let mut models = pi::catalog(&models);
-    for model in &mut models {
-        model["supportedReasoningEfforts"] = json!(pi::levels(model));
-    }
+    let models = if claude {
+        runner::claude_catalog(&models)
+    } else {
+        let mut models = pi::catalog(&models);
+        for model in &mut models {
+            model["supportedReasoningEfforts"] = json!(pi::levels(model));
+        }
+        models
+    };
     if !models.is_empty() {
         hub.lock()?
             .execute(
-                "INSERT OR REPLACE INTO pi_catalog VALUES(?1,?2,unixepoch())",
-                params![name, json!(models).to_string()],
+                "INSERT OR REPLACE INTO agent_catalog VALUES(?1,?2,?3,unixepoch())",
+                params![name, kind, json!(models).to_string()],
             )
             .map_err(|_| INTERNAL)?;
     }

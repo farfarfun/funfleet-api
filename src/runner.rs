@@ -495,6 +495,7 @@ async fn run_slot(
         codex_tiers: catalog.is_some(),
         project_paths: cfg!(unix),
         pi_models: true,
+        claude_models: true,
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
         codex_models: catalog
@@ -834,8 +835,7 @@ async fn agy_quotas(mut cmd: Command) -> std::io::Result<Value> {
     Ok(json!({}))
 }
 
-async fn claude_quotas(mut cmd: Command) -> std::io::Result<Value> {
-    use serde_json::json;
+fn claude_probe(mut cmd: Command) -> std::io::Result<funfleet_core::Lines> {
     cmd.args([
         "--print",
         "--input-format",
@@ -849,7 +849,67 @@ async fn claude_quotas(mut cmd: Command) -> std::io::Result<Value> {
         "--settings",
         r#"{"disableAllHooks":true}"#,
     ]);
-    let mut io = funfleet_core::Lines::spawn(cmd, 1024 * 1024)?;
+    funfleet_core::Lines::spawn(cmd, 1024 * 1024)
+}
+
+pub(super) fn claude_catalog(rows: &[Value]) -> Vec<Value> {
+    use serde_json::json;
+    let reports = rows.iter().any(|r| r.get("supportsEffort").is_some());
+    let mut seen = std::collections::HashSet::new();
+    rows.iter()
+        .take(512)
+        .filter_map(|row| {
+            let id = row["value"].as_str()?;
+            if !hub::valid_agent_model(Agent::Claude, id) || !seen.insert(id) {
+                return None;
+            }
+            let mut model = json!({"value":id});
+            if let Some(label) = row["displayName"].as_str().filter(|s| {
+                !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+            }) {
+                model["displayName"] = json!(label);
+            }
+            if reports && row["supportsEffort"] != true {
+                model["effortLevels"] = json!([]);
+            } else if let Some(levels) = row["supportedEffortLevels"]
+                .as_array()
+                .or_else(|| row["effortLevels"].as_array())
+            {
+                model["effortLevels"] = json!(
+                    ["low", "medium", "high", "xhigh", "max"]
+                        .into_iter()
+                        .filter(|v| levels.iter().any(|l| l.as_str() == Some(*v)))
+                        .collect::<Vec<_>>()
+                );
+            }
+            Some(model)
+        })
+        .collect()
+}
+
+pub(super) async fn claude_models() -> std::io::Result<String> {
+    let mut cmd = agent_command(Agent::Claude);
+    cmd.current_dir(env::home_dir().ok_or(std::io::ErrorKind::NotFound)?);
+    let mut io = claude_probe(cmd)?;
+    io.send(
+        br#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#,
+    )
+    .await?;
+    loop {
+        let msg: Value = serde_json::from_slice(&io.receive().await?)?;
+        if msg["type"] == "control_response" && msg["response"]["request_id"] == "models" {
+            let rows = msg["response"]["response"]["models"]
+                .as_array()
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            let filtered = claude_catalog(rows);
+            return Ok(serde_json::to_string(&filtered)?);
+        }
+    }
+}
+
+async fn claude_quotas(cmd: Command) -> std::io::Result<Value> {
+    use serde_json::json;
+    let mut io = claude_probe(cmd)?;
     for (id, body) in [
         ("init", json!({"subtype":"initialize"})),
         ("status", json!({"subtype":"get_status"})),
@@ -1084,4 +1144,24 @@ async fn claude_control(
             Err(err) => err.to_string().chars().take(4096).collect(),
         },
     }
+}
+
+#[test]
+fn claude_models_filter_and_roundtrip() {
+    use serde_json::json;
+    let models = claude_catalog(&[
+        json!({"value":"opus[1m]","displayName":"Opus","secret":"private","supportsEffort":true,"supportedEffortLevels":["max","max","unknown"]}),
+        json!({"value":"opus[1m]"}),
+        json!({"value":"--bad"}),
+        json!({"value":"haiku","displayName":"bad\nlabel"}),
+    ]);
+    assert_eq!(
+        json!(models),
+        json!([{"value":"opus[1m]","displayName":"Opus","effortLevels":["max"]},{"value":"haiku","effortLevels":[]}])
+    );
+    assert_eq!(claude_catalog(&models), models);
+    assert_eq!(
+        claude_catalog(&[json!({"value":"sonnet"})]),
+        vec![json!({"value":"sonnet"})]
+    );
 }

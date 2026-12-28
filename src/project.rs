@@ -7,6 +7,7 @@ use tokio::process::Command;
 pub(super) enum View {
     Quotas,
     PiModels,
+    ClaudeModels,
     Paths {
         paths: Vec<String>,
     },
@@ -214,11 +215,18 @@ pub(super) async fn read(
         }
         return result;
     }
-    if matches!(request.view, View::PiModels) {
-        if agents.contains(&Agent::Pi)
+    if matches!(request.view, View::PiModels | View::ClaudeModels) {
+        let claude = matches!(request.view, View::ClaudeModels);
+        if agents.contains(&if claude { Agent::Claude } else { Agent::Pi })
             && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
-            && let Ok(Ok(data)) =
-                tokio::time::timeout(Duration::from_secs(8), pi::models(root)).await
+            && let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(8), async {
+                if claude {
+                    runner::claude_models().await
+                } else {
+                    pi::models(root).await
+                }
+            })
+            .await
             && data.len() <= 196608
         {
             result.success = true;
@@ -286,6 +294,7 @@ pub(super) async fn read(
     match &request.view {
         View::Paths { .. }
         | View::ForkSnapshot { .. }
+        | View::ClaudeModels
         | View::PiModels
         | View::Quotas
         | View::LocalHistory { .. } => unreachable!(),

@@ -416,6 +416,11 @@ pub(super) fn valid_model(model: &str) -> bool {
 }
 
 pub(super) fn valid_agent_model(agent: Agent, model: &str) -> bool {
+    if agent == Agent::Claude
+        && let Some(base) = model.strip_suffix("[1m]")
+    {
+        return model.len() <= 100 && valid_model(base);
+    }
     if (agent == Agent::Pi || agent.acp().is_some()) && model.contains('/') {
         model.len() <= 100
             && model
@@ -592,9 +597,18 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         && let Some(effort) = req.effort.as_deref()
     {
         let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.supportedReasoningEfforts') WHERE value=?3)
-            FROM pi_catalog,json_each(models) model WHERE machine=?1 AND (model.value->>'provider') || '/' || (model.value->>'modelId')=?2",
+            FROM agent_catalog,json_each(models) model WHERE machine=?1 AND agent='pi' AND (model.value->>'provider') || '/' || (model.value->>'modelId')=?2",
             params![req.machine,req.model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
         if !supported.unwrap_or_else(|| pi::levels(&Value::Null).contains(&effort)) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    } else if req.agent == Agent::Claude
+        && let Some(effort) = req.effort.as_deref()
+    {
+        let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.effortLevels') WHERE value=?3)
+            FROM agent_catalog,json_each(models) model WHERE machine=?1 AND agent='claude' AND model.value->>'value'=?2 AND json_type(model.value,'$.effortLevels')='array'",
+            params![req.machine,req.model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+        if !supported.unwrap_or(matches!(effort, "low" | "medium" | "high")) {
             return Err(StatusCode::BAD_REQUEST);
         }
     } else if let Some(effort) = req.effort.as_deref()
@@ -1601,7 +1615,7 @@ async fn inspect(
     hub.authorize(&h)?;
     if matches!(
         view,
-        project::View::ForkSnapshot { .. } | project::View::PiModels
+        project::View::ForkSnapshot { .. } | project::View::PiModels | project::View::ClaudeModels
     ) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1686,6 +1700,8 @@ async fn poll(
                     request.quotas
                 } else if matches!(item.job.view, project::View::ForkSnapshot { .. }) {
                     request.project && request.pinned_fork
+                } else if matches!(item.job.view, project::View::ClaudeModels) {
+                    request.project && request.claude_models
                 } else if matches!(item.job.view, project::View::PiModels) {
                     request.project && request.pi_models
                 } else if matches!(item.job.view, project::View::Paths { .. }) {
@@ -1764,13 +1780,13 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
-        db.execute("DELETE FROM pi_catalog WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
+        db.execute("DELETE FROM agent_catalog WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             name,
             agents,
@@ -1779,7 +1795,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models,request.claude_models
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -2069,9 +2085,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
-        CREATE TEMP TABLE pi_catalog(machine TEXT PRIMARY KEY,models TEXT NOT NULL,fetched INTEGER NOT NULL);
+        CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -2493,8 +2509,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/machines/{id}/spawn",post(machine::spawn))
         .route("/api/machines/{id}/paths/exists",post(machine_paths))
         .route("/api/machines/{id}/list-directory",post(machine_directory))
-        .route("/api/machines/{id}/pi-models",get(machine::pi_models))
-        .route("/api/sessions/{id}/pi-models",get(machine::pi_models))
+        .route("/api/machines/{id}/claude-models",get(machine::agent_models))
+        .route("/api/machines/{id}/pi-models",get(machine::agent_models))
+        .route("/api/sessions/{id}/pi-models",get(machine::agent_models))
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))
         .route("/api/sessions/{id}/codex-models",get(machine::codex_models))
         .route("/api/machines/{id}",axum::routing::patch(machine::rename))
