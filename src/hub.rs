@@ -1,6 +1,7 @@
 mod activity;
 mod auth;
 mod branch;
+mod graph;
 mod groups;
 mod jobs;
 mod machine;
@@ -810,6 +811,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 15 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN peer_nonce TEXT; PRAGMA user_version=16; COMMIT;")?;
     }
+    graph::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
@@ -866,6 +868,7 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .nest("/api/work-graph", graph::routes())
         .route("/api/sessions/{id}/jobs", get(jobs::list))
         .route(
             "/api/sessions/{id}/jobs/{key}/clear-stale",
