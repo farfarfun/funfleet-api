@@ -578,7 +578,11 @@ pub(super) async fn history(
     Ok(Json(json!({"messages":rows,"page":page})))
 }
 
-pub(super) fn fork_boundary(db: &Connection, thread: &str) -> Result<Value, StatusCode> {
+pub(super) fn fork_boundary(
+    db: &Connection,
+    thread: &str,
+    turn: &str,
+) -> Result<Value, StatusCode> {
     let (epoch, _, _) = metadata(db, thread)?;
     let seq: i64 = db
         .query_row(
@@ -587,11 +591,13 @@ pub(super) fn fork_boundary(db: &Connection, thread: &str) -> Result<Value, Stat
             |r| r.get(0),
         )
         .map_err(|_| INTERNAL)?;
-    Ok(json!({"v":1,"mode":"latestCompleted","epoch":epoch,"tailSeq":seq,"sourceActive":false}))
+    Ok(
+        json!({"v":1,"mode":"latestCompleted","epoch":epoch,"tailSeq":seq,"nativeTurnId":turn,"sourceActive":false}),
+    )
 }
 
-pub(super) fn fork_preview(db: &Connection, thread: &str) -> Reply {
-    let boundary = fork_boundary(db, thread)?;
+pub(super) fn fork_preview(db: &Connection, thread: &str, turn: &str) -> Reply {
+    let boundary = fork_boundary(db, thread, turn)?;
     let kept: i64 = db
         .query_row(
             "SELECT count(*) FROM timeline WHERE thread=?1",

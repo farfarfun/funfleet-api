@@ -110,6 +110,7 @@ pub(super) async fn execute(
         Err(e) => (false, e.to_string().chars().take(4096).collect(), None),
     };
     Report {
+        codex_turn: None,
         resolved_questions: vec![],
         questions: Vec::new(),
         usage,

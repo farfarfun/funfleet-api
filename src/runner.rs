@@ -157,6 +157,7 @@ async fn execute(
             Ok(path) => path,
             Err(error) => {
                 return Report {
+                    codex_turn: None,
                     resolved_questions: vec![],
                     questions: Vec::new(),
                     id: task.id,
@@ -179,6 +180,7 @@ async fn execute(
         Ok(images) => images,
         Err(err) => {
             return Report {
+                codex_turn: None,
                 resolved_questions: vec![],
                 questions: Vec::new(),
                 usage: None,
@@ -235,6 +237,7 @@ async fn execute(
             || env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() != Ok("1"))
     {
         return Report {
+            codex_turn: None,
             resolved_questions: vec![],
             questions: Vec::new(),
             id: task.id,
@@ -360,6 +363,7 @@ async fn execute(
         Ok((ok, _)) => (ok && !transcript.failed, transcript.output),
     };
     Report {
+        codex_turn: None,
         resolved_questions: vec![],
         questions: Vec::new(),
         usage: transcript.usage,
@@ -476,7 +480,7 @@ async fn run_slot(
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         opencode_modes: agents.contains(&Agent::Opencode),
         codex_fork: catalog.is_some(),
-        fork_snapshot: catalog.is_some(),
+        pinned_fork: catalog.is_some(),
         codex_plan: catalog.is_some(),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
@@ -582,6 +586,7 @@ async fn run_slot(
                         ack.send_replace(None);
                         let Some(root) = roots.get(&task.workspace) else {
                             pending.report = Some(Report {
+                                codex_turn: None,
                                 resolved_questions: vec![],
                                 questions: Vec::new(),
                                 usage: None,
@@ -995,6 +1000,7 @@ async fn claude_control(
     let success =
         result.is_ok() && !transcript.failed && resume.is_some() && !transcript.output.is_empty();
     Report {
+        codex_turn: None,
         resolved_questions: vec![],
         questions: Vec::new(),
         id: task.id,

@@ -176,6 +176,7 @@ pub(super) async fn execute(
     mut approval: acp::Approval,
 ) -> Report {
     let mut questions = Questions::default();
+    let mut codex_turn = None;
     let mut usage = None;
     let mut resume = None;
     let run = async {
@@ -242,6 +243,7 @@ pub(super) async fn execute(
         let turn = response["turn"]["id"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing Codex turn"))?;
+        codex_turn = Some(turn.to_owned());
         let mut finished = String::new();
         let mut inflight = None::<String>;
 
@@ -445,6 +447,7 @@ pub(super) async fn execute(
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
     Report {
+        codex_turn,
         resolved_questions: questions.resolved.into_iter().collect(),
         questions: questions.pending.into(),
         id: task.id,
@@ -455,11 +458,11 @@ pub(super) async fn execute(
     }
 }
 
-async fn initialize(mut cmd: Command, plan: bool) -> io::Result<Lines> {
+async fn initialize(mut cmd: Command, experimental: bool) -> io::Result<Lines> {
     cmd.arg("app-server");
     let mut io = Lines::spawn(cmd, 8 * 1024 * 1024)?;
     let mut params = json!({"clientInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}});
-    if plan {
+    if experimental {
         params["capabilities"] = json!({"experimentalApi":true});
     }
     call(&mut io, 1, "initialize", params).await?;
@@ -467,10 +470,14 @@ async fn initialize(mut cmd: Command, plan: bool) -> io::Result<Lines> {
     Ok(io)
 }
 
-pub(super) async fn fork_snapshot(root: &std::path::Path, native: &str) -> io::Result<String> {
+pub(super) async fn fork_snapshot(
+    root: &std::path::Path,
+    native: &str,
+    turn: &str,
+) -> io::Result<String> {
     let mut cmd = runner::agent_command(Agent::Codex);
     cmd.current_dir(root);
-    let mut io = initialize(cmd, false).await?;
+    let mut io = initialize(cmd, true).await?;
     let prior = call(
         &mut io,
         2,
@@ -487,7 +494,7 @@ pub(super) async fn fork_snapshot(root: &std::path::Path, native: &str) -> io::R
         &mut io,
         3,
         "thread/fork",
-        json!({"threadId":native,"cwd":root,"sandbox":"read-only","approvalPolicy":"never"}),
+        json!({"threadId":native,"cwd":root,"lastTurnId":turn,"deferGoalContinuation":true,"excludeTurns":true,"sandbox":"read-only","approvalPolicy":"never"}),
     )
     .await?;
     result["thread"]["id"]

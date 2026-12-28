@@ -118,6 +118,8 @@ struct Usage {
 
 #[derive(Serialize, Deserialize)]
 struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_turn: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     resolved_questions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -132,7 +134,7 @@ struct Report {
 #[derive(Serialize, Deserialize)]
 struct Poll {
     #[serde(default)]
-    fork_snapshot: bool,
+    pinned_fork: bool,
     #[serde(default)]
     opencode_modes: bool,
     #[serde(default)]

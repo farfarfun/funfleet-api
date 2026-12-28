@@ -249,17 +249,18 @@ pub(super) async fn preview(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    fork_source(&db, &source)?;
-    messages::fork_preview(&db, &source)
+    let (_, _, _, turn) = fork_source(&db, &source)?;
+    messages::fork_preview(&db, &source, &turn)
 }
 
 pub(super) fn fork_source(
     db: &Connection,
     source: &str,
-) -> Result<(String, String, String, i64), StatusCode> {
+) -> Result<(String, String, String, String), StatusCode> {
     control::check(db, source, None)?;
-    db.query_row("SELECT r.machine,r.workspace,r.native,(SELECT max(rowid) FROM sessions WHERE thread=r.id)
+    db.query_row("SELECT r.machine,r.workspace,r.native,c.turn
         FROM sessions r JOIN machines m ON m.name=r.machine
+        JOIN codex_turns c ON c.task=(SELECT id FROM sessions WHERE thread=r.id ORDER BY rowid DESC LIMIT 1)
         WHERE r.id=?1 AND r.thread=r.id AND r.agent='codex' AND r.archived=0
         AND r.worktree IS NULL AND r.native IS NOT NULL AND m.project AND m.fork_snapshot AND m.seen>=unixepoch()-15
         AND r.workspace IN (SELECT value FROM json_each(m.workspaces))
@@ -299,27 +300,32 @@ async fn fork_latest(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
         return Err(StatusCode::BAD_REQUEST);
     }
     let validated = |db: &Connection| {
-        let snapshot = fork_source(db, &source);
+        let snapshot = fork_source(db, &source).map_err(|status| {
+            if status == StatusCode::CONFLICT && options.boundary.is_some() {
+                StatusCode::PRECONDITION_FAILED
+            } else {
+                status
+            }
+        })?;
         if let Some(boundary) = &options.boundary {
-            if matches!(snapshot, Err(StatusCode::CONFLICT))
-                || *boundary != messages::fork_boundary(db, &source)?
-            {
+            if *boundary != messages::fork_boundary(db, &source, &snapshot.3)? {
                 return Err(StatusCode::PRECONDITION_FAILED);
             }
         }
-        snapshot
+        Ok(snapshot)
     };
     let snapshot = {
         let db = hub.lock()?;
         validated(&db)?
     };
-    let (machine, workspace, native, _) = &snapshot;
+    let (machine, workspace, native, turn) = &snapshot;
     let Json(result) = request_inspection(
         &hub,
         machine.clone(),
         project::View::ForkSnapshot {
             workspace: workspace.clone(),
             native: native.clone(),
+            turn: turn.clone(),
         },
     )
     .await?;

@@ -559,6 +559,7 @@ pub(super) async fn execute(
         ),
     };
     Report {
+        codex_turn: None,
         resolved_questions: vec![],
         questions: Vec::new(),
         usage,

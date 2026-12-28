@@ -9,6 +9,7 @@ pub(super) enum View {
     ForkSnapshot {
         workspace: String,
         native: String,
+        turn: String,
     },
     LocalHistory {
         agent: Agent,
@@ -175,14 +176,16 @@ pub(super) async fn read(
     let Some(root) = roots.get(alias) else {
         return result;
     };
-    if let View::ForkSnapshot { native, .. } = &request.view {
+    if let View::ForkSnapshot { native, turn, .. } = &request.view {
         if agents.contains(&Agent::Codex)
             && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
             && std::env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1")
             && uuid::Uuid::parse_str(native).is_ok()
-            && let Ok(Ok(child)) =
-                tokio::time::timeout(Duration::from_secs(8), codex::fork_snapshot(root, native))
-                    .await
+            && let Ok(Ok(child)) = tokio::time::timeout(
+                Duration::from_secs(8),
+                codex::fork_snapshot(root, native, turn),
+            )
+            .await
         {
             result.success = true;
             result.output = child;

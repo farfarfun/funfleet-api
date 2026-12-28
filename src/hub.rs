@@ -1259,7 +1259,7 @@ async fn poll(
                 if matches!(item.job.view, project::View::Quotas) {
                     request.quotas
                 } else if matches!(item.job.view, project::View::ForkSnapshot { .. }) {
-                    request.project && request.fork_snapshot
+                    request.project && request.pinned_fork
                 } else {
                     request.project
                 }
@@ -1333,7 +1333,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.fork_snapshot],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
@@ -1348,7 +1348,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.fork_snapshot
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1377,6 +1377,11 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         )
         .map_err(|_| INTERNAL)?;
         if updated == 1 && report.success {
+            if let Some(turn) = report.codex_turn.as_deref().filter(|turn| {
+                !turn.is_empty() && turn.len() <= 256 && !turn.chars().any(char::is_control)
+            }) {
+                tx.execute("INSERT INTO codex_turns SELECT id,?2 FROM sessions WHERE id=?1 AND agent='codex'",params![report.id,turn]).map_err(|_|INTERNAL)?;
+            }
             if !report.resolved_questions.is_empty()
                 && report.resolved_questions.len() <= 128
                 && let Some(native) = report.resume.as_deref()
@@ -1789,6 +1794,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_views(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT NOT NULL,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS claude_previous(machine TEXT NOT NULL,native TEXT NOT NULL,thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(machine,native));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS codex_turns(task TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,turn TEXT NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_continuations(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
