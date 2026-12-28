@@ -1050,7 +1050,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route(
             "/health",
             get(move || async move {
-                Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id,"capabilities":{}}))
+                Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id.to_string(),"capabilities":{}}))
             }),
         )
         .route("/api/sessions/{id}", axum::routing::patch(patch_title))

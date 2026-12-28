@@ -86,7 +86,7 @@ pub(super) async fn register(
     hub.authorize(&h)?;
     let db = hub.lock()?;
     store(&db, body)?;
-    Ok(Json(json!({"ok":true,"hubId":hub_id})))
+    Ok(Json(json!({"ok":true,"hubId":hub_id.to_string()})))
 }
 
 pub(super) async fn unregister(
