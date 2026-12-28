@@ -80,7 +80,7 @@ impl Console {
             if id.len() < 8
                 || !id
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == '-' || b == '_')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             {
                 return Err("invalid session citation".into());
             }
