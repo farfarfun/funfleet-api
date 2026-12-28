@@ -76,6 +76,33 @@ fn add_call(mut usage: Usage, call: &Value) -> Option<Usage> {
     Some(usage)
 }
 
+fn opencode_usage(value: &Value) -> Option<Usage> {
+    let count = |key: &str| u32::try_from(value[key].as_u64()?).ok();
+    let optional = |key: &str| {
+        if value.get(key).is_none() {
+            Some(0)
+        } else {
+            count(key)
+        }
+    };
+    let read = optional("cachedReadTokens")?;
+    let write = optional("cachedWriteTokens")?;
+    let input = count("inputTokens")?
+        .checked_add(read)?
+        .checked_add(write)?;
+    let output = count("outputTokens")?.checked_add(optional("thoughtTokens")?)?;
+    if input.checked_add(output)? != count("totalTokens")? {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: read,
+        cache_creation_tokens: write,
+        ..Usage::default()
+    })
+}
+
 struct Session {
     clock: tools::GenerationClock,
     usage: Option<Usage>,
@@ -297,6 +324,10 @@ impl Session {
                 result["stopReason"]
             )));
         }
+        // OpenCode returns the final call on prompt completion. Prefer streamed call totals when supplied.
+        if task.agent == Agent::Opencode && self.usage.as_ref().is_some_and(|u| u.turns.is_none()) {
+            self.usage = opencode_usage(&result["usage"]);
+        }
         Ok(load.then_some(session))
     }
 }
@@ -318,7 +349,9 @@ pub(super) async fn execute(
             approval,
         };
         let id = session.run(root, &task).await?;
-        let mut usage = session.usage.filter(|u| u.turns.is_some());
+        let mut usage = session
+            .usage
+            .filter(|u| u.turns.is_some() || u.input_tokens > 0 || u.output_tokens > 0);
         if let Some(u) = usage.as_mut() {
             u.generation_ms = session.clock.millis();
             if let Some((used, size)) = session.context {
@@ -347,5 +380,25 @@ pub(super) async fn execute(
         success,
         output,
         resume,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_final_usage_includes_separate_cache_and_reasoning_counts() {
+        let mut value = json!({"inputTokens":10,"cachedReadTokens":2,"cachedWriteTokens":3,"outputTokens":5,"thoughtTokens":1,"totalTokens":21});
+        let usage = opencode_usage(&value).unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (15, 6));
+        assert_eq!(
+            (usage.cache_read_tokens, usage.cache_creation_tokens),
+            (2, 3)
+        );
+        value["totalTokens"] = json!(20);
+        assert!(opencode_usage(&value).is_none());
+        value["inputTokens"] = json!(u32::MAX);
+        assert!(opencode_usage(&value).is_none());
     }
 }
