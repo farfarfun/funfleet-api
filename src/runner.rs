@@ -194,7 +194,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
             .env_remove("FUNFLEET_RUNNERS");
         if matches!(
             funfleet_core::capture(check, "", 4096, Duration::from_secs(5)).await,
-            Ok((true, _))
+            Ok((true, output)) if !output.contains("kimi-cli is no longer maintained")
         ) {
             agents.push(agent)
         }
