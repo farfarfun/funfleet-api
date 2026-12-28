@@ -179,7 +179,51 @@ fn visible_turns(thread: &Value) -> Vec<crate::history::Turn> {
     turns
 }
 
-pub async fn attach_desktop(path: &Path, id: &str) -> Result<(), Error> {
+fn control_file(id: &str, create: bool) -> Result<std::fs::File, Error> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let id = uuid::Uuid::parse_str(id)?;
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let dir = Path::new("/tmp").join(format!("funfleet-{uid}"));
+    if create {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+    }
+    let metadata = dir.symlink_metadata()?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err("unsafe desktop control directory".into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(id.to_string()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("unsafe desktop control file".into());
+    }
+    Ok(file)
+}
+
+pub fn detach_desktop(id: &str) -> Result<(), Error> {
+    let file = control_file(id, false)?;
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => file.set_len(1)?,
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        Ok(()) => return Err("desktop observer is not running".into()),
+    }
+    Ok(())
+}
+
+pub async fn attach_desktop(path: &Path, id: &str, new_view: bool) -> Result<(), Error> {
     uuid::Uuid::parse_str(id)?;
     let token = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
     let (client, base) = crate::runner::connection()?;
@@ -188,8 +232,15 @@ pub async fn attach_desktop(path: &Path, id: &str) -> Result<(), Error> {
     let mut engine = tokio::time::timeout(Duration::from_secs(15), Engine::connect(path)).await??;
     let mut last = None;
     let mut view: Option<String> = None;
+    let mut control: Option<std::fs::File> = None;
+    let separate = new_view.then(uuid::Uuid::new_v4);
     let sync = async {
         loop {
+            if let Some(file) = &control
+                && file.metadata()?.len() != 0
+            {
+                return Ok(());
+            }
             let info = tokio::time::timeout(Duration::from_secs(15), async {
                 let loaded = engine.list(Some(id)).await?;
                 if !loaded.iter().any(|t| t["id"] == id) {
@@ -229,6 +280,9 @@ pub async fn attach_desktop(path: &Path, id: &str) -> Result<(), Error> {
                         .post(endpoint.clone())
                         .bearer_auth(&token)
                         .header("content-type", "application/json");
+                    if let Some(key) = separate {
+                        req = req.header("x-funfleet-new-view", key.to_string());
+                    }
                     if let Some(current) = &view {
                         req = req.header("x-funfleet-view", current);
                     }
@@ -245,6 +299,12 @@ pub async fn attach_desktop(path: &Path, id: &str) -> Result<(), Error> {
                             .ok_or("missing Hub view")?
                             .to_owned(),
                     );
+                    if control.is_none() {
+                        let file = control_file(view.as_deref().unwrap(), true)?;
+                        file.try_lock()?;
+                        file.set_len(0)?;
+                        control = Some(file);
+                    }
                     println!("{result}");
                     last = Some(encoded);
                 }

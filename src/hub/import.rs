@@ -32,11 +32,23 @@ pub(super) async fn ingest(
     if history.workspace.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15 AND ?2 IN(SELECT value FROM json_each(workspaces)) AND ?3 IN(SELECT value FROM json_each(agents)))",params![machine,workspace,agent],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(conflict)
     }
+    let view_key = match h.get("x-funfleet-new-view") {
+        Some(value) if desktop => {
+            let key = value
+                .to_str()
+                .ok()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            format!("{}:{key}", history.native)
+        }
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => history.native.clone(),
+    };
     let existing: Option<(String, bool)> = if desktop {
         tx.query_row(
             "SELECT s.id,s.workspace=?3 FROM desktop_views d JOIN sessions s ON s.id=d.thread
             WHERE d.machine=?1 AND d.native=?2",
-            params![machine, history.native, workspace],
+            params![machine, view_key, workspace],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -125,7 +137,7 @@ pub(super) async fn ingest(
         if desktop {
             tx.execute(
                 "INSERT INTO desktop_views(thread,machine,native) VALUES(?1,?2,?3)",
-                params![thread, machine, history.native],
+                params![thread, machine, view_key],
             )
             .map_err(|_| INTERNAL)?;
         }
