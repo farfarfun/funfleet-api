@@ -1,14 +1,26 @@
 use super::*;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS caller_watches(sender TEXT,task TEXT,PRIMARY KEY(sender,task));
-        CREATE TABLE IF NOT EXISTS receipts(
-        id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-        task TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-        created INTEGER DEFAULT(unixepoch()*1000), delivered INTEGER, UNIQUE(parent,task));
-        CREATE INDEX IF NOT EXISTS waiting_receipts ON receipts(parent) WHERE delivered IS NULL;",
-    )
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 24 {
+        db.execute_batch("BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,parent TEXT,task TEXT,created INTEGER,delivered INTEGER);
+            CREATE TABLE message_receipts(
+              id TEXT PRIMARY KEY,parent TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+              child TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+              message TEXT NOT NULL, created INTEGER DEFAULT(unixepoch()*1000),delivered INTEGER,
+              UNIQUE(parent,child,message));
+            INSERT INTO message_receipts SELECT r.id,r.parent,s.thread,r.task,r.created,r.delivered
+              FROM receipts r JOIN sessions s ON s.id=r.task ORDER BY r.rowid;
+            DROP TABLE receipts;
+            ALTER TABLE message_receipts RENAME TO receipts;
+            CREATE INDEX waiting_receipts ON receipts(parent) WHERE delivered IS NULL;
+            PRAGMA user_version=25; COMMIT;")?;
+    }
+    // Resolve the current turn at delivery time because a queued message can be steered or retried.
+    db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS caller_watches(sender TEXT,task TEXT,PRIMARY KEY(sender,task));
+        CREATE TEMP VIEW IF NOT EXISTS receipt_targets AS
+          SELECT id AS message,id AS task,thread,1 AS accepted FROM sessions
+          UNION ALL SELECT a.id,a.task,s.thread,a.state='accepted' FROM steering a JOIN sessions s ON s.id=a.task;")
 }
 
 #[derive(Deserialize)]
@@ -51,16 +63,16 @@ pub(super) fn add(
     parent: &str,
     task: &str,
 ) -> Result<Value, StatusCode> {
-    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sessions t JOIN sessions p ON p.id=?2 AND p.id=p.thread WHERE t.thread=?1 AND t.id=?3)",params![child,parent,task],|r|r.get(0)).map_err(|_|INTERNAL)?;
+    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_targets t JOIN sessions p ON p.id=?2 AND p.id=p.thread WHERE t.thread=?1 AND t.message=?3)",params![child,parent,task],|r|r.get(0)).map_err(|_|INTERNAL)?;
     if !exists {
         return Err(StatusCode::NOT_FOUND);
     }
-    db.execute("INSERT OR IGNORE INTO receipts(id,parent,task) SELECT ?1,?2,?3
+    db.execute("INSERT OR IGNORE INTO receipts(id,parent,message,child) SELECT ?1,?2,?3,?4
         WHERE (SELECT count(*) FROM receipts WHERE parent=?2 AND delivered IS NULL AND created>(unixepoch()-604800)*1000)<50",
-        params![uuid::Uuid::new_v4().to_string(),parent,task]).map_err(|_|INTERNAL)?;
-    query(db,"SELECT json_object('id',id,'childSessionId',?1,'parentSessionId',parent,'taskLocalId',coalesce((SELECT local FROM message_keys WHERE delivery=receipts.task AND thread=?1),task),'kind','turn_end',
+        params![uuid::Uuid::new_v4().to_string(),parent,task,child]).map_err(|_|INTERNAL)?;
+    query(db,"SELECT json_object('id',id,'childSessionId',?1,'parentSessionId',parent,'taskLocalId',coalesce((SELECT local FROM message_keys WHERE delivery=receipts.message AND thread=?1),message),'kind','turn_end',
         'state',CASE WHEN delivered IS NOT NULL THEN 'delivered' WHEN created<=(unixepoch()-604800)*1000 THEN 'expired' ELSE 'pending' END,
-        'createdAt',created,'deliveredAt',delivered) FROM receipts WHERE parent=?2 AND task=?3",params![child,parent,task])?
+        'createdAt',created,'deliveredAt',delivered) FROM receipts WHERE child=?1 AND parent=?2 AND message=?3",params![child,parent,task])?
         .pop().ok_or(StatusCode::TOO_MANY_REQUESTS)
 }
 
@@ -75,10 +87,7 @@ pub(super) fn request(
     if via.is_null() {
         return Ok(());
     }
-    let task = result["task"]
-        .as_str()
-        .or_else(|| result["id"].as_str())
-        .ok_or(INTERNAL)?;
+    let task = result["id"].as_str().ok_or(INTERNAL)?;
     if via == "caller" && agent != "pi" {
         db.execute("DELETE FROM caller_watches WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=sender AND state='running')",[]).map_err(|_|INTERNAL)?;
         db.execute(
@@ -96,9 +105,12 @@ pub(super) fn request(
 
 // The caller must still be running when the watched task finishes.
 pub(super) fn collect(db: &Connection, sender: &str, parent: &str, task: &str) -> Reply {
-    let (child,state):(String,String)=db.query_row("SELECT s.thread,s.state FROM caller_watches w JOIN sessions s ON s.id=w.task WHERE w.sender=?1 AND w.task=?2",params![sender,task],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::FORBIDDEN)?;
+    let (child,state):(String,String)=db.query_row("SELECT s.thread,CASE WHEN x.accepted OR s.state='running' THEN s.state ELSE 'unconfirmed' END FROM caller_watches w JOIN receipt_targets x ON x.message=w.task JOIN sessions s ON s.id=x.task WHERE w.sender=?1 AND w.task=?2",params![sender,task],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::FORBIDDEN)?;
     if matches!(state.as_str(), "queued" | "running") {
         return Ok(Json(json!({"waiting":true})));
+    }
+    if state == "unconfirmed" {
+        return Ok(Json(json!({"peerState":state,"receipt":null})));
     }
     let receipt = add(db, &child, parent, task)?;
     Ok(Json(json!({"receipt":receipt,"peerState":state})))
@@ -113,7 +125,7 @@ pub(super) fn deliver(
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     let next:Option<(String,String,String)>=tx.query_row(
         "SELECT r.id,t.thread,r.parent FROM receipts r
-         JOIN sessions t ON t.id=r.task JOIN sessions p ON p.id=r.parent JOIN machines m ON m.name=p.machine
+         JOIN receipt_targets x ON x.message=r.message AND x.thread=r.child AND x.accepted JOIN sessions t ON t.id=x.task JOIN sessions p ON p.id=r.parent JOIN machines m ON m.name=p.machine
          WHERE r.delivered IS NULL AND r.created>(unixepoch()-604800)*1000 AND p.machine=?1
          AND t.state NOT IN ('running','queued') AND p.archived=0 AND p.native IS NOT NULL
          AND p.agent IN (SELECT value FROM json_each(m.agents)) AND p.workspace IN (SELECT value FROM json_each(m.workspaces))
@@ -127,11 +139,16 @@ pub(super) fn deliver(
     let mut prompt = String::new();
     let mut answered = Vec::new();
     {
-        let mut stmt=tx.prepare("SELECT r.id,t.state,substr(t.output,1,8000) FROM receipts r JOIN sessions t ON r.task=t.id
+        let mut stmt=tx.prepare("SELECT r.id,t.state,substr(t.output,1,8000),t.id FROM receipts r JOIN receipt_targets x ON x.message=r.message AND x.thread=r.child AND x.accepted JOIN sessions t ON t.id=x.task
             WHERE r.parent=?1 AND t.thread=?2 AND t.state NOT IN ('running','queued')
             AND r.delivered IS NULL AND r.created>(unixepoch()-604800)*1000 ORDER BY r.rowid").map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![parent, child]).map_err(|_| INTERNAL)?;
+        let mut seen = std::collections::HashSet::new();
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
+            if !seen.insert(row.get::<_, String>(3).map_err(|_| INTERNAL)?) {
+                answered.push(row.get::<_, String>(0).map_err(|_| INTERNAL)?);
+                continue;
+            }
             let state: String = row.get(1).map_err(|_| INTERNAL)?;
             let mut quote: String = row.get(2).map_err(|_| INTERNAL)?;
             quote.truncate(quote.floor_char_boundary(12000));
@@ -164,4 +181,22 @@ pub(super) fn deliver(
         [json!(answered).to_string()]).map_err(|_|INTERNAL)?;
     tx.commit().map_err(|_| INTERNAL)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migrate_receipt_identity_and_delivery() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,thread TEXT);
+            INSERT INTO sessions VALUES('p','p'),('c','c'),('t','c');
+            CREATE TABLE receipts(id TEXT PRIMARY KEY,parent TEXT,task TEXT,created INTEGER,delivered INTEGER);
+            INSERT INTO receipts VALUES('r','p','t',100,200);
+            PRAGMA user_version=24;").unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        let ok:bool=db.query_row("SELECT count(*)=1 FROM receipts WHERE id='r' AND parent='p' AND child='c' AND message='t' AND created=100 AND delivered=200",[],|r|r.get(0)).unwrap();
+        assert!(ok);
+    }
 }
