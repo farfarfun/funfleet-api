@@ -26,6 +26,7 @@ struct Hub {
     owner: bool,
     inspections: Mutex<HashMap<String, Inspection>>,
     db: Mutex<Connection>,
+    generation: uuid::Uuid,
     changes: tokio::sync::watch::Sender<u64>,
     token: String,
     runners: HashMap<String, String>,
@@ -55,18 +56,47 @@ fn credential(headers: &HeaderMap) -> Result<&str, StatusCode> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cursor {
+    last_event_id: Option<String>,
+}
+
 async fn events(
     Tenant(hub): Tenant,
     h: HeaderMap,
+    Query(query): Query<Cursor>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     hub.authorize(&h)?;
+    let generation = hub.generation;
     let mut rx = hub.changes.subscribe();
-    rx.mark_changed();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.changed().await.ok()?;
-        let revision = rx.borrow_and_update().to_string();
-        let event = Event::default().id(revision).data("refresh");
-        Some((Ok::<_, std::convert::Infallible>(event), rx))
+    let current = *rx.borrow_and_update();
+    let cursor = h
+        .get("last-event-id")
+        .and_then(|x| x.to_str().ok())
+        .or(query.last_event_id.as_deref())
+        .and_then(|id| id.split_once(':'))
+        .filter(|(prefix, _)| uuid::Uuid::parse_str(prefix).ok() == Some(generation))
+        .and_then(|(_, n)| n.parse::<u64>().ok())
+        .filter(|n| *n <= current);
+    // Every event invalidates the same snapshot, so only revision numbers are needed for replay.
+    let stream = futures_util::stream::unfold((rx, cursor), move |(mut rx, previous)| async move {
+        let mut current = *rx.borrow_and_update();
+        if previous == Some(current) {
+            rx.changed().await.ok()?;
+            current = *rx.borrow_and_update();
+        }
+        let revision = match previous {
+            Some(n) if n < current && current - n <= 256 => n + 1,
+            _ => current,
+        };
+        let event = Event::default()
+            .id(format!("{generation}:{revision}"))
+            .data("refresh");
+        Some((
+            Ok::<_, std::convert::Infallible>(event),
+            (rx, Some(revision)),
+        ))
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -544,6 +574,7 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
         db: Mutex::new(db),
+        generation: uuid::Uuid::new_v4(),
         changes: tokio::sync::watch::channel(0).0,
         token,
         runners,
