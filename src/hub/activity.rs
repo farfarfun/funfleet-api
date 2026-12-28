@@ -1,4 +1,5 @@
 use super::*;
+use jiff::{Span, Timestamp, tz::TimeZone};
 
 #[derive(Deserialize)]
 pub(super) struct Window {
@@ -65,6 +66,32 @@ pub(super) struct UsageFilter {
     time_zone: Option<String>,
 }
 
+fn calendar_start(now: Timestamp, zone: &TimeZone, days_back: i64) -> Result<i64, jiff::Error> {
+    let start = now
+        .to_zoned(zone.clone())
+        .date()
+        .checked_sub(Span::new().days(days_back))?;
+    Ok(start
+        .at(0, 0, 0, 0)
+        .to_zoned(zone.clone())?
+        .timestamp()
+        .as_millisecond())
+}
+
+#[test]
+fn calendar_windows_cross_both_dst_transitions() {
+    let zone = TimeZone::get("America/New_York").unwrap();
+    for (now, expected) in [
+        ("2026-03-10T15:00:00Z", "2026-03-04T05:00:00Z"),
+        ("2026-11-03T15:00:00Z", "2026-10-28T04:00:00Z"),
+    ] {
+        assert_eq!(
+            calendar_start(now.parse().unwrap(), &zone, 6).unwrap(),
+            expected.parse::<Timestamp>().unwrap().as_millisecond()
+        );
+    }
+}
+
 pub(super) async fn usage(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -74,7 +101,6 @@ pub(super) async fn usage(
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
     }
-    use jiff::{Span, Timestamp, tz::TimeZone};
     use rusqlite::functions::FunctionFlags;
     let zone_name = filter.time_zone.as_deref().unwrap_or("UTC");
     let zone = TimeZone::get(zone_name).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -86,19 +112,7 @@ pub(super) async fn usage(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
     let from = days
-        .map(|days| {
-            let start = now
-                .to_zoned(zone.clone())
-                .date()
-                .checked_sub(Span::new().days(days))?;
-            Ok::<_, jiff::Error>(
-                start
-                    .at(0, 0, 0, 0)
-                    .to_zoned(zone.clone())?
-                    .timestamp()
-                    .as_millisecond(),
-            )
-        })
+        .map(|days| calendar_start(now, &zone, days))
         .transpose()
         .map_err(|_| INTERNAL)?;
     let now = now.as_millisecond();
