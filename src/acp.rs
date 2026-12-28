@@ -36,11 +36,14 @@ impl Approval {
             return denied;
         }
         // OpenCode can request a read without identifying the file.
+        let path = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
         if call["kind"] == "read"
-            && call["locations"].as_array().is_none_or(Vec::is_empty)
-            && call["rawInput"]
-                .as_object()
-                .is_none_or(serde_json::Map::is_empty)
+            && !call["locations"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| path(&r["path"])))
+            && !["filePath", "filepath", "path"]
+                .iter()
+                .any(|field| path(&call["rawInput"][*field]))
         {
             call["targetUnspecified"] = json!(true);
         }
