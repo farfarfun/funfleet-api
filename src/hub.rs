@@ -797,7 +797,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
           ALTER TABLE sessions ADD COLUMN read_rev INTEGER NOT NULL DEFAULT 0;
           ALTER TABLE sessions ADD COLUMN read_version INTEGER NOT NULL DEFAULT 0;
           ALTER TABLE sessions ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
-          UPDATE sessions SET manual=1 WHERE id IN (SELECT thread FROM sessions WHERE unread=1);
+          -- Pre-revision history is a read baseline. Existing approvals are independent.
           CREATE TRIGGER readable AFTER UPDATE OF output,state ON sessions
           WHEN (NEW.state='running' AND NEW.output!='' AND OLD.revision=0)
              OR (OLD.state='running' AND NEW.state IN ('done','failed','interrupted') AND NEW.output!='')
