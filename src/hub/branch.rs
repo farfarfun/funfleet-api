@@ -134,8 +134,9 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     };
     let mut prompt = String::from("Previous conversation for reference (JSON lines):\n");
     {
+        // Tool summaries have no per-steer timestamp. Only include them with the final reply.
         let mut stmt=tx.prepare(&format!("SELECT prompt,CASE WHEN rowid*128+127<?2 THEN output ELSE '' END,files,
-            (SELECT json_group_array(json_object('title',value->>'title','status',value->>'status')) FROM json_each(tools)),
+            CASE WHEN rowid*128+127<?2 THEN (SELECT json_group_array(json_object('title',value->>'title','status',value->>'status')) FROM json_each(tools)) ELSE '[]' END,
             (SELECT json_group_array(body ORDER BY seq) FROM rest_steers WHERE thread=?1 AND task=sessions.id AND state='invoked' AND seq<?2)
             FROM sessions WHERE {invoked} AND rowid*128<?2 ORDER BY rowid")).map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![source, cutoff]).map_err(|_| INTERNAL)?;
