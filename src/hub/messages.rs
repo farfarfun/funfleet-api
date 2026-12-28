@@ -83,7 +83,7 @@ pub(super) async fn send(
     }
     control::check(&tx, &thread, None)?;
     if prefer_steer && msg.text.len() <= 4096 {
-        let task:Option<String>=tx.query_row("SELECT id FROM sessions WHERE thread=?1 AND state='running' AND steerable=1 AND NOT EXISTS(SELECT 1 FROM approvals WHERE task=sessions.id AND allow IS NULL)",[&thread],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+        let task = active(&tx, &thread)?;
         if let Some(task) = task {
             match steer::insert(&tx, &task, &id, &msg.text) {
                 Ok(()) => {
@@ -147,12 +147,15 @@ pub(super) async fn queued_state(
         return Err(StatusCode::NOT_FOUND);
     }
     let rows=query(&db,"WITH wanted AS (SELECT value,min(key) n FROM json_each(?2) GROUP BY value)
-        SELECT json_object('localId',m.local,'state',s.state,'steer',t.state,'invokedAt',coalesce(s.started*1000,t.accepted_at))
+        SELECT json_object('localId',m.local,'state',s.state,'steer',t.state,'active',a.state,'invokedAt',coalesce(s.started*1000,t.accepted_at))
         FROM wanted w JOIN message_keys m ON m.thread=?1 AND m.local=w.value
         LEFT JOIN sessions s ON s.id=m.delivery AND s.thread=m.thread
-        LEFT JOIN steering t ON t.id=m.delivery ORDER BY w.n",params![thread,json!(input.local_ids).to_string()])?;
+        LEFT JOIN steering t ON t.id=m.delivery AND s.id IS NULL
+        LEFT JOIN sessions a ON a.id=t.task AND a.thread=m.thread
+        WHERE s.id IS NOT NULL OR a.id IS NOT NULL ORDER BY w.n",params![thread,json!(input.local_ids).to_string()])?;
     let mut queued = vec![];
     let mut uncertain = vec![];
+    let mut dispatching = vec![];
     let mut invoked = vec![];
     for row in &rows {
         let local = &row["localId"];
@@ -160,13 +163,28 @@ pub(super) async fn queued_state(
             invoked.push(json!({"localId":local,"invokedAt":row["invokedAt"]}));
         } else if row["state"] == "queued" {
             queued.push(local);
-        } else if row["steer"] == "pending" || row["steer"] == "accepted" {
+        } else if !row["steer"].is_null() {
+            if row["steer"] == "pending" && row["active"] == "running" {
+                dispatching.push(local);
+            }
             uncertain.push(local);
         }
     }
-    Ok(Json(
-        json!({"queuedLocalIds":queued,"indeterminateLocalIds":uncertain,"invokedLocalMessages":invoked}),
-    ))
+    let mut response = json!({"queuedLocalIds":queued,"indeterminateLocalIds":uncertain,"invokedLocalMessages":invoked});
+    if !dispatching.is_empty() {
+        response["dispatchingLocalIds"] = json!(dispatching);
+    }
+    Ok(Json(response))
+}
+
+fn active(tx: &Connection, thread: &str) -> Result<Option<String>, StatusCode> {
+    tx.query_row("SELECT id FROM sessions WHERE thread=?1 AND state='running' AND steerable=1 AND NOT EXISTS(SELECT 1 FROM approvals WHERE task=sessions.id AND allow IS NULL)",[&thread],|r|r.get(0)).optional().map_err(|_|INTERNAL)
+}
+#[derive(PartialEq)]
+enum Action {
+    Cancel,
+    Retry,
+    Steer,
 }
 
 pub(super) async fn cancel(
@@ -175,22 +193,156 @@ pub(super) async fn cancel(
     Path((thread, id)): Path<(String, String)>,
 ) -> Reply {
     hub.authorize(&h)?;
-    let db = hub.lock()?;
-    let message=query(&db,"SELECT json_object('id',s.id,'localId',m.local,'seq',s.rowid*128,'createdAt',s.created*1000,'invokedAt',s.started*1000,
-        'scheduledAt',s.scheduled*1000,'content',json_object('role','user','content',json_object('type','text','text',s.prompt)))
-        FROM sessions s LEFT JOIN message_keys m ON m.thread=s.thread AND m.delivery=s.id
-        WHERE s.thread=?1 AND s.id=?2 AND s.thread!=s.id
-        AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",params![thread,id])?.pop().ok_or(StatusCode::NOT_FOUND)?;
+    modify(&hub, &thread, &id, Action::Cancel)
+}
+
+pub(super) async fn retry(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+) -> Reply {
+    hub.authorize(&h)?;
+    modify(&hub, &thread, &id, Action::Retry)
+}
+
+pub(super) async fn redirect(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let mut rx = hub.changes.subscribe();
+    let result = modify(&hub, &thread, &id, Action::Steer)?;
+    if result.0["status"] != "pending" {
+        return Ok(result);
+    }
+    let local = &result.0["localId"];
+    let wait = async {
+        loop {
+            let state: Option<String> = hub
+                .lock()?
+                .query_row(
+                    "SELECT state FROM rest_steers WHERE thread=?1 AND id=?2",
+                    params![thread, id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| INTERNAL)?;
+            match state.as_deref() {
+                Some("invoked") => return Ok(Json(json!({"status":"steered","localId":local}))),
+                Some("dispatching") => rx.changed().await.map_err(|_| INTERNAL)?,
+                _ => {
+                    return Ok(Json(
+                        json!({"status":"failed","error":"Delivery not confirmed","localId":local}),
+                    ));
+                }
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| {
+            Ok(Json(
+                json!({"status":"failed","error":"Delivery still pending","localId":local}),
+            ))
+        })
+}
+
+fn modify(hub: &Hub, thread: &str, id: &str, action: Action) -> Reply {
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    metadata(&tx, thread)?;
+    let target: Option<(Position, String)> = tx
+        .query_row(
+            "SELECT stamp,seq,state FROM timeline WHERE thread=?1 AND mid=?2 AND reply IN (0,4)",
+            params![thread, id],
+            |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    let Some((position, state)) = target else {
+        if action == Action::Retry {
+            return Ok(Json(json!({"status":"not-found"})));
+        }
+        if action==Action::Cancel && let Some(local)=tx.query_row("SELECT k.local FROM sessions s LEFT JOIN message_keys k ON k.delivery=s.id AND k.thread=s.thread WHERE s.thread=?1 AND s.id=?2 AND s.id!=s.thread AND s.state='cancelled' AND s.started IS NULL",params![thread,id],|r|r.get::<_,Option<String>>(0)).optional().map_err(|_|INTERNAL)? {
+            return Ok(Json(json!({"status":"cancelled","localId":local})))
+        }
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let message = envelopes(&tx, thread, &[position], false)?
+        .pop()
+        .ok_or(INTERNAL)?;
     if !message["invokedAt"].is_null() {
         return Ok(Json(json!({"status":"invoked","message":message})));
     }
-    if db.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND thread=?2 AND state IN ('queued','cancelled') AND started IS NULL",params![id,thread]).map_err(|_|INTERNAL)?==0{
-        return Err(StatusCode::CONFLICT);
-    }
+    let local = &message["localId"];
+    let status = |name: &str| Ok(Json(json!({"status":name,"localId":local})));
+    let text = message["content"]["content"]["text"]
+        .as_str()
+        .ok_or(INTERNAL)?;
+    control::check(&tx, thread, None)?;
+    let outcome = match action {
+        Action::Cancel => {
+            if state == "dispatching" {
+                return status("busy");
+            }
+            if state=="indeterminate" {
+                tx.execute("DELETE FROM steering WHERE id=?1",[id]).map_err(|_|INTERNAL)?;
+            }else if tx.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND thread=?2 AND thread!=id AND state='queued' AND started IS NULL",params![id,thread]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT)}
+            "cancelled"
+        }
+        Action::Retry => {
+            if state == "queued" {
+                return status("already-queued");
+            }
+            if state != "indeterminate" {
+                return status("retry-unavailable");
+            }
+            let (machine, agent, workspace): (String, String, String) = tx
+                .query_row(
+                    "SELECT machine,agent,workspace FROM sessions WHERE id=?1",
+                    [thread],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|_| INTERNAL)?;
+            let input=serde_json::from_value(json!({"id":id,"thread":thread,"machine":machine,"workspace":workspace,"agent":agent,"prompt":text})).map_err(|_|INTERNAL)?;
+            tx.execute("DELETE FROM steering WHERE id=?1", [id])
+                .map_err(|_| INTERNAL)?;
+            match enqueue(hub, &tx, input) {
+                Ok(_) => (),
+                Err(StatusCode::CONFLICT) => return status("retry-unavailable"),
+                Err(e) => return Err(e),
+            }
+            "retried"
+        }
+        Action::Steer => {
+            let failed = || {
+                Ok(Json(
+                    json!({"status":"failed","error":"Message cannot be steered","localId":local}),
+                ))
+            };
+            if state != "queued"
+                || local.is_null()
+                || text.len() > 4096
+                || !message["scheduledAt"].is_null()
+            {
+                return failed();
+            }
+            let Some(task) = active(&tx, thread)? else {
+                return failed();
+            };
+            if tx.execute("DELETE FROM sessions WHERE id=?1 AND thread=?2 AND thread!=id AND state='queued' AND files='[]'",params![id,thread]).map_err(|_|INTERNAL)?!=1{return failed()}
+            match steer::insert(&tx, &task, id, text) {
+                Ok(()) => (),
+                Err(StatusCode::CONFLICT) => return failed(),
+                Err(e) => return Err(e),
+            }
+            "pending"
+        }
+    };
+    tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
-    Ok(Json(
-        json!({"status":"cancelled","localId":message["localId"]}),
-    ))
+    status(outcome)
 }
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
@@ -214,6 +366,21 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         WHEN NEW.tools!=OLD.tools BEGIN
           INSERT INTO message_epochs VALUES(NEW.thread,1) ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
         END;
+        CREATE TRIGGER IF NOT EXISTS steer_finished AFTER UPDATE OF state ON sessions
+        WHEN OLD.state='running' AND NEW.state!='running'
+          AND EXISTS(SELECT 1 FROM steering WHERE task=NEW.id AND state='pending')
+        BEGIN
+          INSERT INTO message_epochs VALUES(NEW.thread,1) ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+        END;
+        CREATE TEMP VIEW rest_steers AS
+          SELECT s.thread, s.rowid*128+64+row_number() OVER (PARTITION BY t.task ORDER BY t.rowid) seq,
+            coalesce(t.accepted_at,s.started*1000) stamp,t.task,t.id,t.body,t.accepted_at,
+            CASE WHEN t.accepted_at IS NOT NULL THEN 'invoked'
+                 WHEN t.state='pending' AND s.state='running' THEN 'dispatching'
+                 ELSE 'indeterminate' END state
+          FROM steering t JOIN sessions s ON s.id=t.task
+          JOIN message_keys k ON k.thread=s.thread AND k.delivery=t.id
+          WHERE NOT EXISTS(SELECT 1 FROM sessions other WHERE other.id=t.id);
         CREATE TEMP VIEW timeline AS
         SELECT thread,rowid*128 seq,coalesce(started,created)*1000 stamp,id task,0 reply,state,id mid,NULL tool FROM sessions
         WHERE state!='cancelled' OR started IS NOT NULL
@@ -221,8 +388,19 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         UNION ALL SELECT s.thread,s.rowid*128+1+2*j.key+result,coalesce(s.started,s.created)*1000,s.id,2+result,s.state,
           iif(result,'result:','tool:')||s.id||':'||j.key,j.value
           FROM sessions s JOIN json_each(s.tools) j CROSS JOIN (SELECT 0 result UNION ALL SELECT 1)
-          WHERE result=0 OR j.value->>'status' IN ('completed','failed');")?;
-    // A turn reserves two positions per tool (at most 32) and one final reply.
+          WHERE result=0 OR j.value->>'status' IN ('completed','failed')
+        UNION ALL SELECT thread,seq,stamp,task,4,state,id,NULL FROM rest_steers;")?;
+    for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS steer_{event} AFTER {event} ON steering
+          BEGIN
+            INSERT INTO message_epochs SELECT thread,1 FROM message_keys WHERE delivery={row}.id
+              AND EXISTS(SELECT 1 FROM sessions WHERE id=message_keys.thread)
+              ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+          END;"
+        ))?;
+    }
+    // A turn reserves two positions per tool (at most 32) plus 16 steers and one final reply.
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 20 {
         db.execute_batch(
             "BEGIN IMMEDIATE;
@@ -373,7 +551,13 @@ fn envelopes(
     include_pending: bool,
 ) -> Result<Vec<Value>, StatusCode> {
     let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
-    let rows=query(db,"SELECT json_object('id',t.mid,'seq',t.seq,
+    let rows=query(db,"SELECT CASE WHEN t.reply=4 THEN
+        json_patch(json_object('id',t.mid,'seq',t.seq,'localId',k.local,'createdAt',s.started*1000,
+            'invokedAt',a.accepted_at,'scheduledAt',NULL,'contentRevision',0,
+            'content',json_object('role','user','content',json_object('type','text','text',a.body))),
+          CASE t.state WHEN 'dispatching' THEN json_object('deliveryPending',json('true'))
+          WHEN 'indeterminate' THEN json_object('deliveryState','indeterminate') ELSE '{}' END)
+        ELSE json_object('id',t.mid,'seq',t.seq,
         'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,s.created*1000),
         'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
         'contentRevision',iif(t.reply=1,s.revision,0),'content',json(iif(t.reply,
@@ -383,9 +567,10 @@ fn envelopes(
               'input',json(iif(t.tool->>'command' IS NULL,'{}',json_object('command',t.tool->>'command'))))
             ELSE json_object('type','tool-call-result','callId',t.tool->>'id','output',coalesce(t.tool->>'output',''),
               'is_error',json(iif(t.tool->>'status'='failed','true','false'))) END))),
-          json_object('role','user','content',json_object('type','text','text',s.prompt)))))
-        FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=s.id
-        WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state='queued' AND k.local IS NOT NULL AND t.reply=0))
+          json_object('role','user','content',json_object('type','text','text',s.prompt))))) END
+        FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=t.mid AND k.thread=t.thread
+        LEFT JOIN steering a ON t.reply=4 AND a.task=t.task AND a.id=t.mid
+        WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state IN ('queued','dispatching','indeterminate') AND k.local IS NOT NULL))
         ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),include_pending])?;
     Ok(rows)
 }

@@ -384,7 +384,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         .execute(
             "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes,deny_tools)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15,?16
-        WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
+        WHERE NOT EXISTS(SELECT 1 FROM steering WHERE id=?1) AND EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
         AND agent=?3 AND workspace=?11 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
@@ -1186,6 +1186,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/bind", post(telegram::bind))
         .route("/api/sessions/{id}/messages",get(messages::history).post(messages::send))
+        .route("/api/sessions/{id}/messages/{message}/retry",post(messages::retry))
+        .route("/api/sessions/{id}/messages/{message}/steer",post(messages::redirect))
         .route("/api/sessions/{id}/messages/{message}/context",get(messages::context))
         .route("/api/sessions/{id}/messages/queued-state",post(messages::queued_state))
         .route("/api/sessions/{id}/messages/{message}",axum::routing::delete(messages::cancel))
