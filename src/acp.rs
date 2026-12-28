@@ -15,13 +15,22 @@ pub(super) struct Approval {
 impl Approval {
     async fn request(&mut self, params: &Value) -> Value {
         let denied = json!({"outcome":"cancelled"});
-        let Some(option) = params["options"]
-            .as_array()
-            .and_then(|options| options.iter().find(|o| o["kind"] == "allow_once"))
+        let Some(options) = params["options"].as_array() else {
+            return denied;
+        };
+        let mut grants = options.iter().filter(|o| o["kind"] == "allow_once");
+        let Some(option) = grants
+            .next()
             .and_then(|o| o["optionId"].as_str())
+            .filter(|s| !s.trim().is_empty() && s.len() <= 256)
         else {
             return denied;
         };
+        if grants.next().is_some()
+            || options.iter().filter(|o| o["optionId"] == option).count() != 1
+        {
+            return denied;
+        }
         let mut call = params["toolCall"].clone();
         if !call.is_object() {
             return denied;
