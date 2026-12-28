@@ -10,6 +10,8 @@ pub(super) struct Turn {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct History {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     pub agent: Agent,
     pub native: String,
     pub turns: Vec<Turn>,
@@ -34,6 +36,22 @@ fn content(v: &Value) -> String {
 }
 
 pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Error> {
+    import_at(agent, root, path, None).await
+}
+
+pub async fn import_workspace(agent: &str, alias: &str, path: &Path) -> Result<String, Error> {
+    let root = runner::workspace_aliases()?
+        .remove(alias)
+        .ok_or("unknown workspace alias")?;
+    import_at(agent, &root, path, Some(alias.to_owned())).await
+}
+
+async fn import_at(
+    agent: &str,
+    root: &Path,
+    path: &Path,
+    workspace: Option<String>,
+) -> Result<String, Error> {
     let agent = match agent {
         "codex" => Agent::Codex,
         "claude" => Agent::Claude,
@@ -121,6 +139,7 @@ pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Err
         }
     }
     let body = History {
+        workspace,
         agent,
         native: native.ok_or("missing transcript identity")?.to_string(),
         turns,
@@ -130,7 +149,11 @@ pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Err
     }
     let (client, base) = runner::connection()?;
     let result: Value = client
-        .post(base.join("/api/v1/runner/import")?)
+        .post(base.join(if body.workspace.is_some() {
+            "/api/v1/runner/import-workspace"
+        } else {
+            "/api/v1/runner/import"
+        })?)
         .bearer_auth(token)
         .json(&body)
         .send()

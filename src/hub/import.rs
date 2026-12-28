@@ -4,24 +4,32 @@ use crate::history::History;
 pub(super) async fn ingest(
     Tenant(hub): Tenant,
     h: HeaderMap,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Json(history): Json<History>,
 ) -> Reply {
     let machine = hub
         .runners
         .get(credential(&h)?)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !history.valid() {
+    if !history.valid()
+        || uri.path().ends_with("/import-workspace") != history.workspace.is_some()
+        || history.workspace.as_deref() == Some("default")
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let agent = history.agent.name();
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     let conflict = StatusCode::CONFLICT;
+    let workspace = history.workspace.as_deref().unwrap_or("default");
+    if history.workspace.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15 AND ?2 IN(SELECT value FROM json_each(workspaces)) AND ?3 IN(SELECT value FROM json_each(agents)))",params![machine,workspace,agent],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        return Err(conflict)
+    }
     let existing: Option<(String, bool)> = tx
         .query_row(
-            "SELECT id,EXISTS(SELECT 1 FROM imported WHERE thread=sessions.id) FROM sessions
+            "SELECT id,workspace=?4 AND EXISTS(SELECT 1 FROM imported WHERE thread=sessions.id) FROM sessions
         WHERE machine=?1 AND agent=?2 AND native=?3 AND id=thread ORDER BY rowid LIMIT 1",
-            params![machine, agent, history.native],
+            params![machine, agent, history.native,workspace],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -59,8 +67,8 @@ pub(super) async fn ingest(
             uuid::Uuid::new_v4().to_string()
         };
         tx.execute(
-            "INSERT INTO sessions(id,thread,machine,agent,native,prompt,output,state,archived)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,'done',?8)",
+            "INSERT INTO sessions(id,thread,machine,agent,native,prompt,output,state,archived,workspace)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,'done',?8,?9)",
             params![
                 id,
                 thread,
@@ -69,7 +77,7 @@ pub(super) async fn ingest(
                 root.then_some(&history.native),
                 turn.prompt,
                 turn.output,
-                root && history.agent != Agent::Codex
+                root && history.agent != Agent::Codex,workspace
             ],
         )
         .map_err(|_| INTERNAL)?;

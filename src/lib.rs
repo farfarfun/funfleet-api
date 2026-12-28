@@ -10,7 +10,7 @@ pub use console::{Console, InactivePeer, SpawnOptions};
 mod acp;
 mod history;
 mod hub;
-pub use history::import;
+pub use history::{import, import_workspace};
 mod mcp;
 pub use mcp::mcp;
 mod pi;

@@ -347,14 +347,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
 pub async fn managed_runner(root: PathBuf, ready: PathBuf) -> Result<(), Error> {
     run(root, Some(ready)).await
 }
-async fn run(root: PathBuf, ready: Option<PathBuf>) -> Result<(), Error> {
-    let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
-    let (client, base) = connection()?;
-    let endpoint = base.join("/api/v1/poll")?;
-    let agents = discover().await?;
-    if agents.is_empty() {
-        return Err("no supported agents found on PATH".into());
-    }
+pub(super) fn workspace_aliases() -> Result<std::collections::BTreeMap<String, PathBuf>, Error> {
     let mut roots: std::collections::BTreeMap<String, PathBuf> =
         serde_json::from_str(&env::var("FUNFLEET_WORKSPACES").unwrap_or_else(|_| "{}".into()))?;
     for (alias, path) in &mut roots {
@@ -368,9 +361,21 @@ async fn run(root: PathBuf, ready: Option<PathBuf>) -> Result<(), Error> {
         }
         *path = path.canonicalize()?;
     }
-    if roots.insert("default".into(), root).is_some() || roots.len() > 64 {
+    if roots.contains_key("default") || roots.len() >= 64 {
         return Err("reserved or excessive workspace aliases".into());
     }
+    Ok(roots)
+}
+async fn run(root: PathBuf, ready: Option<PathBuf>) -> Result<(), Error> {
+    let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
+    let (client, base) = connection()?;
+    let endpoint = base.join("/api/v1/poll")?;
+    let agents = discover().await?;
+    if agents.is_empty() {
+        return Err("no supported agents found on PATH".into());
+    }
+    let mut roots = workspace_aliases()?;
+    roots.insert("default".into(), root);
     let parallel = env::var("FUNFLEET_PARALLEL")
         .unwrap_or_else(|_| "1".into())
         .parse::<u8>()?;
