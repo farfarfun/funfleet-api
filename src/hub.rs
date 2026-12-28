@@ -174,7 +174,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'seq',rowid,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'seq',rowid,'priority',priority,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
@@ -301,6 +301,36 @@ async fn remove(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Re
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running'))",[&id]).map_err(|_| INTERNAL)?==0 {
         return Err(StatusCode::CONFLICT);
     }
+    hub.notify();
+    Ok(Json(json!({"id":id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueEdit {
+    prompt: Option<String>,
+    first: Option<bool>,
+}
+
+async fn queue_edit(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(edit): Json<QueueEdit>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if edit
+        .prompt
+        .as_ref()
+        .is_some_and(|s| s.trim().is_empty() || s.len() > 16384)
+        || (edit.first.is_none() && edit.prompt.is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    if db.execute("UPDATE sessions SET prompt=coalesce(?2,prompt), priority=CASE WHEN ?3 IS NULL THEN priority
+        WHEN ?3 THEN (SELECT coalesce(max(priority),0)+1 FROM sessions WHERE state='queued') ELSE 0 END
+        WHERE id=?1 AND state='queued'",params![id,edit.prompt,edit.first]).map_err(|_|INTERNAL)?!=1{return Err(StatusCode::CONFLICT)}
     hub.notify();
     Ok(Json(json!({"id":id})))
 }
@@ -488,7 +518,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
         WHERE s.machine=?1 AND s.state='queued' AND coalesce(s.scheduled,0)<=unixepoch()
         AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
-        AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running') ORDER BY s.rowid LIMIT 1)
+        AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running') ORDER BY s.priority DESC,s.rowid LIMIT 1)
         RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort",params![name,agents],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?}))).optional().map_err(|_|INTERNAL)?;
     if task.is_some() {
         hub.notify();
@@ -570,6 +600,12 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
     db.execute_batch("UPDATE waits SET finish=unixepoch()*1000 WHERE finish IS NULL;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS scratch(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,id TEXT,body TEXT,created INTEGER,updated INTEGER,PRIMARY KEY(thread,id));
         PRAGMA foreign_keys=ON;")?;
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 3 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+          PRAGMA user_version=4; COMMIT;",
+        )?;
+    }
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
@@ -626,6 +662,7 @@ pub async fn hub() -> Result<(), Error> {
         )
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
+        .route("/api/v1/sessions/{id}/queue", post(queue_edit))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/events", get(events))
         .route("/api/v1/fleet", get(snapshot))
