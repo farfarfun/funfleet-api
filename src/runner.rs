@@ -474,6 +474,7 @@ async fn run_slot(
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         quotas: (agents.contains(&Agent::Codex) || agents.contains(&Agent::Claude))
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
+        codex_fork: catalog.is_some(),
         codex_plan: catalog.is_some(),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),

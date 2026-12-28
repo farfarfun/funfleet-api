@@ -187,7 +187,11 @@ pub(super) async fn execute(
         }
         let method = if let Some(id) = &task.resume {
             settings["threadId"] = json!(id);
-            "thread/resume"
+            if task.codex_fork {
+                "thread/fork"
+            } else {
+                "thread/resume"
+            }
         } else {
             "thread/start"
         };
@@ -196,7 +200,10 @@ pub(super) async fn execute(
             .as_str()
             .filter(|id| {
                 uuid::Uuid::parse_str(id).is_ok()
-                    && task.resume.as_deref().is_none_or(|old| old == *id)
+                    && task
+                        .resume
+                        .as_deref()
+                        .is_none_or(|old| (old == *id) != task.codex_fork)
             })
             .ok_or_else(|| io::Error::other("invalid Codex thread"))?;
         resume = Some(thread.to_owned());

@@ -77,6 +77,18 @@ pub(super) async fn ingest(
     {
         return Err(conflict);
     }
+    if history.agent == Agent::Codex
+        && !desktop
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM codex_continuations WHERE machine=?1 AND native=?2)",
+                params![machine, history.native],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+    {
+        return Err(conflict);
+    }
     let view_key = match h.get("x-funfleet-new-view") {
         Some(value) if desktop => {
             let key = value
@@ -266,7 +278,7 @@ pub(super) async fn list(
             .filter(|id| history::local_id(agent, id))
             .ok_or(INTERNAL)?;
         if let Some(thread)=db.query_row("SELECT id FROM sessions WHERE machine=?1 AND workspace=?2 AND agent=?4 AND id=thread AND
-            (native=?3 OR (?4='claude' AND id IN (SELECT thread FROM claude_previous WHERE machine=?1 AND native=?3)))",params![machine,workspace,id,agent.name()],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
+            (native=?3 OR (?4='codex' AND id IN (SELECT thread FROM codex_continuations WHERE machine=?1 AND native=?3)) OR (?4='claude' AND id IN (SELECT thread FROM claude_previous WHERE machine=?1 AND native=?3)))",params![machine,workspace,id,agent.name()],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
             row["hapiSessionId"]=json!(thread);
         }
     }

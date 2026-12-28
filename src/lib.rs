@@ -75,6 +75,8 @@ impl Agent {
 #[derive(Serialize, Deserialize)]
 struct Task {
     #[serde(default)]
+    codex_fork: bool,
+    #[serde(default)]
     summary_contract: bool,
     #[serde(default)]
     plan: bool,
@@ -124,6 +126,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    codex_fork: bool,
     platform: Option<String>,
     version: Option<String>,
     #[serde(default)]

@@ -1416,6 +1416,12 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         {
             if report.success && history::local_id(Agent::Claude, &id) {
                 import::rotate_claude(&tx, name, &report.id, &id)?;
+                tx.execute("UPDATE codex_continuations SET native=?1
+                    WHERE thread=(SELECT thread FROM sessions WHERE id=?2 AND agent='codex')
+                    AND machine=?3 AND native IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?3 AND agent='codex' AND native=?1)
+                    AND NOT EXISTS(SELECT 1 FROM codex_continuations WHERE machine=?3 AND native=?1)",
+                    params![id,report.id,name]).map_err(|_|INTERNAL)?;
             }
             tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL AND (agent NOT IN ('codex','claude','pi') OR ?3)",
                 params![id,report.id,uuid::Uuid::parse_str(&id).is_ok()]).map_err(|_|INTERNAL)?;
@@ -1497,14 +1503,25 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
         WHERE s.machine=?1 AND s.state='queued' AND (s.plan=0 OR ?6) AND coalesce(s.scheduled,0)<=unixepoch()
         AND s.workspace IN (SELECT value FROM json_each(?4)) AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
+        AND (?7 OR NOT EXISTS(SELECT 1 FROM codex_continuations WHERE thread=s.thread AND native IS NULL))
         AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?3
         AND NOT EXISTS(SELECT 1 FROM sessions busy JOIN sessions owner ON owner.id=busy.thread
           WHERE busy.state='running' AND (busy.thread=s.thread OR
           (r.worktree IS NOT NULL AND owner.machine=r.machine AND owner.worktree=r.worktree)))
         ORDER BY s.priority DESC,s.rowid LIMIT 1)
-        RETURNING id,agent,coalesce(translated,prompt),(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan,
-        worktree IS NOT NULL AND branch IS NOT NULL AND coalesce(branch->>'$.options.workspace','current')='current'",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan],|r|Ok(json!({"reuse_worktree":r.get::<_,bool>(11)?,"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
+        RETURNING id,agent,coalesce(translated,prompt),coalesce((SELECT native FROM codex_continuations WHERE thread=sessions.thread),(SELECT native FROM sessions root WHERE root.id=sessions.thread)),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan,
+        worktree IS NOT NULL AND branch IS NOT NULL AND coalesce(branch->>'$.options.workspace','current')='current'",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan,request.codex_fork],|r|Ok(json!({"reuse_worktree":r.get::<_,bool>(11)?,"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
     if let Some(task) = &mut task {
+        if request.codex_fork && task["agent"] == "codex" && task["resume"].is_string() {
+            // Preserve the imported native ID for discovery. Only the private fork receives new turns.
+            let id = task["id"].as_str().ok_or(INTERNAL)?;
+            db.execute("INSERT OR IGNORE INTO codex_continuations(thread,machine)
+                SELECT i.thread,s.machine FROM sessions s JOIN imported i ON i.thread=s.thread WHERE s.id=?1",[id]).map_err(|_|INTERNAL)?;
+            let fork:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_continuations c JOIN sessions s ON s.thread=c.thread WHERE s.id=?1 AND c.native IS NULL)",[id],|r|r.get(0)).map_err(|_|INTERNAL)?;
+            if fork {
+                task["codex_fork"] = json!(true);
+            }
+        }
         if let Some(nonce) = nonce {
             let id = task["id"].as_str().ok_or(INTERNAL)?;
             let writes = db
@@ -1726,6 +1743,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_views(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT NOT NULL,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS claude_previous(machine TEXT NOT NULL,native TEXT NOT NULL,thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(machine,native));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS codex_continuations(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
