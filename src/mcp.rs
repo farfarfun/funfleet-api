@@ -23,7 +23,7 @@ fn tools() -> Value {
         ("change_title", "Rename this session", "title"),
     ] {
         let optional = field == "includeInactive";
-        tools.push(json!({"name":name,"description":description,"annotations":{"readOnlyHint":name!="change_title","destructiveHint":false,"openWorldHint":false},"inputSchema":{
+        tools.push(json!({"name":name,"description":description,"annotations":{"readOnlyHint":name!="change_title","destructiveHint":name=="change_title","openWorldHint":false},"inputSchema":{
             "type":"object","properties":{(field):{"type":if optional {"boolean"} else {"string"}}},
             "required":if optional {vec![]} else {vec![field]}, "additionalProperties":false
         }}));

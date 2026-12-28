@@ -85,6 +85,8 @@ struct Task {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Usage {
+    generation_ms: Option<u32>,
+    turns: Option<u32>,
     context_window: Option<u64>,
     context_used: Option<u64>,
     input_tokens: u32,

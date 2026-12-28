@@ -101,6 +101,14 @@ impl Transcript {
             }
             Some("result") => {
                 self.usage = Usage::parse(&event["usage"], Agent::Claude);
+                if let Some(u) = self.usage.as_mut() {
+                    u.generation_ms = event["duration_api_ms"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok());
+                    u.turns = event["num_turns"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok());
+                }
                 self.resume = event["session_id"].as_str().map(String::from);
                 self.failed = event["is_error"] == true;
                 self.output.clear();
@@ -535,6 +543,8 @@ impl Usage {
         }
         let output_tokens = count(output)?;
         (input_tokens >= cached && (input_tokens > 0 || output_tokens > 0)).then_some(Self {
+            generation_ms: None,
+            turns: None,
             context_used: None,
             context_window: None,
             input_tokens,

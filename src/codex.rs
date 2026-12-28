@@ -93,6 +93,10 @@ pub(super) async fn execute(
                 .iter()
                 .map(|path| json!({"type":"localImage","path":path.0})),
         );
+        let started = std::time::Instant::now();
+        let mut paused = Duration::ZERO;
+        let mut tools_running = std::collections::HashSet::new();
+        let mut paused_at = started;
         let response = call(
             &mut io,
             3,
@@ -134,6 +138,7 @@ pub(super) async fn execute(
             };
             let p = &event["params"];
             if event["method"] == "item/tool/requestUserInput" && event.get("id").is_some() {
+                let waiting = std::time::Instant::now();
                 let mut answers = json!({});
                 if p["threadId"] == thread
                     && p["turnId"] == turn
@@ -157,6 +162,9 @@ pub(super) async fn execute(
                     json!({"id":event["id"],"result":{"answers":answers}}),
                 )
                 .await?;
+                if tools_running.is_empty() {
+                    paused += waiting.elapsed();
+                }
                 continue;
             }
             if p["threadId"] != thread || (p["turnId"].is_string() && p["turnId"] != turn) {
@@ -201,6 +209,17 @@ pub(super) async fn execute(
                         Some("commandExecution" | "mcpToolCall" | "fileChange" | "webSearch")
                     ) =>
                 {
+                    // Count overlapping tool calls as a single pause.
+                    if let Some(id) = item["id"].as_str() {
+                        if event["method"] == "item/started" {
+                            if tools_running.is_empty() {
+                                paused_at = std::time::Instant::now();
+                            }
+                            tools_running.insert(id.to_owned());
+                        } else if tools_running.remove(id) && tools_running.is_empty() {
+                            paused += paused_at.elapsed();
+                        }
+                    }
                     tools::record(
                         &approval.tools,
                         &item["id"],
@@ -227,6 +246,13 @@ pub(super) async fn execute(
                                 .unwrap_or("Codex turn incomplete")
                                 .to_owned(),
                         ));
+                    }
+                    if let Some(u) = usage.as_mut()
+                        && tools_running.is_empty()
+                    {
+                        u.generation_ms =
+                            u32::try_from(started.elapsed().saturating_sub(paused).as_millis())
+                                .ok();
                     }
                     return Ok(progress.borrow().clone());
                 }
