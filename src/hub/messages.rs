@@ -757,6 +757,68 @@ fn search(hub: &Hub, q: Search, thread: Option<String>) -> Reply {
     ))
 }
 
+pub(super) async fn inventory(Tenant(hub): Tenant, h: HeaderMap, Json(body): Json<Value>) -> Reply {
+    hub.authorize(&h)?;
+    let bad = StatusCode::BAD_REQUEST;
+    let fold = |s: &str| s.trim().to_lowercase().replace('ς', "σ");
+    let compact = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let q = fold(body["q"].as_str().ok_or(bad)?);
+    if q.is_empty() {
+        return Err(bad);
+    }
+    let title_query = compact(&q);
+    let limit = match &body["limit"] {
+        Value::Null => None,
+        Value::String(n) => n.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => return Err(bad),
+    }
+    .filter(|n| n.is_finite())
+    .unwrap_or(30.)
+    .clamp(1., 500.) as usize;
+    let db = hub.lock()?;
+    let mut ranked = HashMap::new();
+    let mut stmt=db.prepare("SELECT r.id,coalesce(r.title,substr(r.prompt,1,100)),r.workspace,coalesce(r.native,''),
+      coalesce((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1),'')
+      FROM sessions r WHERE r.thread=r.id AND r.archived=0").map_err(|_|INTERNAL)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let id: String = r.get(0)?;
+            let field = |i: usize| r.get::<_, String>(i).map(|v| fold(&v));
+            let key = fold(&id);
+            let score = if key == q {
+                5
+            } else if compact(&field(1)?).contains(&title_query)
+                || compact(&field(4)?).contains(&title_query)
+            {
+                4
+            } else if field(2)?.contains(&q) {
+                3
+            } else if field(3)?.contains(&q) {
+                2
+            } else if key.contains(&q) {
+                1
+            } else {
+                0
+            };
+            Ok((id, score))
+        })
+        .map_err(|_| INTERNAL)?;
+    for row in rows {
+        let (id, score) = row.map_err(|_| INTERNAL)?;
+        if score > 0 {
+            ranked.insert(id, score);
+        }
+    }
+    let ids = ranked.keys().collect::<Vec<_>>();
+    let mut sessions = summaries(&db, false, true, -1, Some(json!(ids).to_string()))?;
+    sessions.sort_by_key(|s| {
+        std::cmp::Reverse(ranked.get(s["id"].as_str().unwrap_or_default()).copied())
+    });
+    sessions.truncate(limit);
+    Ok(Json(json!({"sessions":sessions,"q":q})))
+}
+
 pub(super) async fn scratch_status(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;

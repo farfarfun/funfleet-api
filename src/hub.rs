@@ -1470,6 +1470,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             }),
         )
         .route("/api/sessions",get(messages::list))
+        .route("/api/sessions/search",post(messages::inventory).layer(axum::extract::DefaultBodyLimit::max(8192)))
         .route("/api/sessions/content-search", get(messages::search_get).post(messages::search_post).layer(axum::extract::DefaultBodyLimit::max(260*1024)))
         .route("/api/sessions/{id}/content-search",get(messages::search_thread))
         .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
