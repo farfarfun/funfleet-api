@@ -209,16 +209,33 @@ pub(super) async fn ingest(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Local {
-    machine_id: String,
+    machine_id: Option<String>,
     cwd: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Selection {
-    machine_id: String,
+    machine_id: Option<String>,
     cwd: Option<String>,
     session_ids: Vec<String>,
 }
+fn machine_for(
+    hub: &Hub,
+    headers: &HeaderMap,
+    requested: Option<String>,
+    workspace: &str,
+    agent: Agent,
+) -> Result<String, StatusCode> {
+    hub.authorize(headers)?;
+    if let Some(name) = requested.filter(|s| !s.is_empty()) {
+        return Ok(name);
+    }
+    hub.lock()?.query_row("SELECT name FROM machines WHERE project AND seen>=unixepoch()-15
+        AND ?1 IN (SELECT value FROM json_each(workspaces)) AND ?2 IN (SELECT value FROM json_each(agents))
+        ORDER BY first_seen,name LIMIT 1",params![workspace,agent.name()],|row|row.get(0))
+        .optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)
+}
+
 pub(super) async fn list(
     axum::Extension(agent): axum::Extension<Agent>,
     tenant: Tenant,
@@ -226,7 +243,7 @@ pub(super) async fn list(
     Query(q): Query<Local>,
 ) -> Reply {
     let workspace = q.cwd.unwrap_or_else(|| "default".into());
-    let machine = q.machine_id;
+    let machine = machine_for(&tenant.0, &h, q.machine_id, &workspace, agent)?;
     let Json(data) = inspect(
         Tenant(tenant.0.clone()),
         h,
@@ -263,7 +280,8 @@ pub(super) async fn selected(
     h: HeaderMap,
     Json(q): Json<Selection>,
 ) -> Reply {
-    let machine = q.machine_id;
+    let workspace = q.cwd.unwrap_or_else(|| "default".into());
+    let machine = machine_for(&tenant.0, &h, q.machine_id, &workspace, agent)?;
     let mut ids = q.session_ids;
     let mut seen = std::collections::HashSet::new();
     if ids.len() > 8 {
@@ -276,7 +294,7 @@ pub(super) async fn selected(
         Path(machine.clone()),
         Json(project::View::LocalHistory {
             agent,
-            workspace: q.cwd.unwrap_or_else(|| "default".into()),
+            workspace,
             ids: Some(ids.clone()),
         }),
     )
