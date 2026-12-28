@@ -175,10 +175,15 @@ impl Session {
                     update["sessionUpdate"].as_str(),
                     Some("tool_call" | "tool_call_update")
                 ) {
-                    self.clock.tool(
-                        &update["toolCallId"],
-                        !matches!(update["status"].as_str(), Some("completed" | "failed")),
-                    );
+                    if update["sessionUpdate"] == "tool_call" || update["status"].is_string() {
+                        self.clock.tool(
+                            &update["toolCallId"],
+                            !matches!(
+                                update["status"].as_str(),
+                                Some("completed" | "failed" | "cancelled")
+                            ),
+                        );
+                    }
                     tools::record(
                         &self.approval.tools,
                         &update["toolCallId"],

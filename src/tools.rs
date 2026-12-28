@@ -65,7 +65,13 @@ pub(super) fn record(
             });
             items.last_mut().unwrap()
         };
-        item.status = status.to_owned();
+        // ACP may send content or title alone, even after the terminal update.
+        let partial = event["sessionUpdate"] == "tool_call_update" && !event["status"].is_string();
+        if item.status.is_empty()
+            || (!partial && !matches!(item.status.as_str(), "completed" | "failed"))
+        {
+            item.status = status.to_owned();
+        }
         if let Some(title) = title {
             item.title = title.chars().take(256).collect();
         }
