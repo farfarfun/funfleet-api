@@ -57,8 +57,18 @@ impl Session {
                 &json!({"jsonrpc":"2.0","method":method,"id":id,"params":params}),
             )?)
             .await?;
+        let mut banners = 0;
         loop {
-            let event: Value = serde_json::from_slice(&self.io.receive().await?)?;
+            let line = self.io.receive().await?;
+            // Some ACP launchers print startup notices before the first JSON-RPC response.
+            if method == "initialize"
+                && banners < 16
+                && line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+            {
+                banners += 1;
+                continue;
+            }
+            let event: Value = serde_json::from_slice(&line)?;
             if event.get("method").is_none() && event["id"] == id {
                 if let Some(error) = event.get("error") {
                     return Err(io::Error::other(
