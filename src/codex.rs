@@ -55,6 +55,60 @@ async fn call(io: &mut Lines, id: u32, method: &str, params: Value) -> io::Resul
     }
 }
 
+#[derive(Default)]
+struct Questions {
+    seen: std::collections::HashSet<String>,
+    pending: std::collections::VecDeque<Ask>,
+    replies: std::collections::HashSet<String>,
+}
+
+impl Questions {
+    fn observe(&mut self, item: &Value) {
+        if item["delivery"] != "async" {
+            return;
+        }
+        let Some(id) = item["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            return;
+        };
+        let Some(rows) = item["questions"].as_array() else {
+            return;
+        };
+        for (index, row) in rows.iter().take(8).enumerate() {
+            if self.seen.len() >= 32 {
+                break;
+            }
+            let Some(title) = row["title"].as_str().filter(|v| !v.trim().is_empty()) else {
+                continue;
+            };
+            let native = json!(["request_user_input_async", id, index]).to_string();
+            if row["isSecret"] == true || !self.seen.insert(native.clone()) {
+                continue;
+            }
+            let options: Vec<_> = row["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(32)
+                .map(|label| json!({"label":label}))
+                .collect();
+            let details =
+                json!({"id":native,"isBlocking":false,"question":title,"options":options})
+                    .to_string();
+            if details.len() <= 16384 {
+                self.pending.push_back(Ask {
+                    key: uuid::Uuid::new_v4().to_string(),
+                    details,
+                    question: true,
+                });
+            }
+        }
+    }
+}
+
 pub(super) async fn execute(
     cmd: Command,
     root: PathBuf,
@@ -109,9 +163,33 @@ pub(super) async fn execute(
             .ok_or_else(|| io::Error::other("missing Codex turn"))?;
         let mut finished = String::new();
         let mut inflight = None::<String>;
+        let mut questions = Questions::default();
         loop {
+            let available = approval.asks.borrow().is_none();
+            if let Some(ask) = questions.pending.front()
+                && available
+            {
+                approval.asks.send_replace(Some(ask.clone()));
+            }
             let line = tokio::select! {
                 data=io.receive()=>data?,
+                changed=approval.decisions.changed(),if !questions.pending.is_empty()=>{
+                    changed.map_err(|_|io::Error::other("Runner closed"))?;
+                    let Some((key,allow,text))=approval.decisions.borrow_and_update().clone() else{continue};
+                    if !questions.pending.front().is_some_and(|q|q.key==key){continue;}
+                    let ask=questions.pending.pop_front().unwrap();
+                    approval.asks.send_replace(None);
+                    if allow && let Some(answer)=text{
+                        let data:Value=serde_json::from_str(&ask.details)?;
+                        let payload=json!([{"questionItemId":data["id"],"question":data["question"],"answer":answer}]);
+                        let text=format!("<send_user_message_question_reply>\n{payload}\n</send_user_message_question_reply>");
+                        questions.replies.insert(key.clone());
+                        send(&mut io,json!({"id":key,"method":"turn/steer","params":{
+                            "threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]
+                        }})).await?;
+                    }
+                    continue;
+                }
                 changed=approval.steers.changed(),if inflight.is_none()=>{
                     changed.map_err(|_|io::Error::other("Runner closed"))?;
                     let Some(input)=approval.steers.borrow_and_update().clone()else{continue};
@@ -122,6 +200,19 @@ pub(super) async fn execute(
                     continue;
                 }
             };
+            if !questions.replies.is_empty() {
+                let event: Value = serde_json::from_slice(&line)?;
+                if event.get("method").is_none()
+                    && event["id"]
+                        .as_str()
+                        .is_some_and(|id| questions.replies.remove(id))
+                {
+                    if event["result"]["turnId"] != turn {
+                        eprintln!("Codex did not acknowledge optional answer");
+                    }
+                    continue;
+                }
+            }
             if let Some(id) = &inflight {
                 let event: Value = serde_json::from_slice(&line)?;
                 if event.get("method").is_none() && event["id"] == id.as_str() {
@@ -192,6 +283,7 @@ pub(super) async fn execute(
                     progress.send_replace(finished.clone());
                 }
                 Some("item/completed") if item["type"] == "agentMessage" => {
+                    questions.observe(item);
                     if let Some(text) = item["text"].as_str() {
                         if !finished.is_empty() {
                             finished.push('\n');
