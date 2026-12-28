@@ -395,10 +395,16 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         || req.plan && (req.agent != Agent::Codex || req.peer_writes)
         || req.parent.is_some() && req.thread.is_some()
         || uuid::Uuid::parse_str(&req.id).is_err()
-        || req
-            .model
-            .as_deref()
-            .is_some_and(|model| !valid_model(model))
+        || req.model.as_deref().is_some_and(|model| {
+            if req.agent.acp().is_some() && model.contains('/') {
+                model.len() > 100
+                    || model
+                        .split('/')
+                        .any(|part| !valid_model(part) || part.starts_with('.'))
+            } else {
+                !valid_model(model)
+            }
+        })
         || req
             .effort
             .as_deref()
