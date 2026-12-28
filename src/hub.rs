@@ -1,4 +1,5 @@
 mod activity;
+mod read;
 mod scratch;
 use super::*;
 use axum::{
@@ -156,13 +157,14 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         [],
     )?;
     let sessions = query(&db,
-        "WITH latest AS (SELECT thread,max(rowid) AS last,max(unread) AS unread,
+        "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
         SELECT json_object('id',s.id,'thread',r.id,'title',coalesce(r.title,substr(r.prompt,1,100)),
-        'unread',latest.unread,'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
+        'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
+        'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
-        WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND latest.unread>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2)) OR EXISTS(
+        WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2)) OR EXISTS(
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
         ORDER BY r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
         params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact])?;
@@ -174,13 +176,21 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'seq',rowid,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
+    let receipt = if f.before.is_none()
+        && let Some(id) = &f.thread
+    {
+        query(&db,"SELECT json_object('readThroughRevision',head,'readRevision',read_rev,'manualUnread',json(iif(manual,'true','false')),'version',read_version)
+          FROM sessions WHERE id=?1 AND thread=id AND (head=0 OR head IN (SELECT revision FROM sessions WHERE thread=?1 ORDER BY rowid DESC LIMIT 40))",[id])?.pop()
+    } else {
+        None
+    };
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
-        json!({"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -293,7 +303,7 @@ async fn edit(
         params![id,edit.title,edit.pinned,edit.archived]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
     if let Some(unread) = edit.unread {
         db.execute(
-            "UPDATE sessions SET unread=?2 WHERE thread=?1 AND (?2=0 OR id=?1)",
+            "UPDATE sessions SET manual=?2,read_rev=iif(?2,read_rev,head),read_version=read_version+1 WHERE id=?1",
             params![id, unread],
         )
         .map_err(|_| INTERNAL)?;
@@ -646,6 +656,23 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
           PRAGMA user_version=7; COMMIT;",
         )?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 7 {
+        db.execute_batch("BEGIN IMMEDIATE;
+          ALTER TABLE sessions ADD COLUMN head INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE sessions ADD COLUMN read_rev INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE sessions ADD COLUMN read_version INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE sessions ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
+          UPDATE sessions SET manual=1 WHERE id IN (SELECT thread FROM sessions WHERE unread=1);
+          CREATE TRIGGER readable AFTER UPDATE OF output,state ON sessions
+          WHEN (NEW.state='running' AND NEW.output!='' AND OLD.revision=0)
+             OR (OLD.state='running' AND NEW.state IN ('done','failed','interrupted') AND NEW.output!='')
+          BEGIN
+            UPDATE sessions SET head=head+1 WHERE id=NEW.thread;
+            UPDATE sessions SET revision=(SELECT head FROM sessions WHERE id=NEW.thread) WHERE id=NEW.id;
+          END;
+          PRAGMA user_version=8; COMMIT;")?;
+    }
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
@@ -693,6 +720,10 @@ pub async fn hub() -> Result<(), Error> {
         .route(
             "/api/sessions/{id}/scratchlist/{key}",
             axum::routing::put(scratch::edit).delete(scratch::remove),
+        )
+        .route(
+            "/api/sessions/{id}/read-state",
+            axum::routing::put(read::acknowledge),
         )
         .route("/api/activity", get(activity::activity))
         .route("/api/usage/summary", get(activity::usage))
