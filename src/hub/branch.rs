@@ -45,7 +45,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     let conflict = |message| Rejection(StatusCode::CONFLICT, message);
     let isolated = req.workspace.as_deref() == Some("worktree");
     let request = uuid::Uuid::parse_str(&req.request_id).map_err(|_| bad)?;
-    if !matches!(req.agent, Agent::Claude | Agent::Codex)
+    if !matches!(req.agent, Agent::Claude | Agent::Codex | Agent::Pi)
         || req.message_id.is_some() && req.message_local_id.is_some()
         || !matches!(req.boundary.as_deref(), None | Some("before" | "after"))
         || !matches!(
