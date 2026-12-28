@@ -385,6 +385,25 @@ fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>
     let tx = db.transaction()?;
     let mut history = Vec::new();
     let mut bytes = 0;
+    let has_parts: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_part')",
+        [],
+        |r| r.get(0),
+    )?;
+    let parts = if has_parts {
+        "UNION ALL SELECT m.type,m.seq,p.ordinal,p.data FROM session_message m JOIN session_part p
+         ON p.message_id=m.id AND p.session_id=m.session_id
+         WHERE m.session_id=?1 AND m.type='assistant' AND coalesce(json_array_length(m.data,'$.content'),0)=0"
+    } else {
+        ""
+    };
+    let v2=format!("WITH items(role,seq,ordinal,part) AS (
+        SELECT m.type,m.seq,0,m.data FROM session_message m WHERE m.session_id=?1 AND m.type IN ('user','synthetic')
+        UNION ALL SELECT m.type,m.seq,p.key,p.value FROM session_message m JOIN json_each(m.data,'$.content') p
+        WHERE m.session_id=?1 AND m.type='assistant' {parts})
+        SELECT role,part->>'text',coalesce(part->>'type','text'),part->>'id',part->>'name',json_extract(part,'$.state.status')
+        FROM items WHERE role!='assistant' OR part->>'type'='text' OR (?2 AND part->>'type'='tool')
+        ORDER BY seq,ordinal");
     let queries = [
         ("session","SELECT m.data->>'role',p.data->>'text',p.data->>'type',
             p.data->>'callID',p.data->>'tool',json_extract(p.data,'$.state.status') FROM message m JOIN part p ON p.message_id=m.id
@@ -392,11 +411,7 @@ fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>
             (p.data->>'type'='text' AND (m.data->>'role'='user' OR p.data->>'synthetic'=1 OR json_type(p.data,'$.time.end') IN ('integer','real')))
             OR (?2 AND m.data->>'role'='assistant' AND p.data->>'type'='tool'))
           ORDER BY m.time_created,m.id,p.time_created,p.id"),
-        ("session_v2","SELECT m.type,CASE WHEN m.type='assistant' THEN p.value->>'text' ELSE m.data->>'text' END,
-            coalesce(p.value->>'type','text'),p.value->>'id',p.value->>'name',json_extract(p.value,'$.state.status')
-          FROM session_message m LEFT JOIN json_each(m.data,'$.content') p ON m.type='assistant'
-          WHERE m.session_id=?1 AND (m.type IN ('user','synthetic') OR (m.type='assistant' AND (p.value->>'type'='text' OR (?2 AND p.value->>'type'='tool'))))
-          ORDER BY m.seq,p.key")
+        ("session_v2",v2.as_str())
     ];
     for (table, sql) in queries {
         if !tx.query_row(
@@ -423,7 +438,10 @@ fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>
         let mut stmt = tx.prepare(sql)?;
         let mut rows = stmt.query(rusqlite::params![id, tools])?;
         while let Some(row) = rows.next()? {
-            if tools && row.get::<_, String>(2)? == "tool" {
+            if tools
+                && row.get::<_, String>(0)? == "assistant"
+                && row.get::<_, String>(2)? == "tool"
+            {
                 let turn = turns.last_mut().ok_or("missing OpenCode user prompt")?;
                 let status = match row.get::<_, String>(5)?.as_str() {
                     "completed" => "completed",
@@ -733,6 +751,19 @@ mod tests {
         assert!(migrated[0].tools == with_tools[0].tools);
         assert_eq!(migrated[1].tools[0].status, "pending");
         assert!(!serde_json::to_string(&migrated)?.contains("private"));
+        db.execute_batch(r#"
+            ALTER TABLE session_message ADD COLUMN id;
+            UPDATE session_message SET id='m4', data='{"content":[]}' WHERE seq=4;
+            CREATE TABLE session_part(session_id,message_id,ordinal,data);
+            INSERT INTO session_part VALUES
+                ('ses_other','m4',0,'{"type":"text","text":"private"}'),
+                ('ses_test','m4',2,'{"type":"text","text":"done"}'),
+                ('ses_test','m4',1,'{"type":"tool","id":"c","name":"search","state":{"status":"streaming"}}');
+        "#)?;
+        assert_eq!(
+            serde_json::to_value(opencode(&root, &path, "ses_test", true)?)?,
+            serde_json::to_value(&migrated)?
+        );
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].prompt, "second");
         assert_eq!(history[1].output, "done");
