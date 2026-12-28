@@ -46,6 +46,25 @@ pub(super) async fn send(
         "steer" => true,
         _ => false,
     };
+    let translated = if !prefer_steer && msg.attachments.is_empty() && translation::available() {
+        let seen = {
+            let db = hub.lock()?;
+            control::check(&db, &thread, None)?;
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_keys WHERE thread=?1 AND local=?2)",
+                params![thread, msg.local_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+        };
+        if seen {
+            None
+        } else {
+            translation::prepare(&hub, &registry, Some(&thread), &msg.text).await
+        }
+    } else {
+        None
+    };
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     let (machine, agent, workspace): (String, String, String) = tx
@@ -114,7 +133,8 @@ pub(super) async fn send(
         None
     };
     let (files, metadata) = uploads::take(&tx, &thread, &msg.attachments)?;
-    let input=serde_json::from_value(json!({"files":files,"id":id,"thread":thread,"machine":machine,"workspace":workspace,"agent":agent,"prompt":msg.text,"scheduled":scheduled})).map_err(|_|bad)?;
+    let mut input:Create=serde_json::from_value(json!({"files":files,"id":id,"thread":thread,"machine":machine,"workspace":workspace,"agent":agent,"prompt":msg.text,"scheduled":scheduled})).map_err(|_|bad)?;
+    input.translated = translated;
     let _ = enqueue(&hub, &tx, input)?;
     if !metadata.is_empty() {
         tx.execute(

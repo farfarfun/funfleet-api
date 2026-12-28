@@ -6,6 +6,7 @@ use axum::extract::State;
 pub(super) struct Patch {
     session_summary_in_chat: Option<bool>,
     session_summary_contract: Option<bool>,
+    translate_input_by_default: Option<bool>,
     peer_spawn_defaults: Option<Defaults>,
     agent_title_policy: Option<String>,
     follow_up_default: Option<String>,
@@ -51,7 +52,7 @@ fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
     let defaults: Value = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
     Ok(
         json!({"sessionSummaryContract":contract(db)?,"sessionSummaryInChat":show_summary(db)?,
-        "autoBridgeTransientModelErrors":false,"translateInputByDefault":false,
+        "autoBridgeTransientModelErrors":false,"translateInputByDefault":translation::default_enabled(db)?,"translationAvailable":translation::available(),
         "followUpDefault":follow_up(db)?,"agentTitlePolicy":policy(db)?,
         "peerSpawnDefaults":defaults,"canEdit":owner}),
     )
@@ -73,6 +74,9 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
     }
+    if patch.translate_input_by_default == Some(true) && !translation::available() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if patch
         .agent_title_policy
         .as_deref()
@@ -85,6 +89,7 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
             && patch.follow_up_default.is_none()
             && patch.session_summary_in_chat.is_none()
             && patch.session_summary_contract.is_none()
+            && patch.translate_input_by_default.is_none()
             && patch
                 .peer_spawn_defaults
                 .as_ref()
@@ -109,6 +114,13 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     if let Some(enabled) = patch.session_summary_contract {
         tx.execute(
             "UPDATE summary_contract SET enabled=?1 WHERE id=1",
+            [enabled],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
+    if let Some(enabled) = patch.translate_input_by_default {
+        tx.execute(
+            "UPDATE translation_default SET enabled=?1 WHERE id=1",
             [enabled],
         )
         .map_err(|_| INTERNAL)?;

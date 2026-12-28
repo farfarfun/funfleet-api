@@ -20,6 +20,7 @@ mod scratch;
 mod settings;
 mod steer;
 mod telegram;
+mod translation;
 mod uploads;
 use super::*;
 use axum::{
@@ -272,7 +273,7 @@ async fn snapshot(
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
@@ -293,7 +294,7 @@ async fn snapshot(
         vec![]
     };
     let mut messages = query(&db,
-        "SELECT json_object('id',id,'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'translatedPrompt',translated,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     for message in &mut messages {
@@ -314,13 +315,15 @@ async fn snapshot(
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"translationAvailable":translation::available(),"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(skip)]
+    translated: Option<String>,
     #[serde(default, rename = "planMode")]
     plan: bool,
     #[serde(default, rename = "denyToolRequests")]
@@ -358,7 +361,12 @@ pub(super) fn valid_model(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
 }
 
-async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(mut req): Json<Create>) -> Reply {
+async fn create(
+    Tenant(hub): Tenant,
+    axum::extract::State(registry): axum::extract::State<Registry>,
+    h: HeaderMap,
+    Json(mut req): Json<Create>,
+) -> Reply {
     hub.authorize(&h)?;
     if req
         .files
@@ -368,6 +376,30 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(mut req): Json<Create>) 
         > uploads::inline_bytes()
     {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if req.parent.is_none()
+        && req.files.is_empty()
+        && req.uploads.is_empty()
+        && translation::available()
+    {
+        let unseen = {
+            let db = hub.lock()?;
+            control::check(
+                &db,
+                req.thread.as_deref().unwrap_or(&req.id),
+                control::lease(&h)?,
+            )?;
+            db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [&req.id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+        };
+        if unseen {
+            req.translated =
+                translation::prepare(&hub, &registry, req.thread.as_deref(), &req.prompt).await;
+        }
     }
     let mut db = hub.lock()?;
     control::check(
@@ -493,12 +525,13 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         )),
         req.peer_writes,
         req.deny_tools,
-        req.plan
+        req.plan,
+        req.translated
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes,deny_tools,plan)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15,?16,?17
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes,deny_tools,plan,translated)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15,?16,?17,?18
         WHERE NOT EXISTS(SELECT 1 FROM steering WHERE id=?1) AND EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND (?17=0 OR codex_plan=1) AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
@@ -506,7 +539,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND deny_tools=?16 AND plan=?17 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND deny_tools=?16 AND plan=?17 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",&args[..17],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -516,6 +549,8 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    #[serde(rename = "translateInput")]
+    translate_input: Option<bool>,
     #[serde(rename = "titleLocked")]
     title_locked: Option<bool>,
     title: Option<String>,
@@ -527,6 +562,7 @@ struct Edit {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Rename {
+    translate_input: Option<bool>,
     name: Option<String>,
     title_locked: Option<bool>,
 }
@@ -592,7 +628,7 @@ async fn patch_title(
 ) -> Reply {
     let bad = StatusCode::BAD_REQUEST;
     let patch: Rename = serde_json::from_value(value).map_err(|_| bad)?;
-    if patch.name.is_none() && patch.title_locked.is_none()
+    if patch.name.is_none() && patch.title_locked.is_none() && patch.translate_input.is_none()
         || patch.name.as_ref().is_some_and(|s| s.chars().count() > 255)
     {
         return Err(bad);
@@ -603,6 +639,7 @@ async fn patch_title(
         path,
         Json(Edit {
             title: patch.name,
+            translate_input: patch.translate_input,
             title_locked: patch.title_locked,
             pinned: None,
             unread: None,
@@ -620,6 +657,9 @@ async fn edit(
     Json(edit): Json<Edit>,
 ) -> Reply {
     hub.authorize(&h)?;
+    if edit.translate_input == Some(true) && !translation::available() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if edit
         .title
         .as_ref()
@@ -628,9 +668,9 @@ async fn edit(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived),title_locked=coalesce(?5,title_locked)
+    if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived),title_locked=coalesce(?5,title_locked),translate_input=coalesce(?6,translate_input)
         WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
-        params![id,edit.title,edit.pinned,edit.archived,edit.title_locked]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
+        params![id,edit.title,edit.pinned,edit.archived,edit.title_locked,edit.translate_input]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
     if let Some(unread) = edit.unread {
         db.execute(
             "UPDATE sessions SET manual=?2,read_rev=iif(?2,read_rev,head),read_version=read_version+1 WHERE id=?1",
@@ -676,7 +716,7 @@ async fn queue_edit(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    if db.execute("UPDATE sessions SET prompt=coalesce(?2,prompt), priority=CASE WHEN ?3 IS NULL THEN priority
+    if db.execute("UPDATE sessions SET translated=iif(?2 IS NULL,translated,NULL), prompt=coalesce(?2,prompt), priority=CASE WHEN ?3 IS NULL THEN priority
         WHEN ?3 THEN (SELECT coalesce(max(priority),0)+1 FROM sessions WHERE state='queued') ELSE 0 END
         WHERE id=?1 AND state='queued'",params![id,edit.prompt,edit.first]).map_err(|_|INTERNAL)?!=1{return Err(StatusCode::CONFLICT)}
     hub.notify();
@@ -1451,7 +1491,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
           WHERE busy.state='running' AND (busy.thread=s.thread OR
           (r.worktree IS NOT NULL AND owner.machine=r.machine AND owner.worktree=r.worktree)))
         ORDER BY s.priority DESC,s.rowid LIMIT 1)
-        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan,
+        RETURNING id,agent,coalesce(translated,prompt),(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan,
         worktree IS NOT NULL AND branch IS NOT NULL AND coalesce(branch->>'$.options.workspace','current')='current'",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan],|r|Ok(json!({"reuse_worktree":r.get::<_,bool>(11)?,"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
     if let Some(task) = &mut task {
         if let Some(nonce) = nonce {
@@ -1670,12 +1710,16 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 25 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN manual_summary TEXT; PRAGMA user_version=26; COMMIT;")?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 26 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN translate_input INTEGER; ALTER TABLE sessions ADD COLUMN translated TEXT; PRAGMA user_version=27; COMMIT;")?;
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_views(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT NOT NULL,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS translation_default(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO translation_default VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS summary_contract(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO summary_contract VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO chat_summary VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
