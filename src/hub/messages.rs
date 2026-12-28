@@ -563,14 +563,112 @@ fn positions(
     Ok((positions, more))
 }
 
-fn envelopes(
-    db: &Connection,
-    thread: &str,
-    positions: &[Position],
-    include_pending: bool,
-) -> Result<Vec<Value>, StatusCode> {
-    let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
-    let rows=query(db,"SELECT CASE WHEN t.reply=4 THEN
+fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, StatusCode> {
+    query(db, "WITH stats AS (
+      SELECT max(rowid) last,max(coalesce(ended,started,created))*1000 updated,
+        max(state IN ('queued','running')) active,max(state='running') thinking
+      FROM sessions WHERE thread=?1)
+      SELECT json_object('id',r.id,'namespace',?2,'seq',coalesce((SELECT max(seq) FROM timeline WHERE thread=?1),0),
+        'createdAt',r.created*1000,'updatedAt',stats.updated,'activeAt',stats.updated,
+        'active',json(iif(stats.active,'true','false')),'thinking',json(iif(stats.thinking,'true','false')),
+        'thinkingAt',stats.updated,'pinned',json(iif(r.pinned,'true','false')),
+        'metadata',json_object('path',r.workspace,'host',r.machine,'machineId',r.machine,
+          'flavor',r.agent,'name',coalesce(r.title,substr(r.prompt,1,100))),
+        'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
+        'model',s.model,'modelReasoningEffort',s.effort)
+      FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last
+      WHERE r.id=?1 AND r.thread=r.id AND r.archived=0", params![thread,namespace])?
+        .pop().ok_or(StatusCode::NOT_FOUND)
+}
+
+pub(super) async fn detail(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<String>) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    Ok(Json(
+        json!({"session":session(&db,&thread,&hub.namespace)?}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Export {
+    force: Option<String>,
+}
+
+pub(super) async fn export(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Query(q): Query<Export>,
+) -> Result<axum::response::Response, StatusCode> {
+    use axum::response::IntoResponse;
+    const LIMIT: usize = 20_000;
+    const MAX: usize = 100 * 1024 * 1024;
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let session = session(&db, &thread, &hub.namespace)?;
+    let count: usize = db
+        .query_row(
+            "SELECT count(*) FROM timeline WHERE thread=?1",
+            [&thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let mut bytes = serde_json::to_vec(
+        &json!({"schemaVersion":2,"exportedAt":now,"session":session,
+        "scratchlist":scratch::entries(&db,&thread)?}),
+    )
+    .map_err(|_| INTERNAL)?;
+    // Append SQLite JSON directly so a long transcript needs no second object tree.
+    bytes.pop();
+    bytes.extend_from_slice(b",\"messages\":[");
+    let warn = count > LIMIT && q.force.as_deref() != Some("true");
+    let mut size = bytes.len() + 2;
+    let mut stmt = db.prepare(ENVELOPES).map_err(|_| INTERNAL)?;
+    let rows = stmt
+        .query_map(params![thread, Option::<String>::None, false], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|_| INTERNAL)?;
+    for (index, row) in rows.enumerate() {
+        let row = row.map_err(|_| INTERNAL)?;
+        size += row.len() + usize::from(index > 0);
+        if size > MAX || warn {
+            continue;
+        }
+        if index > 0 {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(row.as_bytes());
+    }
+    if size > MAX {
+        return Ok((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(
+                json!({"type":"too-large","error":"Session export exceeds the resource limit",
+            "code":"session_export_too_large","count":count,"estimatedBytes":size,"maxBytes":MAX}),
+            ),
+        )
+            .into_response());
+    }
+    if warn {
+        return Ok(Json(
+            json!({"type":"warning","count":count,"limit":LIMIT,"estimatedBytes":size}),
+        )
+        .into_response());
+    }
+    bytes.extend_from_slice(b"]}");
+    Ok((
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+const ENVELOPES: &str = "SELECT CASE WHEN t.reply=4 THEN
         json_patch(json_object('id',t.mid,'seq',t.seq,'localId',k.local,'createdAt',coalesce(k.received,s.started*1000),'receivedAt',k.received,
             'invokedAt',a.accepted_at,'scheduledAt',NULL,'contentRevision',0,
             'content',json_object('role','user','meta',json_object('sentFrom','webapp','deliveryMode','steer'),'content',json_object('type','text','text',a.body))),
@@ -592,9 +690,21 @@ fn envelopes(
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=t.mid AND k.thread=t.thread
         LEFT JOIN message_files f ON f.delivery=t.mid AND t.reply=0
         LEFT JOIN steering a ON t.reply=4 AND a.task=t.task AND a.id=t.mid
-        WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state IN ('queued','dispatching','indeterminate') AND k.local IS NOT NULL))
-        ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),include_pending])?;
-    Ok(rows)
+        WHERE t.thread=?1 AND (?2 IS NULL OR t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state IN ('queued','dispatching','indeterminate') AND k.local IS NOT NULL))
+        ORDER BY t.stamp,t.seq";
+
+fn envelopes(
+    db: &Connection,
+    thread: &str,
+    positions: &[Position],
+    include_pending: bool,
+) -> Result<Vec<Value>, StatusCode> {
+    let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
+    query(
+        db,
+        ENVELOPES,
+        params![thread, json!(ids).to_string(), include_pending],
+    )
 }
 
 pub(super) async fn context(

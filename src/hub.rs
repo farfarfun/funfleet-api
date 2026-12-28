@@ -1469,7 +1469,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id.to_string(),"capabilities":{}}))
             }),
         )
-        .route("/api/sessions/{id}", axum::routing::patch(patch_title))
+        .route("/api/sessions/{id}", get(messages::detail).patch(patch_title))
+        .route("/api/sessions/{id}/export", get(messages::export))
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
         .route(
