@@ -162,6 +162,7 @@ fn only_sgr_and_visible_text() {
 pub(super) enum Input {
     Text(String),
     Key(String),
+    Resize([u16; 2]),
 }
 
 impl Input {
@@ -170,9 +171,19 @@ impl Input {
             Self::Text(text) => {
                 !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control)
             }
+            Self::Resize([cols, rows]) => (40..=240).contains(cols) && (8..=80).contains(rows),
             Self::Key(key) => matches!(
                 key.as_str(),
-                "Enter" | "Escape" | "Tab" | "BSpace" | "Up" | "Down" | "Left" | "Right" | "C-c"
+                "Enter"
+                    | "Escape"
+                    | "Tab"
+                    | "BSpace"
+                    | "Up"
+                    | "Down"
+                    | "Left"
+                    | "Right"
+                    | "C-c"
+                    | "Disconnect"
             ),
         }
     }

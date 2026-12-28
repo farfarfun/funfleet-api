@@ -1071,6 +1071,58 @@ impl Console {
         color: bool,
         interactive: bool,
     ) -> Result<(), Error> {
+        self.run_pane(id, pane, color, interactive, None).await
+    }
+
+    pub async fn new_terminal(&self, id: &str) -> Result<(), Error> {
+        uuid::Uuid::parse_str(id)?;
+        if self.peer || std::env::var_os("FUNFLEET_RUNNER_TOKEN").is_none() {
+            return Err("requires console and runner credentials".into());
+        }
+        let server = format!("funfleet-{}", uuid::Uuid::new_v4().simple());
+        let mut cmd = tmux(Some(&server));
+        cmd.args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-x",
+            "100",
+            "-y",
+            "28",
+            "/bin/sh",
+            "-i",
+        ]);
+        let created = funfleet_core::capture(cmd, "", 256, std::time::Duration::from_secs(5)).await;
+        let result = match created {
+            Ok((true, pane)) => {
+                self.run_pane(id, pane.trim(), true, true, Some(&server))
+                    .await
+            }
+            _ => Err("could not start isolated tmux server".into()),
+        };
+        let mut stop = tmux(Some(&server));
+        stop.arg("kill-server");
+        if !matches!(
+            funfleet_core::capture(stop, "", 256, std::time::Duration::from_secs(3)).await,
+            Ok((true, _))
+        ) {
+            eprintln!("Check whether tmux server {server} is still running.");
+        }
+        result
+    }
+
+    async fn run_pane(
+        &self,
+        id: &str,
+        pane: &str,
+        color: bool,
+        interactive: bool,
+        server: Option<&str>,
+    ) -> Result<(), Error> {
         uuid::Uuid::parse_str(id)?;
         if self.peer
             || !pane
@@ -1108,10 +1160,10 @@ impl Console {
                 "Sharing visible text from {pane} with this Hub namespace. Ctrl+C stops sharing."
             );
             let identity = if interactive {
-                if std::env::var("TMUX_PANE").as_deref() == Ok(pane) {
+                if server.is_none() && std::env::var("TMUX_PANE").as_deref() == Ok(pane) {
                     return Err("start interactive sharing from a separate terminal".into());
                 }
-                let identity = pane_identity(pane).await?;
+                let identity = pane_identity(server, pane).await?;
                 eprintln!(
                     "WARNING: remote input permits commands as your OS user for 15 minutes. Never share the code or type secrets."
                 );
@@ -1123,7 +1175,7 @@ impl Console {
             let started = std::time::Instant::now();
             loop {
                 tick.tick().await;
-                let mut cmd = tmux();
+                let mut cmd = tmux(server);
                 cmd.args([
                     "display-message",
                     "-p",
@@ -1154,7 +1206,7 @@ impl Console {
                         .collect::<String>()
                         .contains(&share)
                         || started.elapsed().as_secs() >= 900
-                        || pane_identity(pane).await? != *expected
+                        || pane_identity(server, pane).await? != *expected
                     {
                         return Err("terminal changed or permission expired".into());
                     }
@@ -1168,18 +1220,30 @@ impl Console {
                         let input: screen::Input = serde_json::from_value(raw.clone())?;
                         if !input.valid()
                             || started.elapsed().as_secs() >= 900
-                            || pane_identity(pane).await? != *expected
+                            || pane_identity(server, pane).await? != *expected
                         {
                             return Err("terminal input refused".into());
                         }
-                        let mut cmd = tmux();
-                        cmd.args(["send-keys", "-t", pane]);
+                        let mut cmd = tmux(server);
                         match input {
+                            screen::Input::Key(key) if key == "Disconnect" => return Ok(()),
+                            screen::Input::Resize([cols, rows]) => {
+                                cmd.args([
+                                    "resize-window",
+                                    "-t",
+                                    pane,
+                                    "-x",
+                                    &cols.to_string(),
+                                    "-y",
+                                    &rows.to_string(),
+                                ]);
+                            }
                             screen::Input::Key(key) => {
-                                cmd.arg(key);
+                                cmd.args(["send-keys", "-t", pane, &key]);
                             }
                             screen::Input::Text(text) => {
-                                cmd.arg("-H").args(text.bytes().map(|b| format!("{b:02x}")));
+                                cmd.args(["send-keys", "-t", pane, "-H"])
+                                    .args(text.bytes().map(|b| format!("{b:02x}")));
                             }
                         }
                         if !funfleet_core::capture(cmd, "", 1024, std::time::Duration::from_secs(2))
@@ -1199,7 +1263,7 @@ impl Console {
 }
 
 #[cfg(unix)]
-fn tmux() -> tokio::process::Command {
+fn tmux(server: Option<&str>) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("tmux");
     cmd.env_clear();
     for key in ["PATH", "HOME", "TMUX", "TMUX_TMPDIR", "LANG"] {
@@ -1207,12 +1271,18 @@ fn tmux() -> tokio::process::Command {
             cmd.env(key, v);
         }
     }
+    if let Some(server) = server {
+        cmd.env_remove("TMUX")
+            .env("SHELL", "/bin/sh")
+            .env("HISTFILE", "/dev/null")
+            .args(["-L", server]);
+    }
     cmd
 }
 
 #[cfg(unix)]
-async fn pane_identity(pane: &str) -> Result<String, Error> {
-    let mut cmd = tmux();
+async fn pane_identity(server: Option<&str>, pane: &str) -> Result<String, Error> {
+    let mut cmd = tmux(server);
     cmd.args([
         "display-message",
         "-p",
