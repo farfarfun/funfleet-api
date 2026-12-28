@@ -132,7 +132,23 @@ async fn fetch(
         } else {
             None
         };
-        accounts.push(json!({"agent":agent,"available":true,"creditsLabel":credits,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}));
+        let mut account = json!({"agent":agent,"available":true,"creditsLabel":credits,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time});
+        if agent == "codex" {
+            if raw["signedOut"] == true {
+                account["status"] = json!("unauthenticated");
+            } else if raw["apiKeyAuth"] == true && buckets.is_empty() {
+                account["status"] = json!("custom_provider");
+                account["accountLabel"] = json!("OpenAI API Key");
+                account["planLabel"] = json!("API Key");
+            }
+            if let Some(plan) = raw["plan"].as_str().and_then(codex::plan_label) {
+                account["planLabel"] = json!(plan);
+            }
+            if raw["spendControlReached"] == true {
+                account["note"] = json!("Spend control limit reached");
+            }
+        }
+        accounts.push(account);
     }
     let data = json!({"accounts":accounts,"fetchedAt":time});
     hub.lock()?

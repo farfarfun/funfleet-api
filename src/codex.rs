@@ -512,9 +512,37 @@ pub(super) fn quota_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+pub(super) fn plan_label(value: &str) -> Option<&'static str> {
+    [
+        "Free",
+        "Plus",
+        "Pro",
+        "Team",
+        "Business",
+        "Enterprise",
+        "Edu",
+        "Go",
+        "Max",
+    ]
+    .into_iter()
+    .find(|label| label.eq_ignore_ascii_case(value))
+}
+
 pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
     let mut io = initialize(cmd, false).await?;
-    let reply = call(&mut io, 2, "account/rateLimits/read", json!({})).await?;
+    let limits = call(&mut io, 2, "account/rateLimits/read", json!({})).await;
+    let account = tokio::time::timeout(
+        Duration::from_secs(1),
+        call(&mut io, 3, "account/read", json!({"refreshToken":false})),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    if account["account"].is_null() && account["requiresOpenaiAuth"] == true {
+        return Ok(json!({"signedOut":true}));
+    }
+    let reply = limits?;
     let windows = |entry: &Value| {
         let mut out = json!({});
         for key in ["primary", "secondary"] {
@@ -532,6 +560,18 @@ pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
         out
     };
     let mut out = windows(&reply["rateLimits"]);
+    if account["account"]["type"] == "apiKey" {
+        out["apiKeyAuth"] = json!(true);
+    }
+    let plan = account["account"]["planType"]
+        .as_str()
+        .or_else(|| reply["rateLimits"]["planType"].as_str());
+    if let Some(plan) = plan.and_then(plan_label) {
+        out["plan"] = json!(plan);
+    }
+    if reply["rateLimits"]["spendControlReached"] == true {
+        out["spendControlReached"] = json!(true);
+    }
     let credits = &reply["rateLimits"]["credits"];
     if credits["unlimited"] == true {
         out["unlimited"] = json!(true);
