@@ -58,8 +58,10 @@ pub async fn import_options(
     flags: &[&str],
 ) -> Result<String, Error> {
     if agent == "opencode" {
-        let ["--session", id] = flags else {
-            return Err("expected --session ses_...".into());
+        let (id, tools) = match flags {
+            ["--session", id] => (*id, false),
+            ["--session", id, "--include-tools"] => (*id, true),
+            _ => return Err("expected --session ses_... [--include-tools]".into()),
         };
         let root = if named {
             runner::workspace_aliases()?
@@ -72,9 +74,9 @@ pub async fn import_options(
             agent: Agent::Opencode,
             native: id.to_string(),
             workspace: named.then(|| source.to_owned()),
-            turns: opencode(&root, path, id)?,
+            turns: opencode(&root, path, id, tools)?,
         };
-        return submit(body, env::var("FUNFLEET_RUNNER_TOKEN")?, false, false).await;
+        return submit(body, env::var("FUNFLEET_RUNNER_TOKEN")?, false, tools).await;
     }
     let images = flags.contains(&"--include-images");
     let tools = flags.contains(&"--include-tools");
@@ -310,7 +312,7 @@ pub(super) async fn local_history(
                         workspace: (workspace != "default").then(|| workspace.to_owned()),
                         agent: Agent::Opencode,
                         native: id.clone(),
-                        turns: opencode(root, path, id)?,
+                        turns: opencode(root, path, id, false)?,
                     }
                 } else {
                     files.remove(id).ok_or("unknown history")?.0
@@ -373,7 +375,7 @@ pub(super) fn opencode_id(id: &str) -> bool {
     })
 }
 
-fn opencode(root: &Path, path: &Path, id: &str) -> Result<Vec<Turn>, Error> {
+fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>, Error> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     if !opencode_id(id) || !path.is_file() || !root.is_dir() {
         return Err("expected an OpenCode session, database and workspace".into());
@@ -384,9 +386,11 @@ fn opencode(root: &Path, path: &Path, id: &str) -> Result<Vec<Turn>, Error> {
     let mut history = Vec::new();
     let mut bytes = 0;
     let queries = [
-        ("session","SELECT m.data->>'role',p.data->>'text' FROM message m JOIN part p ON p.message_id=m.id
-          WHERE m.session_id=?1 AND m.data->>'role' IN ('user','assistant') AND p.data->>'type'='text'
-          AND (m.data->>'role'='user' OR p.data->>'synthetic'=1 OR json_type(p.data,'$.time.end') IN ('integer','real'))
+        ("session","SELECT m.data->>'role',p.data->>'text',p.data->>'type',
+            p.data->>'callID',p.data->>'tool',json_extract(p.data,'$.state.status') FROM message m JOIN part p ON p.message_id=m.id
+          WHERE m.session_id=?1 AND m.data->>'role' IN ('user','assistant') AND (
+            (p.data->>'type'='text' AND (m.data->>'role'='user' OR p.data->>'synthetic'=1 OR json_type(p.data,'$.time.end') IN ('integer','real')))
+            OR (?2 AND m.data->>'role'='assistant' AND p.data->>'type'='tool'))
           ORDER BY m.time_created,m.id,p.time_created,p.id"),
         ("session_v2","SELECT m.type,CASE WHEN m.type='assistant' THEN p.value->>'text' ELSE m.data->>'text' END
           FROM session_message m LEFT JOIN json_each(m.data,'$.content') p ON m.type='assistant'
@@ -416,8 +420,33 @@ fn opencode(root: &Path, path: &Path, id: &str) -> Result<Vec<Turn>, Error> {
         }
         let mut turns = Vec::<Turn>::new();
         let mut stmt = tx.prepare(sql)?;
-        let mut rows = stmt.query([id])?;
+        let mut rows = if table == "session" {
+            stmt.query(rusqlite::params![id, tools])?
+        } else {
+            if tools {
+                return Err("tool summaries require the OpenCode v1 database format".into());
+            }
+            stmt.query([id])?
+        };
         while let Some(row) = rows.next()? {
+            if tools && row.get::<_, String>(2)? == "tool" {
+                let turn = turns.last_mut().ok_or("missing OpenCode user prompt")?;
+                let status = match row.get::<_, String>(5)?.as_str() {
+                    "completed" => "completed",
+                    "error" => "failed",
+                    "running" | "pending" => "pending",
+                    _ => return Err("unknown OpenCode tool status".into()),
+                };
+                turn.tools.push(ToolSummary {
+                    id: row.get(3)?,
+                    title: row.get(4)?,
+                    status: status.into(),
+                });
+                if !turn.valid_tools() {
+                    return Err("invalid OpenCode tool summaries".into());
+                }
+                continue;
+            }
             let role: String = row.get(0)?;
             let text: String = row.get(1)?;
             bytes += text.len();
@@ -629,11 +658,7 @@ async fn submit(body: History, token: String, images: bool, tools: bool) -> Resu
 impl History {
     pub(super) fn valid(&self) -> bool {
         (if self.agent == Agent::Opencode {
-            opencode_id(&self.native)
-                && self
-                    .turns
-                    .iter()
-                    .all(|t| t.files.is_empty() && t.tools.is_empty())
+            opencode_id(&self.native) && self.turns.iter().all(|t| t.files.is_empty())
         } else {
             matches!(self.agent, Agent::Codex | Agent::Claude | Agent::Pi)
                 && uuid::Uuid::parse_str(&self.native).is_ok_and(|id| id.to_string() == self.native)
@@ -672,15 +697,25 @@ mod tests {
             INSERT INTO part VALUES('p1','m1',1,'{"type":"text","text":"first"}'),
                 ('p2','m2',2,'{"type":"text","text":"partial"}'),
                 ('p3','m2',3,'{"type":"reasoning","text":"private","time":{"end":1}}'),
+                ('t1','m2',3,'{"type":"tool","callID":"a","tool":"read","state":{"status":"completed","input":"private","output":"private"}}'),
+                ('t2','m2',3,'{"type":"tool","callID":"b","tool":"edit","state":{"status":"error","error":"private"}}'),
                 ('p4','m2',4,'{"type":"text","text":"answer","time":{"end":1}}');
         "#)?;
         db.execute(
             "INSERT INTO session VALUES('ses_test',?1)",
             [root.to_str().unwrap()],
         )?;
-        let first = opencode(&root, &path, "ses_test")?;
+        let first = opencode(&root, &path, "ses_test", false)?;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].output, "answer");
+        assert!(first[0].tools.is_empty());
+        let with_tools = opencode(&root, &path, "ses_test", true)?;
+        assert_eq!(
+            serde_json::to_value(&with_tools[0].tools)?,
+            serde_json::json!([
+              {"id":"a","title":"read","status":"completed"},{"id":"b","title":"edit","status":"failed"}
+            ])
+        );
         db.execute_batch(r#"
             CREATE TABLE session_v2 AS SELECT * FROM session;
             CREATE TABLE session_message(session_id,seq,type,data);
@@ -691,7 +726,8 @@ mod tests {
                 ('ses_test',3,'user','{"text":"second"}'),
                 ('ses_test',4,'assistant','{"content":[{"type":"reasoning","text":"private"},{"type":"text","text":"done"}]}');
         "#)?;
-        let history = opencode(&root, &path, "ses_test")?;
+        let history = opencode(&root, &path, "ses_test", false)?;
+        assert!(opencode(&root, &path, "ses_test", true).is_err());
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].prompt, "second");
         assert_eq!(history[1].output, "done");
@@ -699,7 +735,7 @@ mod tests {
             "UPDATE session_message SET data=json_object('text','edited') WHERE seq=1",
             [],
         )?;
-        assert!(opencode(&root, &path, "ses_test").is_err());
+        assert!(opencode(&root, &path, "ses_test", false).is_err());
         drop(db);
         std::fs::remove_file(path)?;
         Ok(())
