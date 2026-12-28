@@ -80,6 +80,17 @@ fn session_prefix(raw: &str) -> Result<String, Error> {
 }
 
 impl Console {
+    pub fn spawn_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
+            == Some(reqwest::StatusCode::CONFLICT)
+        {
+            return 3;
+        }
+        Self::peer_exit_code(error)
+    }
+
     pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
         if error.is::<ResumeFailed>() {
             return 3;
