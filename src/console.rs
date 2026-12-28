@@ -633,31 +633,92 @@ impl Console {
 }
 
 impl Console {
+    async fn pick_local_session(&self) -> Result<Option<String>, Error> {
+        use std::io::IsTerminal;
+        let machine: Value = serde_json::from_str(&runner::runner_control(None, false).await?)?;
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let mut search = String::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .fleet(&[("offset", &offset.to_string()), ("q", &search)])
+                .await?;
+            let sessions = page["sessions"].as_array().ok_or("missing sessions")?;
+            let mut choices = Vec::new();
+            for row in sessions {
+                if row["machine"] != machine["machine"] || row["resumable"] != 1 {
+                    continue;
+                }
+                if interactive {
+                    let id = row["thread"].as_str().ok_or("missing session ID")?;
+                    choices.push(id);
+                    println!(
+                        "{}. {}  {}  {}  {}",
+                        choices.len(),
+                        row["title"],
+                        row["workspace"],
+                        row["agent"],
+                        row["thread"]
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        json!({"id":row["thread"],"agent":row["agent"],"workspace":row["workspace"],"title":row["title"]})
+                    );
+                }
+            }
+            let more = sessions.len() == 40;
+            if !interactive || (choices.is_empty() && more) {
+                if !more {
+                    return Ok(None);
+                }
+                offset += 40;
+                continue;
+            }
+            if choices.is_empty() {
+                println!("No matching local sessions.");
+            }
+            println!("Select number, /search, :next, :first or Enter to cancel");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            match line.trim() {
+                "" => return Ok(None),
+                ":next" if more => offset += 40,
+                ":first" => offset = 0,
+                term if term.starts_with('/') => {
+                    search = term[1..].trim().to_owned();
+                    offset = 0;
+                }
+                n => {
+                    if let Some(id) = n
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|v| v.checked_sub(1))
+                        .and_then(|v| choices.get(v))
+                    {
+                        return Ok(Some((*id).to_owned()));
+                    } else {
+                        eprintln!("Invalid selection.");
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn resume(&self, id: Option<&str>) -> Result<(), Error> {
         if self.peer {
             return Err("resume requires console credentials".into());
         }
         let runner = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
-        let Some(id) = id else {
-            let machine: Value = serde_json::from_str(&runner::runner_control(None, false).await?)?;
-            let mut offset = 0;
-            loop {
-                let page = self.fleet(&[("offset", &offset.to_string())]).await?;
-                let sessions = page["sessions"].as_array().ok_or("missing sessions")?;
-                for row in sessions {
-                    if row["machine"] == machine["machine"] && row["resumable"] == 1 {
-                        println!(
-                            "{}",
-                            json!({"id":row["thread"],"agent":row["agent"],"workspace":row["workspace"],"title":row["title"]})
-                        );
-                    }
-                }
-                if sessions.len() < 40 {
-                    break;
-                }
-                offset += 40;
-            }
-            return Ok(());
+        let picked;
+        let id = if let Some(id) = id {
+            id
+        } else {
+            picked = self.pick_local_session().await?;
+            let Some(id) = picked.as_deref() else {
+                return Ok(());
+            };
+            id
         };
         uuid::Uuid::parse_str(id)?;
         let terminal = self.base.join(&format!("/api/v1/sessions/{id}/terminal"))?;
