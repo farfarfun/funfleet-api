@@ -1115,6 +1115,33 @@ async fn machine_paths(
     name: Path<String>,
     Json(MachinePaths { paths }): Json<MachinePaths>,
 ) -> Reply {
+    tenant.0.authorize(&h)?;
+    if paths.len() > 1000 || paths.iter().any(String::is_empty) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if paths.is_empty() {
+        if !tenant
+            .0
+            .lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1)",
+                [&name.0],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return Ok(Json(json!({"exists":{}})));
+    }
     let Json(data) = inspect(
         tenant,
         h,

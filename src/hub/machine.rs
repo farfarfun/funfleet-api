@@ -156,7 +156,7 @@ pub(super) async fn codex_models(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Spawn {
+struct Spawn {
     directory: String,
     agent: Option<String>,
     model: Option<String>,
@@ -177,11 +177,47 @@ pub(super) async fn spawn(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(machine): Path<String>,
-    Json(input): Json<Spawn>,
-) -> Reply {
+    axum::extract::State(registry): axum::extract::State<Registry>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
     hub.authorize(&h)?;
+    if ["message", "prompt", "text"]
+        .iter()
+        .any(|key| body.get(*key).is_some())
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":"Send the first message after spawn","code":"spawn_remit_not_supported"}),
+            ),
+        ));
+    }
+    let input: Spawn = serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let defaults = if input.agent.is_none() {
+        let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
+        let db = owner.lock()?;
+        settings::spawn_defaults(&db)?
+    } else {
+        Value::Null
+    };
+    match reserve(&hub, machine, input, defaults) {
+        Ok(result) => Ok((StatusCode::OK, result)),
+        Err(StatusCode::CONFLICT) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"type":"error","message":"Machine, agent or workspace unavailable"})),
+        )),
+        Err(status) => Err(status),
+    }
+}
+
+fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     let bad = StatusCode::BAD_REQUEST;
-    let agent: Agent = match input.agent.as_deref().unwrap_or("claude") {
+    let agent: Agent = match input
+        .agent
+        .as_deref()
+        .or_else(|| defaults["agent"].as_str())
+        .unwrap_or("claude")
+    {
         "agy" => Agent::Antigravity,
         value => serde_json::from_value(json!(value)).map_err(|_| bad)?,
     };
@@ -219,7 +255,7 @@ pub(super) async fn spawn(
     let mut request: Create = serde_json::from_value(json!({
         "machine":machine,"agent":agent,"id":id,"workspace":input.directory,"prompt":"",
         "worktreeName":worktree,"planMode":plan,"fast":input.service_tier.as_deref()==Some("fast"),
-        "model":input.model,"effort":input.model_reasoning_effort.or(input.effort)
+        "model":input.model.as_deref().or_else(||defaults["models"][agent.name()].as_str()),"effort":input.model_reasoning_effort.or(input.effort)
     }))
     .map_err(|_| bad)?;
     request.waiting = true;
@@ -238,7 +274,7 @@ pub(super) async fn spawn(
     }
     // Validate against the same live machine and options as a normal task.
     // The empty root never enters the dispatch queue outside this transaction.
-    let _ = enqueue(&hub, &tx, request)?;
+    let _ = enqueue(hub, &tx, request)?;
     tx.execute("UPDATE sessions SET state='waiting',leader=(SELECT coalesce(leader,id) FROM sessions WHERE id=?2 AND thread=id AND archived=0 AND id!=?1) WHERE id=?1",params![id,input.parent_session_id]).map_err(|_|INTERNAL)?;
     tx.execute("INSERT INTO session_config SELECT id,model,effort FROM sessions WHERE id=?1 AND (model IS NOT NULL OR effort IS NOT NULL)",[&id]).map_err(|_|INTERNAL)?;
     if plan {

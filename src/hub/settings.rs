@@ -47,13 +47,17 @@ pub(super) fn contract(db: &Connection, id: i64) -> Result<bool, StatusCode> {
     )
     .map_err(|_| INTERNAL)
 }
-fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
+pub(super) fn spawn_defaults(db: &Connection) -> Result<Value, StatusCode> {
     let raw: String = db
         .query_row("SELECT defaults FROM hub_settings WHERE id=1", [], |r| {
             r.get(0)
         })
         .map_err(|_| INTERNAL)?;
-    let defaults: Value = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
+    serde_json::from_str(&raw).map_err(|_| INTERNAL)
+}
+
+fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
+    let defaults = spawn_defaults(db)?;
     Ok(
         json!({"githubPrAwareness":refs::enabled(db)?,"sessionSummaryContract":contract(db,1)?,"piSummaryContract":contract(db,2)?,"sessionSummaryInChat":show_summary(db)?,
         "autoBridgeTransientModelErrors":false,"translateInputByDefault":translation::default_enabled(db)?,"translationAvailable":translation::available(),
