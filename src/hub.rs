@@ -228,11 +228,11 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
             next_session(&db, current, f.archived.unwrap_or(false), progress)?.unwrap_or_default(),
         );
     }
-    let desktop: bool = db
+    let (desktop,worktree): (bool,Option<String>) = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1)",
+            "SELECT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1), (SELECT worktree FROM sessions WHERE id=thread AND id=?1)",
             [&f.thread],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| INTERNAL)?;
     let controlled: bool = db
@@ -299,7 +299,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 

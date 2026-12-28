@@ -23,8 +23,19 @@ pub(super) async fn create(
     h: HeaderMap,
     Path(source): Path<String>,
     Json(req): Json<Branch>,
-) -> Reply {
-    hub.authorize(&h)?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    launch(&hub,&h,source,req).map_err(|status| {
+        let message=match status {
+            StatusCode::CONFLICT=>"Branch request conflicts with prior options, pending work, attachments or machine availability",
+            StatusCode::PAYLOAD_TOO_LARGE=>"Branch reference exceeds 256 KiB",
+            _=>status.canonical_reason().unwrap_or("Branch failed"),
+        };
+        (status,Json(json!({"error":message})))
+    })
+}
+
+fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
+    hub.authorize(h)?;
     let bad = StatusCode::BAD_REQUEST;
     let conflict = StatusCode::CONFLICT;
     let isolated = req.workspace.as_deref() == Some("worktree");
