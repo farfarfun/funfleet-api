@@ -64,6 +64,8 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    #[serde(default)]
+    fast: bool,
     workspace: String,
     #[serde(default)]
     files: Vec<attachments::File>,
@@ -95,6 +97,7 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    codex_models: Option<Vec<String>>,
     steer_ack: Option<SteerAck>,
     #[serde(default)]
     tools: Vec<tools::Tool>,

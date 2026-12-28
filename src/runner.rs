@@ -139,15 +139,19 @@ async fn execute(
             };
         }
     };
-    let mut cmd = Command::new(task.agent.binary());
+    let mut cmd = agent_command(task.agent);
     cmd.current_dir(&root);
-    for key in [
-        "FUNFLEET_TOKEN",
-        "FUNFLEET_RUNNERS",
-        "FUNFLEET_NAMESPACES",
-        "FUNFLEET_RUNNER_TOKEN",
-    ] {
-        cmd.env_remove(key);
+    if task.fast
+        && (task.agent != Agent::Codex
+            || env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() != Ok("1"))
+    {
+        return Report {
+            id: task.id,
+            success: false,
+            resume: None,
+            usage: None,
+            output: "Fast mode unavailable".into(),
+        };
     }
     if let Some(args) = task.agent.acp() {
         cmd.args(args);
@@ -297,10 +301,32 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
     if !(1..=4).contains(&parallel) {
         return Err("FUNFLEET_PARALLEL must be 1 to 4".into());
     }
-    futures_util::future::try_join_all(
-        (0..parallel)
-            .map(|_| run_slot(&roots, &client, &endpoint, &token, agents.clone(), parallel)),
-    )
+    let models = if agents.contains(&Agent::Codex)
+        && env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1")
+    {
+        let mut cmd = agent_command(Agent::Codex);
+        cmd.current_dir(&roots["default"]);
+        Some(
+            tokio::time::timeout(Duration::from_secs(8), codex::models(cmd))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+    futures_util::future::try_join_all((0..parallel).map(|_| {
+        run_slot(
+            &roots,
+            &client,
+            &endpoint,
+            &token,
+            agents.clone(),
+            parallel,
+            models.clone(),
+        )
+    }))
     .await?;
     Ok(())
 }
@@ -312,8 +338,10 @@ async fn run_slot(
     token: &str,
     agents: Vec<Agent>,
     parallel: u8,
+    codex_models: Option<Vec<String>>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        codex_models,
         steer_ack: None,
         tools: vec![],
         workspaces: Some(roots.keys().cloned().collect()),
@@ -550,4 +578,18 @@ async fn discover() -> Result<Vec<Agent>, Error> {
         }
     }
     Ok(agents)
+}
+
+fn agent_command(agent: Agent) -> Command {
+    let mut cmd = Command::new(agent.binary());
+
+    for key in [
+        "FUNFLEET_TOKEN",
+        "FUNFLEET_RUNNERS",
+        "FUNFLEET_NAMESPACES",
+        "FUNFLEET_RUNNER_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
 }

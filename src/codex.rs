@@ -56,7 +56,7 @@ async fn call(io: &mut Lines, id: u32, method: &str, params: Value) -> io::Resul
 }
 
 pub(super) async fn execute(
-    mut cmd: Command,
+    cmd: Command,
     root: PathBuf,
     task: Task,
     images: &[attachments::ImagePath],
@@ -66,18 +66,12 @@ pub(super) async fn execute(
     let mut usage = None;
     let mut resume = None;
     let run = async {
-        cmd.arg("app-server");
-        let mut io = Lines::spawn(cmd, 8 * 1024 * 1024)?;
-        call(
-            &mut io,
-            1,
-            "initialize",
-            json!({"clientInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}}),
-        )
-        .await?;
-        send(&mut io, json!({"method":"initialized","params":{}})).await?;
+        let mut io = initialize(cmd).await?;
         let mut settings =
             json!({"cwd":root,"sandbox":"read-only","approvalPolicy":"never","model":task.model});
+        if task.fast {
+            settings["serviceTier"] = json!("fast");
+        }
         let method = if let Some(id) = &task.resume {
             settings["threadId"] = json!(id);
             "thread/resume"
@@ -235,4 +229,33 @@ pub(super) async fn execute(
         usage,
         resume,
     }
+}
+
+async fn initialize(mut cmd: Command) -> io::Result<Lines> {
+    cmd.arg("app-server");
+    let mut io = Lines::spawn(cmd, 8 * 1024 * 1024)?;
+    call(
+        &mut io,
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}}),
+    )
+    .await?;
+    send(&mut io, json!({"method":"initialized","params":{}})).await?;
+    Ok(io)
+}
+
+pub(super) async fn models(cmd: Command) -> io::Result<Vec<String>> {
+    let mut io = initialize(cmd).await?;
+    let result = call(&mut io, 2, "model/list", json!({"limit":100})).await?;
+    Ok(result["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["hidden"] != true)
+        .filter_map(|m| m["model"].as_str().or_else(|| m["id"].as_str()))
+        .filter(|s| hub::valid_model(s))
+        .take(100)
+        .map(String::from)
+        .collect())
 }
