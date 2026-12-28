@@ -149,10 +149,10 @@ pub(super) async fn send(
     ok()
 }
 
-fn received(db: &Connection, thread: &str, id: &str) -> Result<(), StatusCode> {
+pub(super) fn received(db: &Connection, thread: &str, id: &str) -> Result<(), StatusCode> {
     let position = db
         .query_row(
-            "SELECT stamp,seq FROM timeline WHERE thread=?1 AND mid=?2 AND reply IN (0,4)",
+            "SELECT stamp,seq FROM timeline WHERE thread=?1 AND mid=?2 AND reply IN (0,1,4)",
             params![thread, id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -164,7 +164,7 @@ fn received(db: &Connection, thread: &str, id: &str) -> Result<(), StatusCode> {
     publish(db, thread, event)
 }
 
-fn publish(db: &Connection, thread: &str, event: Value) -> Result<(), StatusCode> {
+pub(super) fn publish(db: &Connection, thread: &str, event: Value) -> Result<(), StatusCode> {
     db.execute(
         "INSERT INTO broadcast(kind,target,payload) VALUES(json_extract(?2,'$.type'),?1,?2)",
         params![thread, event.to_string()],
@@ -400,6 +400,7 @@ fn modify(hub: &Hub, thread: &str, id: &str, action: Action) -> Reply {
         }
     };
     match action {
+        Action::Cancel if state != "indeterminate" => (),
         Action::Cancel => publish(
             &tx,
             thread,

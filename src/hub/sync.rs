@@ -25,6 +25,16 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
           IS NOT (OLD.state,OLD.output,OLD.prompt,OLD.tools,OLD.title,OLD.pinned,OLD.archived,OLD.manual_summary,OLD.title_locked,OLD.translate_input) BEGIN
           INSERT INTO broadcast(kind,target) VALUES('session-updated',NEW.thread);
         END;
+        CREATE TEMP TRIGGER queue_edited AFTER UPDATE OF prompt ON sessions
+        WHEN OLD.prompt IS NOT NEW.prompt AND NEW.state='queued' BEGIN
+          INSERT INTO broadcast(kind,target) VALUES('messages-invalidated',NEW.thread);
+        END;
+        CREATE TEMP TRIGGER queue_cancelled AFTER UPDATE OF state ON sessions
+        WHEN OLD.state='queued' AND NEW.state='cancelled' AND NEW.started IS NULL BEGIN
+          INSERT INTO broadcast(kind,target,payload)
+          SELECT 'message-cancelled',NEW.thread,json_patch(json_object('type','message-cancelled','sessionId',NEW.thread,'messageId',NEW.id),
+              json_object('localId',(SELECT local FROM message_keys WHERE delivery=NEW.id AND thread=NEW.thread)));
+        END;
         CREATE TEMP TRIGGER queue_consumed AFTER UPDATE OF started ON sessions
         WHEN OLD.started IS NULL AND NEW.started IS NOT NULL BEGIN
           INSERT INTO broadcast(kind,target) SELECT 'scheduled-matured',NEW.thread WHERE NEW.scheduled IS NOT NULL;
@@ -40,8 +50,8 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         END;
         CREATE TEMP TRIGGER session_ended AFTER UPDATE OF state ON sessions
         WHEN OLD.state='running' AND NEW.state!='running' BEGIN
-          INSERT INTO broadcast(kind,target,payload) VALUES('session-ended',NEW.thread,
-            json_object('type','session-ended','sessionId',NEW.thread,'reason',CASE NEW.state WHEN 'done' THEN 'completed' WHEN 'failed' THEN 'error' ELSE 'terminated' END));
+          INSERT INTO broadcast(kind,target,payload) SELECT 'session-ended',NEW.thread,
+            json_object('type','session-ended','sessionId',NEW.thread,'reason','terminated') WHERE NEW.state NOT IN ('done','failed');
           INSERT INTO broadcast(kind,target,payload)
           SELECT 'messages-indeterminate',k.thread,json_object('type','messages-indeterminate','sessionId',k.thread,'localIds',json_array(k.local))
           FROM message_keys k JOIN steering t ON t.id=k.delivery WHERE t.task=NEW.id AND t.state='pending' AND k.thread=NEW.thread;

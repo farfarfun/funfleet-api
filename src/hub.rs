@@ -1343,6 +1343,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                 .checked_add(u.cache_creation_tokens)
                 .is_some_and(|n| n <= u.input_tokens)
         });
+        if request.steer_ack.is_some() && tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND state='running')",params![report.id,name],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+            steer::settle(&tx, &report.id, request.steer_ack.as_ref())?;
+        }
         let updated = tx.execute(
             "UPDATE sessions SET state=?1,output=?2,unread=1,usage=?5,tools=?6 WHERE id=?3 AND machine=?4 AND state='running'",
             params![
@@ -1406,7 +1409,21 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             }
         }
         if updated == 1 {
-            steer::settle(&tx, &report.id, request.steer_ack.as_ref())?;
+            let thread: String = tx
+                .query_row(
+                    "SELECT thread FROM sessions WHERE id=?1",
+                    [&report.id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| INTERNAL)?;
+            if !report.output.is_empty() {
+                messages::received(&tx, &thread, &format!("reply:{}", report.id))?;
+            }
+            messages::publish(
+                &tx,
+                &thread,
+                json!({"type":"session-ended","sessionId":thread,"reason":if report.success {"completed"}else{"error"}}),
+            )?;
             graph::ingest(hub, &tx, &report.id, &report.output)?;
         }
         if updated == 1
