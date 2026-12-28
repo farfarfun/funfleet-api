@@ -467,14 +467,44 @@ async fn initialize(mut cmd: Command, plan: bool) -> io::Result<Lines> {
     Ok(io)
 }
 
+pub(super) fn quota_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
     let mut io = initialize(cmd, false).await?;
     let reply = call(&mut io, 2, "account/rateLimits/read", json!({})).await?;
-    let mut out = json!({});
-    for key in ["primary", "secondary"] {
-        let window = &reply["rateLimits"][key];
-        if let Some(used) = window["usedPercent"].as_f64() {
-            out[key] = json!({"used":used,"minutes":window["windowDurationMins"].as_u64(),"reset":window["resetsAt"].as_u64()});
+    let windows = |entry: &Value| {
+        let mut out = json!({});
+        for key in ["primary", "secondary"] {
+            let window = &entry[key];
+            let number = |camel: &str, snake: &str| {
+                window[camel].as_u64().or_else(|| window[snake].as_u64())
+            };
+            if let Some(used) = window["usedPercent"]
+                .as_f64()
+                .or_else(|| window["used_percent"].as_f64())
+            {
+                out[key] = json!({"used":used,"minutes":number("windowDurationMins","window_duration_mins"),"reset":number("resetsAt","resets_at")});
+            }
+        }
+        out
+    };
+    let mut out = windows(&reply["rateLimits"]);
+    if let Some(groups) = reply["rateLimitsByLimitId"].as_object() {
+        for (id, entry) in groups.iter().take(32) {
+            if !quota_id(id) {
+                continue;
+            }
+            let mut group = windows(entry);
+            group["name"] = json!(entry["limitName"].as_str().filter(|name| !name.is_empty()
+                && name.len() <= 80
+                && !name.chars().any(char::is_control)));
+            out["groups"][id] = group;
         }
     }
     Ok(out)

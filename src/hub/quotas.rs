@@ -53,25 +53,52 @@ async fn fetch(
             continue;
         };
         let mut buckets = vec![];
-        for key in ["primary", "secondary"] {
-            let window = &raw[key];
-            let Some(used) = window["used"]
-                .as_f64()
-                .filter(|v| (0.0..=100.0).contains(v))
-            else {
-                continue;
-            };
-            let label = match window["minutes"].as_u64() {
-                Some(10080) => "7d".to_owned(),
-                Some(n) if n > 0 && n % 60 == 0 => format!("{}h", n / 60),
-                Some(n) if n > 0 => format!("{n}m"),
-                _ => key.to_owned(),
-            };
-            let reset = window["reset"]
-                .as_u64()
-                .map(|n| if n < 100000000000 { n * 1000 } else { n })
-                .filter(|n| *n <= 253402300799999);
-            buckets.push(json!({"id":format!("{agent}-{key}"),"label":label,"usedPercent":used,"remainingPercent":100.0-used,"resetsAt":reset}));
+        let groups = raw["groups"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter(|(id, _)| agent == "codex" && codex::quota_id(id))
+            .map(|(id, group)| (id.as_str(), group));
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for (id, entry) in std::iter::once((agent, raw)).chain(groups) {
+            let group = entry["name"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 80 && !s.chars().any(char::is_control))
+                .or_else(|| (id != agent).then_some(id));
+            for key in ["primary", "secondary"] {
+                let window = &entry[key];
+                let Some(used) = window["used"]
+                    .as_f64()
+                    .filter(|v| (0.0..=100.0).contains(v))
+                else {
+                    continue;
+                };
+                let label = match window["minutes"].as_u64() {
+                    Some(10080) => "7d".to_owned(),
+                    Some(n) if n > 0 && n % 60 == 0 => format!("{}h", n / 60),
+                    Some(n) if n > 0 => format!("{n}m"),
+                    _ => key.to_owned(),
+                };
+                let reset = window["reset"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| if n < 1000000000000 { n * 1000 } else { n })
+                    .filter(|n| *n <= 253402300799999);
+                if !seen.insert((group, label.clone(), used.to_bits(), reset))
+                    || !ids.insert((id, key))
+                {
+                    continue;
+                }
+                let display =
+                    group.map_or_else(|| label.clone(), |name| format!("{name} · {label}"));
+                let mut bucket = json!({"id":format!("{id}-{key}"),"label":display,"usedPercent":used,"remainingPercent":100.0-used,"resetsAt":reset});
+                if let Some(group) = group {
+                    bucket["group"] = json!(group);
+                }
+                buckets.push(bucket);
+            }
         }
         accounts.push(json!({"agent":agent,"available":true,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}));
     }
