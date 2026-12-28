@@ -19,6 +19,7 @@ mod receipts;
 mod scratch;
 mod settings;
 mod steer;
+mod sync;
 mod telegram;
 mod translation;
 mod uploads;
@@ -52,6 +53,7 @@ struct Hub {
     owner: bool,
     inspections: Mutex<HashMap<String, Inspection>>,
     screens: Mutex<HashMap<String, control::Screen>>,
+    subscriptions: Mutex<HashMap<String, bool>>,
     db: Mutex<Connection>,
     generation: uuid::Uuid,
     changes: tokio::sync::watch::Sender<u64>,
@@ -1310,6 +1312,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         && (request.agents.contains(&Agent::Codex) || request.agents.contains(&Agent::Claude));
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
+        db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
@@ -1746,6 +1749,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         [uuid::Uuid::new_v4().to_string()],
     )?;
     let read_scope = db.query_row("SELECT scope FROM read_scope WHERE id=1", [], |r| r.get(0))?;
+    sync::init(&db)?;
     Ok(Arc::new(Hub {
         read_scope,
         namespace: name.to_owned(),
@@ -1757,6 +1761,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
         screens: Mutex::new(HashMap::new()),
+        subscriptions: Mutex::new(HashMap::new()),
         db: Mutex::new(db),
         generation: uuid::Uuid::new_v4(),
         changes: tokio::sync::watch::channel(0).0,
@@ -1936,6 +1941,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/sessions/{id}/queue", post(queue_edit))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/events", get(events))
+        .route("/api/events",get(sync::events))
+        .route("/api/visibility",post(sync::visibility))
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create).layer(axum::extract::DefaultBodyLimit::max((4*uploads::inline_bytes().div_ceil(3)+131072).max(2097152))))
         .route("/api/v1/machines/{name}/project", post(inspect))
