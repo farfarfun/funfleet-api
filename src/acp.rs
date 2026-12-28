@@ -12,27 +12,20 @@ pub(super) struct Approval {
     pub decisions: watch::Receiver<Option<(String, bool, Option<String>)>>,
 }
 
-// shortcut: only accept verified single-choice fields until multi-question mapping is tested.
 struct ChoiceForm<'a> {
-    title: &'a str,
-    choices: &'a [Value],
-    field: &'static str,
-    free_text: Option<&'static str>,
+    field: String,
+    free_text: Option<String>,
+    details: String,
+    values: std::collections::HashMap<&'a str, &'a str>,
 }
 
-fn choice_form(params: &Value) -> Option<ChoiceForm<'_>> {
+fn choice_form(params: &Value) -> Option<Vec<ChoiceForm<'_>>> {
     let schema = &params["requestedSchema"];
     let props = schema["properties"].as_object()?;
-    let (key, other) = if props.contains_key("q0") {
-        ("q0", "q0_custom")
-    } else {
-        ("q1", "q1_other")
-    };
-    let field = props.get(key)?;
     if params.get("mode").is_some_and(|mode| mode != "form")
         || schema["type"] != "object"
-        || field["type"] != "string"
-        || props.keys().any(|k| k != key && k != other)
+        || props.is_empty()
+        || props.len() > 16
         || props
             .values()
             .any(|v| v["isSecret"] == true || v.get("format").is_some() || v["type"] != "string")
@@ -41,69 +34,79 @@ fn choice_form(params: &Value) -> Option<ChoiceForm<'_>> {
     {
         return None;
     }
-    let title = field["title"].as_str()?.trim();
-    let choices = field["oneOf"].as_array()?;
-    let mut labels = std::collections::HashSet::new();
-    let mut values = std::collections::HashSet::new();
-    if title.is_empty() || !(1..=32).contains(&choices.len()) {
-        return None;
-    }
-    for row in choices {
-        let label = row["title"].as_str()?.trim();
-        let value = row["const"].as_str()?;
-        if label.is_empty()
-            || label.len() > 4096
-            || value.is_empty()
-            || value.len() > 256
-            || !labels.insert(label)
-            || !values.insert(value)
-        {
+    let (start, suffix) = if props.contains_key("q0") {
+        (0, "_custom")
+    } else {
+        (1, "_other")
+    };
+    let mut forms = Vec::new();
+    let mut count = 0;
+    for index in start..start + 8 {
+        let field = format!("q{index}");
+        let Some(question) = props.get(&field) else {
+            break;
+        };
+        let title = question["title"].as_str()?.trim();
+        let choices = question["oneOf"].as_array()?;
+        if title.is_empty() || !(1..=32).contains(&choices.len()) {
             return None;
         }
+        let mut values = std::collections::HashMap::new();
+        let mut options = Vec::new();
+        for row in choices {
+            let label = row["title"].as_str()?.trim();
+            let value = row["const"].as_str()?;
+            if label.is_empty()
+                || label.len() > 4096
+                || value.is_empty()
+                || value.len() > 256
+                || values.values().any(|v| *v == value)
+                || values.insert(label, value).is_some()
+            {
+                return None;
+            }
+            options.push(json!({"label":label,"description":row["description"].as_str()}));
+        }
+        let detail = question["description"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
+        let details=json!({"question":detail.unwrap_or(title),"header":detail.map(|_|title),"options":options}).to_string();
+        if details.len() > 16384 {
+            return None;
+        }
+        let other = format!("{field}{suffix}");
+        let free_text = props.contains_key(&other).then_some(other);
+        count += 1 + usize::from(free_text.is_some());
+        forms.push(ChoiceForm {
+            field,
+            free_text,
+            details,
+            values,
+        });
     }
-    Some(ChoiceForm {
-        title,
-        choices,
-        field: key,
-        free_text: props.contains_key(other).then_some(other),
-    })
+    (count == props.len()).then_some(forms)
 }
 
 impl Approval {
     async fn form(&mut self, params: &Value) -> Value {
         let cancel = json!({"action":"cancel"});
-        let Some(ChoiceForm {
-            title,
-            choices,
-            field,
-            free_text,
-        }) = choice_form(params)
-        else {
+        let Some(forms) = choice_form(params) else {
             return cancel;
         };
-        let options = choices
-            .iter()
-            .map(|row| json!({"label":row["title"].as_str().unwrap().trim(),"description":row["description"].as_str()}))
-            .collect::<Vec<_>>();
-        let detail = params["requestedSchema"]["properties"][field]["description"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty());
-        let Some(answer) = self
-            .ask(
-                json!({"question":detail.unwrap_or(title),"header":detail.map(|_|title),"options":options}).to_string(),
-                true,
-            )
-            .await
-        else {
-            return cancel;
-        };
-        if let Some(index) = options.iter().position(|o| o["label"] == answer) {
-            json!({"action":"accept","content":{(field):choices[index]["const"]}})
-        } else if let Some(other) = free_text {
-            json!({"action":"accept","content":{(other):answer}})
-        } else {
-            cancel
+        let mut content = json!({});
+        for form in forms {
+            let Some(answer) = self.ask(form.details, true).await else {
+                return cancel;
+            };
+            if let Some(value) = form.values.get(answer.as_str()) {
+                content[form.field] = json!(value);
+            } else if let Some(other) = form.free_text {
+                content[other] = json!(answer);
+            } else {
+                return cancel;
+            }
         }
+        json!({"action":"accept","content":content})
     }
 
     async fn request(&mut self, params: &Value) -> Value {
@@ -539,6 +542,18 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_questions_are_validated_before_prompting() {
+        let q = json!({"title":"Color","type":"string","oneOf":[{"const":"2","title":"Blue"}]});
+        let mut request = json!({"requestedSchema":{"type":"object","properties":{"q0":q,"q1":q,"q1_custom":{"type":"string"}}}});
+        let forms = choice_form(&request).unwrap();
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[1].values["Blue"], "2");
+        assert_eq!(forms[1].free_text.as_deref(), Some("q1_custom"));
+        request["requestedSchema"]["properties"]["q3"] = q;
+        assert!(choice_form(&request).is_none());
+    }
 
     #[test]
     fn rejects_ambiguous_and_secret_choices() {
