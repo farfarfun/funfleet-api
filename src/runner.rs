@@ -230,7 +230,7 @@ async fn execute(
             cmd.args([
                 "-p",
                 "--tools",
-                "",
+                if control { "AskUserQuestion" } else { "" },
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -247,7 +247,7 @@ async fn execute(
             }
             if control {
                 cmd.args(["--permission-prompt-tool", "stdio"]);
-                return claude_control(cmd, task, progress, approval.tools).await;
+                return claude_control(cmd, task, progress, approval).await;
             }
         }
         _ => unreachable!(),
@@ -656,11 +656,39 @@ fn agent_command(agent: Agent) -> Command {
     cmd
 }
 
+async fn claude_decision(request: &Value, approval: &mut acp::Approval) -> Value {
+    use serde_json::json;
+    let denied = json!({"behavior":"deny","message":"Tool request declined"});
+    if request["subtype"] != "can_use_tool" || request["tool_name"] != "AskUserQuestion" {
+        return denied;
+    }
+    let Some(questions) = request["input"]["questions"]
+        .as_array()
+        .filter(|q| (1..=4).contains(&q.len()))
+    else {
+        return denied;
+    };
+    let mut answers = json!({});
+    for q in questions {
+        let Some(label) = q["question"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return denied;
+        };
+        if q["multiSelect"] == true || q["isSecret"] == true || answers.get(label).is_some() {
+            return denied;
+        }
+        let Some(text) = approval.ask(q.to_string(), true).await else {
+            return denied;
+        };
+        answers[label] = json!(text);
+    }
+    json!({"behavior":"allow","updatedInput":{"questions":questions,"answers":answers}})
+}
+
 async fn claude_control(
     cmd: Command,
     task: Task,
     progress: watch::Sender<String>,
-    tools: tools::Updates,
+    mut approval: acp::Approval,
 ) -> Report {
     use serde_json::json;
     use std::io;
@@ -675,8 +703,14 @@ async fn claude_control(
             let event: Value = serde_json::from_slice(&line)?;
             match event["type"].as_str() {
                 Some("control_request") => {
-                    let denied = json!({"type":"control_response","response":{"subtype":"error","request_id":event["request_id"],"error":"Tool use disabled"}});
-                    io.send(&serde_json::to_vec(&denied)?).await?;
+                    let req = &event["request"];
+                    let answer = if initialized && req["subtype"] == "can_use_tool" {
+                        let decision = claude_decision(req, &mut approval).await;
+                        json!({"type":"control_response","response":{"subtype":"success","request_id":event["request_id"],"response":decision}})
+                    } else {
+                        json!({"type":"control_response","response":{"subtype":"error","request_id":event["request_id"],"error":"Unsupported request"}})
+                    };
+                    io.send(&serde_json::to_vec(&answer)?).await?;
                 }
                 Some("control_response")
                     if event["response"]["request_id"] == "init" && !initialized =>
@@ -688,7 +722,7 @@ async fn claude_control(
                     io.send(task.prompt.trim_end().as_bytes()).await?;
                 }
                 _ if initialized => {
-                    transcript.accept(&line, &tools);
+                    transcript.accept(&line, &approval.tools);
                     if transcript.output.len() > 196608 {
                         return Err(io::Error::other("output limit exceeded"));
                     }
