@@ -11,6 +11,11 @@ pub(super) enum View {
         workspace: String,
         ids: Option<Vec<String>>,
     },
+    Git {
+        workspace: String,
+        worktree: Option<String>,
+        diff: Option<GitDiff>,
+    },
     Status,
     Diff,
     Files,
@@ -33,6 +38,20 @@ pub(super) enum View {
     },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GitDiff {
+    pub staged: bool,
+    pub path: Option<String>,
+}
+
+fn valid_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && !path.contains(['\0', '\n', '\r', '\\', ':'])
+        && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
 impl View {
     pub fn valid(&self) -> bool {
         match self {
@@ -51,7 +70,18 @@ impl View {
                             && v.iter().all(|id| history::local_id(*agent, id))
                     })
             }
-            View::References {
+            View::Git {
+                diff: Some(GitDiff {
+                    path: Some(path), ..
+                }),
+                ..
+            } if !valid_path(path) => false,
+            View::Git {
+                workspace,
+                worktree,
+                ..
+            }
+            | View::References {
                 workspace,
                 worktree,
             }
@@ -64,12 +94,7 @@ impl View {
                     && workspace.len() <= 64
                     && worktree.as_deref().is_none_or(worktree::valid)
             }
-            View::Show { path } => {
-                !path.is_empty()
-                    && path.len() <= 1024
-                    && !path.contains(['\0', '\n', '\r', '\\', ':'])
-                    && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
-            }
+            View::Show { path } => valid_path(path),
             View::Search { query } => {
                 !query.trim().is_empty()
                     && query.len() <= 256
@@ -120,6 +145,7 @@ pub(super) async fn read(
     };
     let alias = match &request.view {
         View::LocalHistory { workspace, .. }
+        | View::Git { workspace, .. }
         | View::References { workspace, .. }
         | View::Suggestions { workspace, .. } => workspace.as_str(),
         _ => "default",
@@ -159,7 +185,11 @@ pub(super) async fn read(
     }
     let checkout;
     let root = match &request.view {
-        View::References {
+        View::Git {
+            worktree: Some(name),
+            ..
+        }
+        | View::References {
             worktree: Some(name),
             ..
         }
@@ -191,6 +221,32 @@ pub(super) async fn read(
         ]);
     match &request.view {
         View::Quotas | View::LocalHistory { .. } => unreachable!(),
+        View::Git { diff: None, .. } => cmd.args([
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ]),
+        View::Git {
+            diff: Some(diff), ..
+        } => {
+            cmd.args([
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+            ]);
+            if diff.staged {
+                cmd.arg("--cached");
+            }
+            if let Some(path) = &diff.path {
+                cmd.args(["--", path])
+            } else {
+                cmd.arg("--numstat")
+            }
+        }
         View::Status => cmd.args(["status", "--short", "--branch", "--ignore-submodules=all"]),
         View::Diff => cmd.args([
             "diff",

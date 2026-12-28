@@ -698,6 +698,51 @@ async fn decide(
     Ok(Json(json!({"id":id})))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitQuery {
+    #[serde(default)]
+    staged: bool,
+    path: Option<String>,
+}
+
+async fn session_git(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+    Query(query): Query<GitQuery>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let (machine,workspace,worktree): (String,String,Option<String>) = hub.lock()?.query_row(
+        "SELECT machine,workspace,worktree FROM sessions WHERE thread=id AND id=?1 AND archived=0",
+        [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional().map_err(|_| INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    if uri.path().ends_with("/git-diff-file") != query.path.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let diff = (!uri.path().ends_with("/git-status")).then_some(project::GitDiff {
+        staged: query.staged,
+        path: query.path,
+    });
+    let Json(data) = inspect(
+        Tenant(hub),
+        h,
+        Path(machine),
+        Json(project::View::Git {
+            workspace,
+            worktree,
+            diff,
+        }),
+    )
+    .await?;
+    Ok(Json(if data.success {
+        json!({"success":true,"stdout":data.output,"exitCode":0})
+    } else {
+        json!({"success":false,"error":data.output})
+    }))
+}
+
 async fn catalog(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -821,7 +866,7 @@ async fn inspect(
     if let project::View::LocalHistory{workspace,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
-    if let project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if let project::View::Git{workspace,worktree,..}|project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
     let (reply, rx) = tokio::sync::oneshot::channel();
@@ -1466,6 +1511,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 .delete(jobs::clear),
         )
         .route("/api/sessions/{id}/skills",get(catalog))
+        .route("/api/sessions/{id}/git-status",get(session_git))
+        .route("/api/sessions/{id}/git-diff-numstat",get(session_git))
+        .route("/api/sessions/{id}/git-diff-file",get(session_git))
         .route("/api/sessions/{id}/slash-commands",get(catalog))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
