@@ -221,6 +221,11 @@ async fn execute(
         };
     }
     if let Some(args) = task.agent.acp() {
+        if task.agent == Agent::Cursor
+            && let Some(model) = task.model.take()
+        {
+            cmd.arg("--model").arg(model);
+        }
         cmd.args(args);
         return acp::execute(cmd, root, task, progress, approval).await;
     }
