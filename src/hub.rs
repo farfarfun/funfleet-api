@@ -285,6 +285,7 @@ async fn snapshot(
         SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'titleLockSource',CASE r.title_locked WHEN 1 THEN 'user' WHEN 2 THEN 'name_once' END,'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
+        'collaborationMode',CASE WHEN r.agent='codex' AND r.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id) AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND codex_plan AND seen>=unixepoch()-15) THEN iif(EXISTS(SELECT 1 FROM codex_plans WHERE thread=r.id),'plan','default') END,
         'permissionMode',CASE WHEN r.agent='opencode' AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND opencode_modes AND seen>=unixepoch()-15) THEN coalesce((SELECT mode FROM opencode_modes WHERE thread=r.id),'default') END,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
@@ -464,6 +465,17 @@ async fn create(
 }
 
 fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
+    if req.agent == Agent::Codex
+        && let Some(thread) = &req.thread
+    {
+        req.plan |= db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM codex_plans WHERE thread=?1)",
+                [thread],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?;
+    }
     if let Some(parent) = &req.parent {
         let link = format!("/sessions/{parent}");
         if req.prompt.trim().is_empty()
@@ -1837,6 +1849,10 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         [uuid::Uuid::new_v4().to_string()],
     )?;
     let read_scope = db.query_row("SELECT scope FROM read_scope WHERE id=1", [], |r| r.get(0))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS codex_plans(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
+        CREATE TEMP TRIGGER plan_wakes AFTER INSERT ON sessions
+        WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM codex_plans WHERE thread=NEW.thread)
+        BEGIN UPDATE sessions SET plan=1 WHERE id=NEW.id; END;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS opencode_modes(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS external_refs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);")?;
     sync::init(&db)?;
@@ -1961,6 +1977,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/external-refs",get(refs::get).put(refs::put))
         .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
         .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
+        .route("/api/sessions/{id}/collaboration-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/fork-preview",post(branch::preview))
         .route("/api/sessions/{id}/fork", post(branch::fork))

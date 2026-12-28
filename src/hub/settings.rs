@@ -210,19 +210,37 @@ pub(super) async fn set_mode(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(id): Path<String>,
+    route: axum::extract::MatchedPath,
     Json(input): Json<Mode>,
 ) -> Reply {
     hub.authorize(&h)?;
     let mut guard = hub.lock()?;
     let db = guard.transaction().map_err(|_| INTERNAL)?;
     let (agent,busy):(String,bool)=db.query_row("SELECT agent,EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='running') FROM sessions WHERE id=?1 AND id=thread AND archived=0",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
-    if agent != "opencode" || !matches!(input.mode.as_str(), "plan" | "default") {
+    let codex = route.as_str().ends_with("/collaboration-mode");
+    if agent != (if codex { "codex" } else { "opencode" })
+        || !matches!(input.mode.as_str(), "plan" | "default")
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if busy || !db.query_row("SELECT EXISTS(SELECT 1 FROM machines m JOIN sessions s ON s.machine=m.name WHERE s.id=?1 AND m.opencode_modes AND m.seen>=unixepoch()-15)",[&id],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+    control::check(&db, &id, None)?;
+    if busy || !db.query_row("SELECT EXISTS(SELECT 1 FROM machines m JOIN sessions s ON s.machine=m.name WHERE s.id=?1 AND m.seen>=unixepoch()-15
+        AND CASE WHEN ?2 THEN m.codex_plan AND s.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1)
+          AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='queued')
+        ELSE m.opencode_modes END)",params![id,codex],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
         return Err(StatusCode::CONFLICT);
     }
-    db.execute("INSERT INTO opencode_modes VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET mode=excluded.mode",params![id,input.mode]).map_err(|_|INTERNAL)?;
+    if codex {
+        if input.mode == "plan" {
+            db.execute("INSERT OR IGNORE INTO codex_plans VALUES(?1)", [&id])
+                .map_err(|_| INTERNAL)?;
+        } else {
+            db.execute("DELETE FROM codex_plans WHERE thread=?1", [&id])
+                .map_err(|_| INTERNAL)?;
+        }
+    } else {
+        db.execute("INSERT INTO opencode_modes VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET mode=excluded.mode",params![id,input.mode]).map_err(|_|INTERNAL)?;
+    }
     db.execute(
         "INSERT INTO broadcast(kind,target) VALUES('session-updated',?1)",
         [&id],
