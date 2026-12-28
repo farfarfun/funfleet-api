@@ -738,6 +738,9 @@ async fn inspect(
         return Err(StatusCode::BAD_REQUEST);
     }
     if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND (CASE WHEN ?2 THEN quotas ELSE project END) AND seen>=unixepoch()-15)",params![name,matches!(view,project::View::Quotas)],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
+    if let project::View::LocalHistory{workspace,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if let project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -1430,8 +1433,12 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create).layer(axum::extract::DefaultBodyLimit::max((4*uploads::inline_bytes().div_ceil(3)+131072).max(2097152))))
         .route("/api/v1/machines/{name}/project", post(inspect))
-        .route("/api/opencode/sessions",get(import::list))
-        .route("/api/opencode/import-sessions",post(import::selected))
+        .route("/api/opencode/sessions",get(import::list).layer(axum::Extension(Agent::Opencode)))
+        .route("/api/opencode/import-sessions",post(import::selected).layer(axum::Extension(Agent::Opencode)))
+        .route("/api/pi/sessions",get(import::list).layer(axum::Extension(Agent::Pi)))
+        .route("/api/pi/import-sessions",post(import::selected).layer(axum::Extension(Agent::Pi)))
+        .route("/api/claude/sessions",get(import::list).layer(axum::Extension(Agent::Claude)))
+        .route("/api/claude/import-sessions",post(import::selected).layer(axum::Extension(Agent::Claude)))
         .route("/api/v1/runner/import", post(import::ingest))
         .route("/api/v1/runner/import-desktop",post(import::ingest))
         .route("/api/v1/runner/import-tools",post(import::ingest))

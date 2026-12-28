@@ -201,38 +201,121 @@ fn inline_images(body: &Value) -> Result<Vec<attachments::File>, Error> {
     Ok(files)
 }
 
-pub(super) async fn local_opencode(
+pub(super) fn local_id(agent: Agent, id: &str) -> bool {
+    match agent {
+        Agent::Opencode => opencode_id(id),
+        Agent::Pi | Agent::Claude => uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id),
+        _ => false,
+    }
+}
+
+fn transcripts(
+    agent: Agent,
+    root: &Path,
+    workspace: &str,
+) -> Result<std::collections::BTreeMap<String, (History, u64)>, Error> {
+    let key = match agent {
+        Agent::Pi => "FUNFLEET_PI_HISTORY",
+        Agent::Claude => "FUNFLEET_CLAUDE_HISTORY",
+        _ => return Err("unsupported transcript source".into()),
+    };
+    let dir = std::path::PathBuf::from(env::var_os(key).ok_or("history disabled")?);
+    if !dir.is_absolute() || dir.is_symlink() {
+        return Err("invalid history directory".into());
+    }
+    let mut found = std::collections::BTreeMap::new();
+    let mut budget = 64 * 1024 * 1024u64;
+    for (index, entry) in dir.read_dir()?.enumerate() {
+        if index >= 1024 {
+            return Err("too many directory entries".into());
+        }
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        budget = budget
+            .checked_sub(meta.len())
+            .ok_or("history directory exceeds 64 MiB")?;
+        let Ok(body) = transcript(
+            agent,
+            root,
+            &path,
+            (workspace != "default").then(|| workspace.to_owned()),
+            false,
+            false,
+        ) else {
+            continue;
+        };
+        if !body.valid() {
+            continue;
+        }
+        let modified = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        if found
+            .insert(body.native.clone(), (body, modified))
+            .is_some()
+        {
+            return Err("duplicate native session".into());
+        }
+    }
+    Ok(found)
+}
+
+pub(super) async fn local_history(
+    agent: Agent,
     root: &Path,
     workspace: &str,
     ids: Option<&[String]>,
 ) -> Result<String, Error> {
-    let path = std::path::PathBuf::from(
-        env::var_os("FUNFLEET_OPENCODE_DB").ok_or("OpenCode history disabled")?,
-    );
-    if !path.is_absolute() || !path.is_file() || path.is_symlink() {
-        return Err("invalid OpenCode database".into());
-    }
+    let mut files = std::collections::BTreeMap::new();
+    let path = if agent == Agent::Opencode {
+        let path = std::path::PathBuf::from(
+            env::var_os("FUNFLEET_OPENCODE_DB").ok_or("OpenCode history disabled")?,
+        );
+        if !path.is_absolute() || !path.is_file() || path.is_symlink() {
+            return Err("invalid OpenCode database".into());
+        }
+        Some(path)
+    } else {
+        files = transcripts(agent, root, workspace)?;
+        if ids.is_none() {
+            let mut rows: Vec<_> = files.into_values().collect();
+            rows.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+            return Ok(serde_json::to_string(&rows.iter().take(100).map(|(body,time)|serde_json::json!({"id":body.native,"title":body.turns[0].prompt.chars().take(80).collect::<String>(),"modifiedAt":time,"cwd":workspace})).collect::<Vec<_>>())?);
+        }
+        None
+    };
+    let key = format!("{}SessionId", agent.name());
     if let Some(ids) = ids {
         let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
         let mut results = Vec::new();
         for id in ids {
             let ingest = async {
-                let body = History {
-                    workspace: (workspace != "default").then(|| workspace.to_owned()),
-                    agent: Agent::Opencode,
-                    native: id.clone(),
-                    turns: opencode(root, &path, id)?,
+                let body = if let Some(path) = &path {
+                    History {
+                        workspace: (workspace != "default").then(|| workspace.to_owned()),
+                        agent: Agent::Opencode,
+                        native: id.clone(),
+                        turns: opencode(root, path, id)?,
+                    }
+                } else {
+                    files.remove(id).ok_or("unknown history")?.0
                 };
                 let reply = submit(body, token.clone(), false, false).await?;
                 Ok::<Value, Error>(serde_json::from_str(&reply)?)
             };
             results.push(match ingest.await{
-                Ok(reply)=>serde_json::json!({"opencodeSessionId":id,"hapiSessionId":reply["sessionId"],"action":reply["status"],"appended":reply["added"]}),
-                Err(_)=>serde_json::json!({"opencodeSessionId":id,"error":{"code":"import_failed","message":"Cannot read or merge this session"}}),
+                Ok(reply)=>serde_json::json!({(key.clone()):id,"hapiSessionId":reply["sessionId"],"action":reply["status"],"appended":reply["added"]}),
+                Err(_)=>serde_json::json!({(key.clone()):id,"error":{"code":"import_failed","message":"Cannot read or merge this session"}}),
             });
         }
         return Ok(serde_json::to_string(&results)?);
     }
+    let path = path.ok_or("missing database")?;
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
@@ -384,6 +467,18 @@ async fn import_at(
         _ => return Err("unsupported transcript".into()),
     };
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
+    let body = transcript(agent, root, path, workspace, images, tools)?;
+    submit(body, token, images, tools).await
+}
+
+fn transcript(
+    agent: Agent,
+    root: &Path,
+    path: &Path,
+    workspace: Option<String>,
+    images: bool,
+    tools: bool,
+) -> Result<History, Error> {
     let root = root.canonicalize()?;
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() || !root.is_dir() {
@@ -493,7 +588,7 @@ async fn import_at(
         native: native.ok_or("missing transcript identity")?.to_string(),
         turns,
     };
-    submit(body, token, images, tools).await
+    Ok(body)
 }
 
 async fn submit(body: History, token: String, images: bool, tools: bool) -> Result<String, Error> {

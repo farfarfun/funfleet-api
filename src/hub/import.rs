@@ -174,14 +174,20 @@ pub(super) struct Selection {
     cwd: Option<String>,
     session_ids: Vec<String>,
 }
-pub(super) async fn list(tenant: Tenant, h: HeaderMap, Query(q): Query<Local>) -> Reply {
+pub(super) async fn list(
+    axum::Extension(agent): axum::Extension<Agent>,
+    tenant: Tenant,
+    h: HeaderMap,
+    Query(q): Query<Local>,
+) -> Reply {
     let workspace = q.cwd.unwrap_or_else(|| "default".into());
     let machine = q.machine_id;
     let Json(data) = inspect(
         Tenant(tenant.0.clone()),
         h,
         Path(machine.clone()),
-        Json(project::View::Opencode {
+        Json(project::View::LocalHistory {
+            agent,
             workspace: workspace.clone(),
             ids: None,
         }),
@@ -195,9 +201,9 @@ pub(super) async fn list(tenant: Tenant, h: HeaderMap, Query(q): Query<Local>) -
     for row in &mut rows {
         let id = row["id"]
             .as_str()
-            .filter(|id| history::opencode_id(id))
+            .filter(|id| history::local_id(agent, id))
             .ok_or(INTERNAL)?;
-        if let Some(thread)=db.query_row("SELECT id FROM sessions WHERE machine=?1 AND workspace=?2 AND agent='opencode' AND id=thread AND native=?3",params![machine,workspace,id],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
+        if let Some(thread)=db.query_row("SELECT id FROM sessions WHERE machine=?1 AND workspace=?2 AND agent=?4 AND id=thread AND native=?3",params![machine,workspace,id,agent.name()],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
             row["hapiSessionId"]=json!(thread);
         }
     }
@@ -205,13 +211,19 @@ pub(super) async fn list(tenant: Tenant, h: HeaderMap, Query(q): Query<Local>) -
         json!({"machineId":machine,"success":true,"sessions":rows}),
     ))
 }
-pub(super) async fn selected(tenant: Tenant, h: HeaderMap, Json(q): Json<Selection>) -> Reply {
+pub(super) async fn selected(
+    axum::Extension(agent): axum::Extension<Agent>,
+    tenant: Tenant,
+    h: HeaderMap,
+    Json(q): Json<Selection>,
+) -> Reply {
     let machine = q.machine_id;
     let Json(data) = inspect(
         tenant,
         h,
         Path(machine.clone()),
-        Json(project::View::Opencode {
+        Json(project::View::LocalHistory {
+            agent,
             workspace: q.cwd.unwrap_or_else(|| "default".into()),
             ids: Some(q.session_ids),
         }),

@@ -6,7 +6,8 @@ use tokio::process::Command;
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
     Quotas,
-    Opencode {
+    LocalHistory {
+        agent: Agent,
         workspace: String,
         ids: Option<Vec<String>>,
     },
@@ -35,11 +36,17 @@ pub(super) enum View {
 impl View {
     pub fn valid(&self) -> bool {
         match self {
-            View::Opencode { workspace, ids } => {
-                !workspace.is_empty()
+            View::LocalHistory {
+                agent,
+                workspace,
+                ids,
+            } => {
+                matches!(agent, Agent::Opencode | Agent::Pi | Agent::Claude)
+                    && !workspace.is_empty()
                     && workspace.len() <= 64
                     && ids.as_ref().is_none_or(|v| {
-                        (1..=8).contains(&v.len()) && v.iter().all(|id| history::opencode_id(id))
+                        (1..=8).contains(&v.len())
+                            && v.iter().all(|id| history::local_id(*agent, id))
                     })
             }
             View::References {
@@ -106,7 +113,7 @@ pub(super) async fn read(
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
-        View::Opencode { workspace, .. }
+        View::LocalHistory { workspace, .. }
         | View::References { workspace, .. }
         | View::Suggestions { workspace, .. } => workspace.as_str(),
         _ => "default",
@@ -122,11 +129,16 @@ pub(super) async fn read(
         }
         return result;
     }
-    if let View::Opencode { workspace, ids } = &request.view {
+    if let View::LocalHistory {
+        agent,
+        workspace,
+        ids,
+    } = &request.view
+    {
         if std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
             && request.view.valid()
-            && agents.contains(&Agent::Opencode)
-            && let Ok(data) = history::local_opencode(root, workspace, ids.as_deref()).await
+            && agents.contains(agent)
+            && let Ok(data) = history::local_history(*agent, root, workspace, ids.as_deref()).await
         {
             result.success = true;
             result.output = data;
@@ -172,7 +184,7 @@ pub(super) async fn read(
             "core.quotePath=false",
         ]);
     match &request.view {
-        View::Quotas | View::Opencode { .. } => unreachable!(),
+        View::Quotas | View::LocalHistory { .. } => unreachable!(),
         View::Status => cmd.args(["status", "--short", "--branch", "--ignore-submodules=all"]),
         View::Diff => cmd.args([
             "diff",
