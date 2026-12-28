@@ -35,15 +35,24 @@ pub(super) async fn register(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(child): Path<String>,
-    Json(req): Json<Request>,
+    body: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
     hub.authorize(&h)?;
+    let invalid = || {
+        Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Invalid body"})),
+        ))
+    };
+    let Ok(Json(req)) = body else {
+        return invalid();
+    };
     if req.kind != "turn_end"
         || req.parent_session_id == child
         || req.task_local_id.is_empty()
         || req.parent_session_id.is_empty()
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return invalid();
     }
     let db = hub.lock()?;
     let task: String = db
@@ -53,8 +62,29 @@ pub(super) async fn register(
             |row| row.get(0),
         )
         .map_err(|_| INTERNAL)?;
-    let receipt = add(&db, &child, &req.parent_session_id, &task)?;
-    Ok((StatusCode::CREATED, Json(json!({"receipt":receipt}))))
+    match add(&db, &child, &req.parent_session_id, &task) {
+        Ok(receipt) => Ok((StatusCode::CREATED, Json(json!({"receipt":receipt})))),
+        Err(StatusCode::NOT_FOUND) => {
+            let parent: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=thread AND id=?1)",
+                    [req.parent_session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| INTERNAL)?;
+            let body = if parent {
+                json!({"code":"task_not_found","error":"No such message in that session"})
+            } else {
+                json!({"code":"parent_not_found","error":"Session not found"})
+            };
+            Ok((StatusCode::NOT_FOUND, Json(body)))
+        }
+        Err(StatusCode::TOO_MANY_REQUESTS) => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"code":"too_many_pending_receipts","error":"Too many pending receipts"})),
+        )),
+        Err(status) => Err(status),
+    }
 }
 
 pub(super) fn add(
@@ -141,7 +171,7 @@ pub(super) fn deliver(
     {
         let mut stmt=tx.prepare("SELECT r.id,t.state,substr(t.output,1,8000),t.id FROM receipts r JOIN receipt_targets x ON x.message=r.message AND x.thread=r.child AND x.accepted JOIN sessions t ON t.id=x.task
             WHERE r.parent=?1 AND t.thread=?2 AND t.state NOT IN ('running','queued')
-            AND r.delivered IS NULL AND r.created>(unixepoch()-604800)*1000 ORDER BY r.rowid").map_err(|_|INTERNAL)?;
+            AND r.delivered IS NULL AND r.created>(unixepoch()-604800)*1000 ORDER BY min(r.rowid) OVER (PARTITION BY t.id),r.rowid").map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![parent, child]).map_err(|_| INTERNAL)?;
         let mut seen = std::collections::HashSet::new();
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
