@@ -6,6 +6,7 @@ use tokio::process::Command;
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
     Quotas,
+    PiModels,
     Paths {
         paths: Vec<String>,
     },
@@ -213,6 +214,18 @@ pub(super) async fn read(
         }
         return result;
     }
+    if matches!(request.view, View::PiModels) {
+        if agents.contains(&Agent::Pi)
+            && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && let Ok(Ok(data)) =
+                tokio::time::timeout(Duration::from_secs(8), pi::models(root)).await
+            && data.len() <= 196608
+        {
+            result.success = true;
+            result.output = data;
+        }
+        return result;
+    }
     if matches!(request.view, View::Quotas) {
         result.output.clear();
         if std::env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1") {
@@ -273,6 +286,7 @@ pub(super) async fn read(
     match &request.view {
         View::Paths { .. }
         | View::ForkSnapshot { .. }
+        | View::PiModels
         | View::Quotas
         | View::LocalHistory { .. } => unreachable!(),
         View::File { path, limit, .. } => {

@@ -316,3 +316,45 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     tx.commit().map_err(|_| INTERNAL)?;
     Ok(Json(json!({"type":"success","sessionId":id})))
 }
+
+pub(super) async fn pi_models(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Reply {
+    hub.authorize(&h)?;
+    let name = {
+        let db = hub.lock()?;
+        let name = if uri.path().starts_with("/api/sessions/") {
+            let (machine, agent): (String, String) = db
+                .query_row(
+                    "SELECT machine,agent FROM sessions WHERE id=?1 AND thread=id AND archived=0",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| INTERNAL)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if agent != "pi" {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            machine
+        } else {
+            id
+        };
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value='pi' AND project AND pi_models AND seen>=unixepoch()-15)",[&name],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+            return Err(StatusCode::CONFLICT);
+        }
+        name
+    };
+    let Json(data) = request_inspection(&hub, name, project::View::PiModels).await?;
+    if !data.success {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let models: Vec<Value> =
+        serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(
+        json!({"success":true,"availableModels":pi::catalog(&models)}),
+    ))
+}

@@ -415,8 +415,8 @@ pub(super) fn valid_model(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
 }
 
-fn valid_agent_model(agent: Agent, model: &str) -> bool {
-    if agent.acp().is_some() && model.contains('/') {
+pub(super) fn valid_agent_model(agent: Agent, model: &str) -> bool {
+    if (agent == Agent::Pi || agent.acp().is_some()) && model.contains('/') {
         model.len() <= 100
             && model
                 .split('/')
@@ -1586,7 +1586,10 @@ async fn inspect(
     Json(view): Json<project::View>,
 ) -> Result<Json<project::ResultData>, StatusCode> {
     hub.authorize(&h)?;
-    if matches!(view, project::View::ForkSnapshot { .. }) {
+    if matches!(
+        view,
+        project::View::ForkSnapshot { .. } | project::View::PiModels
+    ) {
         return Err(StatusCode::FORBIDDEN);
     }
     if matches!(view, project::View::Quotas) && !hub.owner {
@@ -1670,6 +1673,8 @@ async fn poll(
                     request.quotas
                 } else if matches!(item.job.view, project::View::ForkSnapshot { .. }) {
                     request.project && request.pinned_fork
+                } else if matches!(item.job.view, project::View::PiModels) {
+                    request.project && request.pi_models
                 } else if matches!(item.job.view, project::View::Paths { .. }) {
                     request.project && request.project_paths
                 } else {
@@ -1751,7 +1756,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             name,
             agents,
@@ -1760,7 +1765,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -2051,7 +2056,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -2469,6 +2474,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/machines/{id}/spawn",post(machine::spawn))
         .route("/api/machines/{id}/paths/exists",post(machine_paths))
         .route("/api/machines/{id}/list-directory",post(machine_directory))
+        .route("/api/machines/{id}/pi-models",get(machine::pi_models))
+        .route("/api/sessions/{id}/pi-models",get(machine::pi_models))
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))
         .route("/api/sessions/{id}/codex-models",get(machine::codex_models))
         .route("/api/machines/{id}",axum::routing::patch(machine::rename))

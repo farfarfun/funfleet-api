@@ -120,3 +120,78 @@ pub(super) async fn execute(
         resume,
     }
 }
+
+pub(super) async fn models(root: &std::path::Path) -> io::Result<String> {
+    let mut cmd = runner::agent_command(Agent::Pi);
+    cmd.current_dir(root).args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+    ]);
+    let mut io = funfleet_core::Lines::spawn(cmd, 4 * 1024 * 1024)?;
+    io.send(br#"{"type":"get_available_models","id":"models"}"#)
+        .await?;
+    loop {
+        let event: Value = serde_json::from_slice(&io.receive().await?)?;
+        if event["type"] != "response" || event["id"] != "models" {
+            continue;
+        }
+        if event["command"] != "get_available_models" || event["success"] != true {
+            return Err(io::Error::other("Pi model request failed"));
+        }
+        let models = event["data"]["models"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("Invalid Pi catalog"))?;
+        return Ok(serde_json::to_string(&catalog(models))?);
+    }
+}
+
+// Pi model records can include provider endpoints and headers. Forward only picker fields.
+pub(super) fn catalog(models: &[Value]) -> Vec<Value> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let provider = model["provider"].as_str()?;
+            let id = model["modelId"].as_str().or_else(|| model["id"].as_str())?;
+            if !hub::valid_agent_model(Agent::Pi, &format!("{provider}/{id}"))
+                || provider.contains('/')
+            {
+                return None;
+            }
+            let mut row = json!({"provider":provider,"modelId":id});
+            if let Some(reasoning) = model["reasoning"].as_bool() {
+                row["reasoning"] = json!(reasoning);
+            }
+            if let Some(size) = model["contextWindow"]
+                .as_u64()
+                .filter(|v| (1..=1_000_000_000).contains(v))
+            {
+                row["contextWindow"] = json!(size);
+            }
+            Some(row)
+        })
+        .take(512)
+        .collect()
+}
+
+#[test]
+fn catalog_drops_provider_configuration() {
+    let raw = [
+        json!({"id":"sonnet","provider":"anthropic","baseUrl":"private","headers":{"authorization":"private"},"reasoning":true,"contextWindow":123}),
+        json!({"id":"../private","provider":"anthropic"}),
+        json!({"id":"sonnet","provider":"-flag"}),
+    ];
+    let safe = catalog(&raw);
+    assert_eq!(
+        safe,
+        vec![
+            json!({"modelId":"sonnet","provider":"anthropic","reasoning":true,"contextWindow":123})
+        ]
+    );
+    assert_eq!(catalog(&safe), safe);
+}

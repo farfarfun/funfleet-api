@@ -494,6 +494,7 @@ async fn run_slot(
         codex_plan: catalog.is_some(),
         codex_tiers: catalog.is_some(),
         project_paths: cfg!(unix),
+        pi_models: true,
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
         codex_models: catalog

@@ -155,6 +155,8 @@ struct Poll {
     #[serde(default)]
     project_paths: bool,
     #[serde(default)]
+    pi_models: bool,
+    #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,
     version: Option<String>,
