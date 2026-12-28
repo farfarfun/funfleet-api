@@ -148,9 +148,14 @@ impl Questions {
                 .take(32)
                 .map(|label| json!({"label":label}))
                 .collect();
-            let details =
-                json!({"id":native,"isBlocking":false,"question":title,"options":options})
-                    .to_string();
+            let mut info =
+                json!({"id":native,"isBlocking":false,"question":title,"options":options});
+            for field in ["header", "placeholder", "prefill"] {
+                if let Some(value) = row[field].as_str().filter(|v| v.len() <= 4096) {
+                    info[field] = json!(value);
+                }
+            }
+            let details = info.to_string();
             if details.len() <= 16384 {
                 self.pending.push_back(Ask {
                     key: uuid::Uuid::new_v4().to_string(),
