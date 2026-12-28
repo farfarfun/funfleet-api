@@ -2388,6 +2388,14 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/auth", post(auth::exchange))
         .route("/api/pairing",post(auth::pairing))
         .route("/api/bind",post(telegram::bind))
+        .route(
+            "/api/settings/github-credential",
+            get(github::get).put(github::put).delete(github::clear).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/settings/github-credential/recheck",
+            post(github::recheck),
+        )
         .route_layer(axum::middleware::map_response(auth::private_response))
         .nest("/api/work-graph", graph::routes())
         .route("/api/sessions/{id}/jobs", get(jobs::list))
@@ -2440,14 +2448,6 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/messages/{message}/context",get(messages::context))
         .route("/api/sessions/{id}/messages/queued-state",post(messages::queued_state))
         .route("/api/sessions/{id}/messages/{message}",axum::routing::delete(messages::cancel))
-        .route(
-            "/api/settings/github-credential",
-            get(github::get).put(github::put).delete(github::clear),
-        )
-        .route(
-            "/api/settings/github-credential/recheck",
-            post(github::recheck),
-        )
         .route("/api/hub-settings", get(settings::get).put(settings::put))
         .route("/api/sessions/{id}/scratchlist/limits",get(scratch::limits))
         .route("/api/sessions/{id}/scratchlist/upload",post(scratch::upload))

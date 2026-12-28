@@ -8,6 +8,7 @@ use ring::{
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const GITHUB_API: &str = "https://api.github.com";
 const MAX_REV: i64 = 9007199254740991;
 type Status = Result<Response, StatusCode>;
 
@@ -152,7 +153,15 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(input): Json<Val
         }
     }
     let secret = encrypt(&key()?, token)?;
-    check(&hub, token, secret, data.expected_revision, false).await
+    check(
+        &hub,
+        token,
+        secret,
+        data.expected_revision,
+        false,
+        GITHUB_API,
+    )
+    .await
 }
 
 pub(super) async fn recheck(Tenant(hub): Tenant, h: HeaderMap) -> Status {
@@ -194,7 +203,7 @@ pub(super) async fn periodic(hub: Arc<Hub>) {
 
 async fn verify(hub: &Hub, rev: i64, secret: Vec<u8>) -> Status {
     let token = decrypt(&key()?, &mut secret.clone())?;
-    check(hub, &token, secret, rev, true).await
+    check(hub, &token, secret, rev, true, GITHUB_API).await
 }
 
 fn expiration(text: &str) -> Option<String> {
@@ -280,7 +289,14 @@ async fn repositories(response: reqwest::Response) -> Result<(usize, Vec<String>
     ))
 }
 
-async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bool) -> Status {
+async fn check(
+    hub: &Hub,
+    token: &str,
+    secret: Vec<u8>,
+    rev: i64,
+    rechecking: bool,
+    base: &str,
+) -> Status {
     let client = reqwest::Client::builder()
         .user_agent("FunFleet")
         .redirect(reqwest::redirect::Policy::none())
@@ -288,7 +304,7 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
         .build()
         .map_err(|_| INTERNAL)?;
     let user = client
-        .get("https://api.github.com/user")
+        .get(format!("{base}/user"))
         .bearer_auth(token)
         .send()
         .await
@@ -341,7 +357,7 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
                 return Err(StatusCode::BAD_GATEWAY);
             }
             let visible = match client
-                .get("https://api.github.com/user/repos?per_page=100&sort=full_name")
+                .get(format!("{base}/user/repos?per_page=100&sort=full_name"))
                 .bearer_auth(token)
                 .send()
                 .await
@@ -404,6 +420,96 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn check_isolated_account_and_rejected_replacement() {
+        let app = Router::new()
+            .route(
+                "/user",
+                get(|h: HeaderMap| async move {
+                    match h["authorization"].to_str().unwrap() {
+                        "Bearer fixture-valid-1234" => (
+                            [
+                                ("x-oauth-scopes", "repo, read:user"),
+                                (
+                                    "github-authentication-token-expiration",
+                                    "2031-01-02 13:00:00 UTC",
+                                ),
+                            ],
+                            Json(json!({"login":"alice","email":"private"})),
+                        )
+                            .into_response(),
+                        "Bearer fixture-redirect" => {
+                            axum::response::Redirect::temporary("/user/repos").into_response()
+                        }
+                        _ => StatusCode::UNAUTHORIZED.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/user/repos",
+                get(|h: HeaderMap| async move {
+                    assert_eq!(h["authorization"], "Bearer fixture-valid-1234");
+                    Json(json!([{"full_name":"alice/example","description":"private"}]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let hub = open(
+            path.to_str().unwrap(),
+            "default",
+            Namespace {
+                token: "a".repeat(32),
+                runners: HashMap::from([("test".to_owned(), "b".repeat(32))]),
+            },
+        )
+        .unwrap();
+        let key =
+            aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &[1; 32]).unwrap());
+        init(&hub.lock().unwrap()).unwrap();
+        let token = "fixture-valid-1234";
+        let secret = encrypt(&key, token).unwrap();
+        assert_eq!(
+            check(&hub, token, secret.clone(), 0, false, &base)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let before = status(&hub.lock().unwrap()).unwrap();
+        assert_eq!(before["check"]["visibleRepos"], json!(["alice/example"]));
+        assert_eq!(before["confirmedExpiresAt"], "2031-01-02T13:00:00Z");
+        assert_eq!(before["broadScopeWarning"], true);
+        assert!(!before.to_string().contains("private") && !before.to_string().contains(token));
+        for (candidate, code) in [
+            ("fixture-redirect", StatusCode::BAD_GATEWAY),
+            ("fixture-invalid", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                check(
+                    &hub,
+                    candidate,
+                    encrypt(&key, candidate).unwrap(),
+                    1,
+                    false,
+                    &base
+                )
+                .await
+                .unwrap_err(),
+                code
+            );
+        }
+        assert_eq!(status(&hub.lock().unwrap()).unwrap(), before);
+        assert_eq!(
+            claim(&hub.lock().unwrap(), false).unwrap(),
+            Some((1, secret))
+        );
+        drop(hub);
+        std::fs::remove_file(path).unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn repository_sample_and_rate_limit() {
         let rows = (0..25)
