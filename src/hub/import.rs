@@ -1,6 +1,40 @@
 use super::*;
 use crate::history::History;
 
+// Only a successful live resume can establish the link between two Claude session IDs.
+pub(super) fn rotate_claude(
+    db: &Connection,
+    machine: &str,
+    task: &str,
+    next: &str,
+) -> Result<(), StatusCode> {
+    let current:Option<(String,String)>=db.query_row(
+        "SELECT r.id,r.native FROM sessions s JOIN sessions r ON r.id=s.thread
+         WHERE s.id=?1 AND r.agent='claude' AND r.machine=?2 AND r.native IS NOT NULL AND r.native!=?3
+         AND EXISTS(SELECT 1 FROM imported WHERE thread=r.id)",
+        params![task,machine,next],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?;
+    let Some((thread, old)) = current else {
+        return Ok(());
+    };
+    let claimed = db
+        .execute(
+            "INSERT OR IGNORE INTO claude_previous(machine,native,thread)
+        SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND agent='claude'
+        AND id=thread AND id!=?3 AND native IN (?2,?4))
+        AND NOT EXISTS(SELECT 1 FROM claude_previous WHERE machine=?1 AND native=?4)",
+            params![machine, old, thread, next],
+        )
+        .map_err(|_| INTERNAL)?;
+    if claimed == 1 {
+        db.execute(
+            "UPDATE sessions SET native=?2 WHERE id=?1",
+            params![thread, next],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn ingest(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -31,6 +65,17 @@ pub(super) async fn ingest(
     let workspace = history.workspace.as_deref().unwrap_or("default");
     if history.workspace.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15 AND ?2 IN(SELECT value FROM json_each(workspaces)) AND ?3 IN(SELECT value FROM json_each(agents)))",params![machine,workspace,agent],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(conflict)
+    }
+    if history.agent == Agent::Claude
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM claude_previous WHERE machine=?1 AND native=?2)",
+                params![machine, history.native],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+    {
+        return Err(conflict);
     }
     let view_key = match h.get("x-funfleet-new-view") {
         Some(value) if desktop => {
@@ -203,7 +248,8 @@ pub(super) async fn list(
             .as_str()
             .filter(|id| history::local_id(agent, id))
             .ok_or(INTERNAL)?;
-        if let Some(thread)=db.query_row("SELECT id FROM sessions WHERE machine=?1 AND workspace=?2 AND agent=?4 AND id=thread AND native=?3",params![machine,workspace,id,agent.name()],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
+        if let Some(thread)=db.query_row("SELECT id FROM sessions WHERE machine=?1 AND workspace=?2 AND agent=?4 AND id=thread AND
+            (native=?3 OR (?4='claude' AND id IN (SELECT thread FROM claude_previous WHERE machine=?1 AND native=?3)))",params![machine,workspace,id,agent.name()],|r|r.get::<_,String>(0)).optional().map_err(|_|INTERNAL)?{
             row["hapiSessionId"]=json!(thread);
         }
     }

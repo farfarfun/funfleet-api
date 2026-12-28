@@ -311,7 +311,7 @@ pub(super) async fn local_history(
         if ids.is_none() {
             let mut rows: Vec<_> = files.into_values().collect();
             rows.sort_by_key(|(_, time, _)| std::cmp::Reverse(*time));
-            return Ok(serde_json::to_string(&rows.iter().take(100).map(|(body,time,file)|serde_json::json!({"id":body.native,"title":body.turns[0].prompt.chars().take(80).collect::<String>(),"modifiedAt":time,"cwd":workspace,"file":file})).collect::<Vec<_>>())?);
+            return Ok(serde_json::to_string(&rows.iter().take(100).map(|(body,time,file)|serde_json::json!({"id":body.native,"messageCount":body.turns.iter().map(|turn|1+usize::from(!turn.output.is_empty())).sum::<usize>(),"title":body.turns[0].prompt.chars().take(80).collect::<String>(),"modifiedAt":time,"cwd":workspace,"file":file})).collect::<Vec<_>>())?);
         }
         None
     };

@@ -1410,6 +1410,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         if updated == 1
             && let Some(id) = report.resume.filter(|id| !id.is_empty() && id.len() <= 512)
         {
+            if report.success && history::local_id(Agent::Claude, &id) {
+                import::rotate_claude(&tx, name, &report.id, &id)?;
+            }
             tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL AND (agent NOT IN ('codex','claude','pi') OR ?3)",
                 params![id,report.id,uuid::Uuid::parse_str(&id).is_ok()]).map_err(|_|INTERNAL)?;
         }
@@ -1718,6 +1721,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN translate_input INTEGER; ALTER TABLE sessions ADD COLUMN translated TEXT; PRAGMA user_version=27; COMMIT;")?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_views(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT NOT NULL,UNIQUE(machine,native));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS claude_previous(machine TEXT NOT NULL,native TEXT NOT NULL,thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
