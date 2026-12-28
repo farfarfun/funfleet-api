@@ -544,6 +544,18 @@ async fn decide(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut db = hub.lock()?;
+    if let Some(ticket) = control::lease(&h)? {
+        let thread: String = db
+            .query_row(
+                "SELECT thread FROM sessions WHERE id=?1 AND state='running'",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| INTERNAL)?
+            .ok_or(StatusCode::CONFLICT)?;
+        control::check(&db, &thread, Some(ticket))?;
+    }
     if db
         .execute(
             "UPDATE approvals SET allow=?3,answer=?4 WHERE task=?1 AND key=?2 AND allow IS NULL AND (?3=0 OR question=(?4 IS NOT NULL))",

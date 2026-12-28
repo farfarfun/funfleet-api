@@ -175,11 +175,25 @@ impl Console {
     }
 
     async fn lookup(&self, id: &str) -> Result<Value, Error> {
+        self.view(id, false).await
+    }
+    async fn view(&self, id: &str, terminal: bool) -> Result<Value, Error> {
         let data = self.fleet(&[("thread", id), ("exact", id)]).await?;
         if data["sessions"][0]["thread"] != id {
             return Err("session not found".into());
         }
-        Ok(json!({"session":data["sessions"][0],"messages":data["messages"]}))
+        let mut view = json!({"session":data["sessions"][0],"messages":data["messages"]});
+        if terminal {
+            view["approval"] = data["approvals"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|a| a["thread"] == id && a["afterTurn"] != 1)
+                })
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        Ok(view)
     }
 
     pub async fn inspect(&self, id: &str) -> Result<String, Error> {
@@ -668,10 +682,18 @@ impl Console {
             });
             let mut heartbeat=tokio::time::interval(std::time::Duration::from_secs(8));
             let mut interval=tokio::time::interval(std::time::Duration::from_secs(2));
-            let mut view=self.lookup(id).await?;
+            let mut view=self.view(id,true).await?;
             let mut last=Value::Null;
+            let mut pending=Value::Null;
             eprintln!("Terminal connected. /exit returns control to the Hub.");
             loop {
+                if view["approval"]!=pending{
+                    pending=view["approval"].clone();
+                    if !pending.is_null(){
+                        println!("{}",json!({"approval":pending}));
+                        eprintln!("Use /allow KEY, /deny KEY or /answer KEY TEXT for this request.");
+                    }
+                }
                 if view["messages"][0]!=last{
                     last=view["messages"][0].clone();
                     println!("{}",json!({"state":last["state"],"output":last["output"]}));
@@ -679,13 +701,31 @@ impl Console {
                 tokio::select!{
                     _=tokio::signal::ctrl_c()=>break,
                     _=heartbeat.tick()=>{claim().header("x-funfleet-control",ticket).send().await?.error_for_status()?;}
-                    _=interval.tick()=>{view=self.lookup(id).await?;
+                    _=interval.tick()=>{view=self.view(id,true).await?;
                         if view["session"]["agentState"]["controlledByUser"]!=true{break;}
                     }
                     line=rx.recv()=>{
                         let Some(line)=line else{break};
                         if line.trim()=="/exit"{break;}
                         if line.trim().is_empty(){continue;}
+                        let mut parts=line.trim().splitn(3,' ');
+                        let action=parts.next().unwrap_or_default();
+                        if matches!(action,"/allow"|"/deny"|"/answer"){
+                            let key=parts.next().unwrap_or_default();
+                            let answer=parts.next();
+                            if pending["key"]!=key || (action=="/answer")!=answer.is_some() || (action!="/deny" && (pending["question"]==1)!=(action=="/answer")){
+                                eprintln!("Decision does not match the pending request.");
+                                continue;
+                            }
+                            let task=uuid::Uuid::parse_str(pending["task"].as_str().ok_or("invalid task")?)?;
+                            let response=self.client.post(self.base.join(&format!("/api/v1/sessions/{task}/decision"))?).bearer_auth(&self.token)
+                                .header("x-funfleet-control",ticket)
+                                .json(&json!({"key":key,"allow":action!="/deny","answer":answer}))
+                                .send().await?;
+                            if !response.status().is_success(){eprintln!("Decision rejected ({})",response.status());}
+                            view=self.view(id,true).await?;
+                            continue;
+                        }
                         let session=&view["session"];
                         let turn=&view["messages"][0];
                         self.client.post(self.base.join("/api/v1/sessions")?).bearer_auth(&self.token)
@@ -694,7 +734,7 @@ impl Console {
                                 "workspace":session["workspace"],"agent":session["agent"],"prompt":line,
                                 "model":turn["model"],"effort":turn["effort"]}))
                             .send().await?.error_for_status()?;
-                        view=self.lookup(id).await?;
+                        view=self.view(id,true).await?;
                     }
                 }
             }
