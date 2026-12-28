@@ -471,18 +471,22 @@ async fn fork_native(
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort,tools,archived,usage,started,ended,created)
+        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort,tools,archived,usage,started,ended,created,codex_total)
           SELECT ?1,?2,machine,workspace,agent,prompt,output,'done',?3,?4,model,effort,tools,?6 AND id=thread,
             CASE WHEN ?6 AND rowid>=?7 THEN usage END, CASE WHEN ?6 AND rowid>=?7 THEN started END,
-            CASE WHEN ?6 AND rowid>=?7 THEN ended END, CASE WHEN ?6 THEN created ELSE unixepoch() END
+            CASE WHEN ?6 AND rowid>=?7 THEN ended END, CASE WHEN ?6 THEN created ELSE unixepoch() END, CASE WHEN ?6 THEN codex_total END
             FROM sessions WHERE id=?5",
           params![key,thread,root.then_some(if rewind {native}else{&child}),root.then(||json!({"source":source,"nativeFork":true}).to_string()),id.as_str().ok_or(INTERNAL)?,rewind,cut]).map_err(|_|INTERNAL)?;
         tx.execute(
-            "INSERT INTO codex_turns(task,turn) SELECT ?1,turn FROM codex_turns WHERE task=?2",
+            "INSERT INTO codex_turns(task,turn,total) SELECT ?1,turn,total FROM codex_turns WHERE task=?2",
             params![key, id.as_str().ok_or(INTERNAL)?],
         )
         .map_err(|_| INTERNAL)?;
     }
+    // Copied turns are not billable again. Resume subtraction at the retained native boundary.
+    tx.execute("UPDATE sessions SET codex_total=(SELECT c.total FROM sessions s JOIN codex_turns c ON c.task=s.id
+        WHERE s.thread=?1 AND s.rowid<?2 ORDER BY s.rowid DESC LIMIT 1) WHERE id=?3",
+        params![source,cut,if rewind {&source} else {&thread}]).map_err(|_|INTERNAL)?;
     if rewind {
         // Preserve the original native history in the archive. Keep local-id receipts to block duplicate sends.
         tx.execute("UPDATE sessions SET native=?2,manual=0,read_rev=head,read_version=read_version+1 WHERE id=?1",params![source,child]).map_err(|_|INTERNAL)?;

@@ -1405,7 +1405,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             if let Some(turn) = report.codex_turn.as_deref().filter(|turn| {
                 !turn.is_empty() && turn.len() <= 256 && !turn.chars().any(char::is_control)
             }) {
-                tx.execute("INSERT INTO codex_turns SELECT id,?2 FROM sessions WHERE id=?1 AND agent='codex'",params![report.id,turn]).map_err(|_|INTERNAL)?;
+                tx.execute("INSERT INTO codex_turns(task,turn,total) SELECT id,?2,usage FROM sessions WHERE id=?1 AND agent='codex'",params![report.id,turn]).map_err(|_|INTERNAL)?;
             }
             if !report.resolved_questions.is_empty()
                 && report.resolved_questions.len() <= 128
@@ -1823,6 +1823,12 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_views(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT NOT NULL,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS claude_previous(machine TEXT NOT NULL,native TEXT NOT NULL,thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_turns(task TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,turn TEXT NOT NULL);")?;
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 28 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE codex_turns ADD COLUMN total TEXT;
+            UPDATE codex_turns SET total=(SELECT r.codex_total FROM sessions t JOIN sessions r ON r.id=t.thread
+                WHERE t.id=codex_turns.task AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=t.thread AND rowid>t.rowid));
+            PRAGMA user_version=29; COMMIT;")?;
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_continuations(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
