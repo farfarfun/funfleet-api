@@ -42,6 +42,10 @@ pub(super) async fn dissolve(
     )
     .map_err(|_| INTERNAL)?;
     tx.commit().map_err(|_| INTERNAL)?;
+    let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
+    for session in expected["sessions"].as_array().ok_or(INTERNAL)? {
+        frames.remove(session["id"].as_str().ok_or(INTERNAL)?);
+    }
     hub.notify();
     Ok(Json(json!({"id":id})))
 }

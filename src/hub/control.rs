@@ -34,6 +34,13 @@ pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<
        SELECT id,?1,unixepoch()+30 FROM sessions WHERE thread=id AND id=?2 AND archived=0 AND machine=?3 AND (native IS NOT NULL OR state='running')",
         params![id,thread,runner]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
     if existing.is_none() {
+        let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
+        if frames
+            .get(&thread)
+            .is_some_and(|frame| frame.challenge.is_some())
+        {
+            frames.remove(&thread);
+        }
         hub.notify();
     }
     Ok(Json(json!({"control":id})))
@@ -95,6 +102,9 @@ pub(super) async fn publish(
     let allowed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND machine=?2 AND archived=0)",params![thread,runner],|r|r.get(0)).map_err(|_|INTERNAL)?;
     if !allowed {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if frame.interactive && frame.text.is_some() {
+        check(&db, &thread, None)?;
     }
     let size = if let Some(raw) = h.get("x-funfleet-size") {
         let (cols, rows) = raw

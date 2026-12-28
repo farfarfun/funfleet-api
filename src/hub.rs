@@ -804,6 +804,7 @@ async fn archive(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> R
         return Ok(Json(json!({"ok":true,"alreadyArchived":true})));
     }
     update_session(
+        &hub,
         &db,
         &id,
         Edit {
@@ -918,18 +919,21 @@ async fn edit(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    update_session(&db, &id, edit)?;
+    update_session(&hub, &db, &id, edit)?;
     hub.notify();
     Ok(Json(json!({"id":id})))
 }
 
-fn update_session(db: &Connection, id: &str, edit: Edit) -> Result<(), StatusCode> {
+fn update_session(hub: &Hub, db: &Connection, id: &str, edit: Edit) -> Result<(), StatusCode> {
     if edit.archived.is_some() {
         control::check(db, id, None)?;
     }
     if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived),title_locked=coalesce(?5,title_locked),translate_input=coalesce(?6,translate_input)
         WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
         params![id,edit.title,edit.pinned,edit.archived,edit.title_locked,edit.translate_input]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
+    if edit.archived == Some(true) {
+        hub.screens.lock().map_err(|_| INTERNAL)?.remove(id);
+    }
     if let Some(unread) = edit.unread {
         db.execute(
             "UPDATE sessions SET manual=?2,read_rev=iif(?2,read_rev,head),read_version=read_version+1 WHERE id=?1",
