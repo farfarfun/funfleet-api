@@ -371,7 +371,7 @@ async fn run_slot(
 }
 
 impl Usage {
-    fn parse(value: &Value, agent: Agent) -> Option<Self> {
+    pub(super) fn parse(value: &Value, agent: Agent) -> Option<Self> {
         let (input, output, read, write) = match agent {
             Agent::Codex => (
                 "input_tokens",
