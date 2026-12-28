@@ -190,7 +190,7 @@ fn next_session(
     db.query_row("WITH latest AS (SELECT thread,max(rowid) AS last,max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread),
         ordered AS (
           SELECT r.id,(r.manual OR r.head>r.read_rev) unread,
-            row_number() OVER (ORDER BY (r.archived=0 AND ?3>0 AND ((?3=2 AND latest.active) OR EXISTS(
+            row_number() OVER (ORDER BY (r.pinned=2) DESC,(r.archived=0 AND ?3>0 AND ((?3=2 AND latest.active) OR EXISTS(
                 SELECT 1 FROM session_jobs WHERE thread=r.id AND body->>'status'='running'))) DESC,
                 r.pinned DESC,latest.last DESC) position,
             row_number() OVER (ORDER BY latest.last DESC) recent
@@ -262,14 +262,14 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
         SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
-        'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
+        'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
         WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2))
           OR instr(lower(r.manual_summary),lower(?2)) OR instr(lower(r.native),lower(?2)) OR instr(lower(r.workspace),lower(?2))
           OR instr(lower((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1)),lower(?2)) OR EXISTS(
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
-        ORDER BY (r.archived=0 AND ?8>0 AND ((?8=2 AND latest.active) OR EXISTS(
+        ORDER BY (r.pinned=2) DESC,(r.archived=0 AND ?8>0 AND ((?8=2 AND latest.active) OR EXISTS(
           SELECT 1 FROM session_jobs WHERE thread=r.id AND body->>'status'='running'))) DESC,
           r.pinned DESC,latest.last DESC LIMIT ?9 OFFSET ?3",
         params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact,progress,limit])?;
@@ -521,6 +521,34 @@ struct Rename {
 struct SummaryPatch {
     text: String,
     title_locked: Option<bool>,
+}
+
+async fn pin_session(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let mode = match body["mode"].as_str() {
+        Some("none") => 0,
+        Some("project") => 1,
+        Some("global") => 2,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    if hub
+        .lock()?
+        .execute(
+            "UPDATE sessions SET pinned=?2 WHERE id=?1 AND thread=id",
+            params![id, mode],
+        )
+        .map_err(|_| INTERNAL)?
+        == 0
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn patch_summary(
@@ -1811,6 +1839,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/content-search", get(messages::search_get).post(messages::search_post).layer(axum::extract::DefaultBodyLimit::max(260*1024)))
         .route("/api/sessions/{id}/content-search",get(messages::search_thread))
         .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
+        .route("/api/sessions/{id}/pin",axum::routing::put(pin_session))
         .route("/api/sessions/{id}/summary",axum::routing::patch(patch_summary))
         .route("/api/sessions/{id}", get(messages::detail).patch(patch_title))
         .route("/api/sessions/{id}/export", get(messages::export))
