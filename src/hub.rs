@@ -10,6 +10,7 @@ mod groups;
 mod import;
 mod jobs;
 mod machine;
+mod messages;
 mod passkeys;
 mod peer;
 mod read;
@@ -233,7 +234,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'sentFrom',iif(id GLOB 'job-wake:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'localId',(SELECT local FROM message_keys WHERE delivery=sessions.id),'sentFrom',iif(id GLOB 'job-wake:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let receipt = if f.before.is_none()
@@ -1045,6 +1046,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN deny_tools INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=19; COMMIT;")?;
     }
     db.execute_batch("CREATE TEMP TABLE pairing(id INTEGER PRIMARY KEY,digest BLOB NOT NULL,expires INTEGER NOT NULL);")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS message_keys(thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,local TEXT NOT NULL,delivery TEXT UNIQUE NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(thread,local));")?;
     devices::init(&db)?;
     graph::init(&db)?;
     receipts::init(&db)?;
@@ -1053,6 +1055,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS title_settings(id INTEGER PRIMARY KEY, policy TEXT NOT NULL);
@@ -1178,6 +1181,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             post(devices::register).delete(devices::unregister),
         )
         .route("/api/bind", post(telegram::bind))
+        .route("/api/sessions/{id}/messages",post(messages::send))
         .route("/api/auth", post(auth::exchange))
         .route("/api/pairing",post(auth::pairing))
         .route(

@@ -6,6 +6,7 @@ use axum::extract::State;
 pub(super) struct Patch {
     peer_spawn_defaults: Option<Defaults>,
     agent_title_policy: Option<String>,
+    follow_up_default: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +24,10 @@ pub(super) fn policy(db: &Connection) -> Result<String, StatusCode> {
     .map_err(|_| INTERNAL)
 }
 
+pub(super) fn follow_up(db: &Connection) -> Result<String, StatusCode> {
+    db.query_row("SELECT mode FROM follow_up WHERE id=1", [], |r| r.get(0))
+        .map_err(|_| INTERNAL)
+}
 fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
     let raw: String = db
         .query_row("SELECT defaults FROM hub_settings WHERE id=1", [], |r| {
@@ -33,7 +38,7 @@ fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
     Ok(
         json!({"sessionSummaryContract":false,"sessionSummaryInChat":false,
         "autoBridgeTransientModelErrors":false,"translateInputByDefault":false,
-        "followUpDefault":"queue","agentTitlePolicy":policy(db)?,
+        "followUpDefault":follow_up(db)?,"agentTitlePolicy":policy(db)?,
         "peerSpawnDefaults":defaults,"canEdit":owner}),
     )
 }
@@ -58,7 +63,12 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
         .agent_title_policy
         .as_deref()
         .is_some_and(|p| !matches!(p, "allow_rename" | "name_once"))
+        || patch
+            .follow_up_default
+            .as_deref()
+            .is_some_and(|m| !matches!(m, "queue" | "steer"))
         || (patch.agent_title_policy.is_none()
+            && patch.follow_up_default.is_none()
             && patch
                 .peer_spawn_defaults
                 .as_ref()
@@ -70,6 +80,10 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     if let Some(policy) = patch.agent_title_policy {
         tx.execute("UPDATE title_settings SET policy=?1 WHERE id=1", [policy])
+            .map_err(|_| INTERNAL)?;
+    }
+    if let Some(mode) = patch.follow_up_default {
+        tx.execute("UPDATE follow_up SET mode=?1 WHERE id=1", [mode])
             .map_err(|_| INTERNAL)?;
     }
     let mut result = settings(&tx, true)?;
