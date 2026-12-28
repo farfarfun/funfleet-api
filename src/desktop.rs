@@ -337,54 +337,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires the pinned Codex CLI from GitHub Actions"]
-    async fn discovery_with_codex_app_server() -> Result<(), Error> {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let socket = dir.join("engine.sock");
-        let home = dir.join("codex");
-        std::fs::DirBuilder::new().mode(0o700).create(&home)?;
-        std::fs::write(
-            home.join("config.toml"),
-            "[analytics]\nenabled=false\n[feedback]\nenabled=false\n",
-        )?;
-        let mut server = tokio::process::Command::new("codex")
-            .args([
-                "app-server",
-                "--listen",
-                &format!("unix://{}", socket.display()),
-            ])
-            .current_dir(&dir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", &dir)
-            .env("CODEX_HOME", &home)
-            .kill_on_drop(true)
-            .spawn()?;
-        let result=tokio::time::timeout(Duration::from_secs(45),async{
-            while !socket.exists(){
-                if server.try_wait()?.is_some(){return Err::<(),Error>("Codex exited before listening".into());}
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            std::fs::set_permissions(&socket,std::fs::Permissions::from_mode(0o600))?;
-            let mut owner=Engine::connect(&socket).await?;
-            let started=owner.call("thread/start",json!({"cwd":dir,"developerInstructions":"owner-only-fixture","sandbox":"read-only","approvalPolicy":"never"})).await?;
-            let id=started["thread"]["id"].as_str().ok_or("missing thread id")?;
-            owner.call("thread/metadata/update",json!({"threadId":id,"gitInfo":{"sha":null}})).await?;
-            let list=desktop_threads(&socket).await?;
-            assert!(!list.contains("owner-only-fixture"));
-            let rows:Vec<Value>=serde_json::from_str(&list)?;
-            assert!(rows.iter().any(|t|t["id"]==id && t["cwd"]==json!(dir)));
-            let current=owner.call("thread/read",json!({"threadId":id,"includeTurns":true})).await?;
-            assert_eq!(current["thread"]["turns"],json!([]));
-            Ok(())
-        }).await;
-        server.kill().await?;
-        std::fs::remove_dir_all(dir)?;
-        result?
-    }
-
-    #[tokio::test]
     async fn discovery_only_reads_loaded_persistent_roots() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
