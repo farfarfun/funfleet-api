@@ -21,6 +21,8 @@ struct Claims {
 pub(super) struct Login {
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
+    #[serde(rename = "passkeySession")]
+    passkey_session: Option<String>,
     #[serde(rename = "initData")]
     init_data: Option<String>,
     #[serde(rename = "cloudflareAccess")]
@@ -36,6 +38,12 @@ pub(super) async fn exchange(
     h: HeaderMap,
     Json(login): Json<Login>,
 ) -> LoginResult {
+    if let Some(session) = login.passkey_session {
+        if login.access_token.is_some() || login.cloudflare.is_some() || login.init_data.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return passkeys::refresh(&registry, &h, &session);
+    }
     if let Some(raw) = login.init_data {
         if login.access_token.is_some() || login.cloudflare.is_some() {
             return Err(StatusCode::BAD_REQUEST);
@@ -57,6 +65,10 @@ pub(super) async fn exchange(
 }
 
 pub(super) fn issue(hub: &Hub, user: Value) -> LoginResult {
+    issue_session(hub, user, None)
+}
+
+pub(super) fn issue_session(hub: &Hub, user: Value, session: Option<&str>) -> LoginResult {
     use axum::response::IntoResponse;
     let iat = now().ok_or(INTERNAL)?;
     let claims = Claims {
@@ -68,11 +80,11 @@ pub(super) fn issue(hub: &Hub, user: Value) -> LoginResult {
     let payload = B64.encode(serde_json::to_vec(&claims).map_err(|_| INTERNAL)?);
     let input = format!("{HEADER}.{payload}");
     let signature = B64.encode(hmac::sign(&hub.signer, input.as_bytes()).as_ref());
-    Ok((
-        [("cache-control", "no-store")],
-        Json(json!({"token":format!("{input}.{signature}"),"user":user})),
-    )
-        .into_response())
+    let mut reply = json!({"token":format!("{input}.{signature}"),"user":user});
+    if let Some(value) = session {
+        reply["passkeySession"] = json!(value);
+    }
+    Ok(([("cache-control", "no-store")], Json(reply)).into_response())
 }
 
 fn claims(token: &str) -> Option<Claims> {

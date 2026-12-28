@@ -35,7 +35,10 @@ pub(super) fn init(db: &Connection, raw: &str) -> Result<Arc<Service>, Error> {
         .build()?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS passkeys(
       id TEXT PRIMARY KEY,namespace TEXT NOT NULL,rp TEXT NOT NULL,fingerprint TEXT NOT NULL,
-      name TEXT NOT NULL,credential TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()*1000),used INTEGER);")?;
+      name TEXT NOT NULL,credential TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()*1000),used INTEGER);
+      CREATE TABLE IF NOT EXISTS passkey_sessions(digest BLOB PRIMARY KEY, credential TEXT NOT NULL REFERENCES passkeys(id) ON DELETE CASCADE,
+          origin TEXT NOT NULL, expires INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS passkey_session_expiry ON passkey_sessions(expires);")?;
     Ok(Arc::new(Service {
         web,
         origin: raw.to_owned(),
@@ -232,7 +235,68 @@ pub(super) async fn finish(
         params![serde_json::to_string(&pass).map_err(|_| INTERNAL)?, id],
     )
     .map_err(|_| INTERNAL)?;
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| INTERNAL)?;
+    let session = B64.encode(bytes);
+    db.execute(
+        "DELETE FROM passkey_sessions WHERE expires<=unixepoch()",
+        [],
+    )
+    .map_err(|_| INTERNAL)?;
+    db.execute("INSERT INTO passkey_sessions(digest,credential,origin,expires) VALUES(?1,?2,?3,unixepoch()+2592000)",params![digest(&session)?,id,s.origin]).map_err(|_|INTERNAL)?;
+    auth::issue_session(hub, json!({"id":1,"firstName":"Web User"}), Some(&session))
+}
+
+fn digest(session: &str) -> Result<Vec<u8>, StatusCode> {
+    if session.len() != 43 || B64.decode(session).is_err() {
+        return Err(DENIED);
+    }
+    Ok(
+        ring::digest::digest(&ring::digest::SHA256, session.as_bytes())
+            .as_ref()
+            .to_vec(),
+    )
+}
+
+pub(super) fn refresh(registry: &Registry, h: &HeaderMap, session: &str) -> auth::LoginResult {
+    let origin = env::var("FUNFLEET_PASSKEY_ORIGIN").map_err(|_| DENIED)?;
+    if h.get("origin").and_then(|v| v.to_str().ok()) != Some(origin.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let db = owner(registry)?.lock()?;
+    let (ns,fp):(String,String)=db.query_row("SELECT p.namespace,p.fingerprint FROM passkey_sessions s JOIN passkeys p ON s.credential=p.id
+        WHERE s.digest=?1 AND s.origin=?2 AND s.expires>unixepoch()",params![digest(session)?,origin],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(DENIED)?;
+    let hub = registry
+        .values()
+        .find(|h| h.namespace == ns && fingerprint(h) == fp)
+        .ok_or(DENIED)?;
     auth::issue(hub, json!({"id":1,"firstName":"Web User"}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Logout {
+    passkey_session: String,
+}
+
+pub(super) async fn logout(
+    State(registry): State<Registry>,
+    Extension(s): Extension<Arc<Service>>,
+    h: HeaderMap,
+    Json(body): Json<Logout>,
+) -> Reply {
+    s.check(&h)?;
+    owner(&registry)?
+        .lock()?
+        .execute(
+            "DELETE FROM passkey_sessions WHERE digest=?1 AND origin=?2",
+            params![digest(&body.passkey_session)?, s.origin],
+        )
+        .map_err(|_| INTERNAL)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 pub(super) async fn list(

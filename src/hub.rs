@@ -1094,6 +1094,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             .route("/api/passkey/local/register/finish", post(passkeys::save))
             .route("/api/passkey/local/login/start", post(passkeys::start))
             .route("/api/passkey/local/login/finish", post(passkeys::finish))
+            .route("/api/passkey/local/logout", post(passkeys::logout))
             .layer(axum::Extension(service));
     }
     let owner_hub = hubs[0].clone();
