@@ -12,17 +12,27 @@ pub(super) struct Approval {
     pub decisions: watch::Receiver<Option<(String, bool, Option<String>)>>,
 }
 
-// shortcut: support Antigravity's single-choice form only until other schemas are verified.
-fn choice_form(params: &Value) -> Option<(&str, &Vec<Value>, bool)> {
+// shortcut: only accept verified single-choice fields until multi-question mapping is tested.
+struct ChoiceForm<'a> {
+    title: &'a str,
+    choices: &'a [Value],
+    field: &'static str,
+    free_text: Option<&'static str>,
+}
+
+fn choice_form(params: &Value) -> Option<ChoiceForm<'_>> {
     let schema = &params["requestedSchema"];
     let props = schema["properties"].as_object()?;
-    let field = props.get("q1")?;
-    if params["mode"] != "form"
+    let (key, other) = if props.contains_key("q0") {
+        ("q0", "q0_custom")
+    } else {
+        ("q1", "q1_other")
+    };
+    let field = props.get(key)?;
+    if params.get("mode").is_some_and(|mode| mode != "form")
         || schema["type"] != "object"
         || field["type"] != "string"
-        || props
-            .keys()
-            .any(|k| !matches!(k.as_str(), "q1" | "q1_other"))
+        || props.keys().any(|k| k != key && k != other)
         || props
             .values()
             .any(|v| v["isSecret"] == true || v.get("format").is_some() || v["type"] != "string")
@@ -51,22 +61,36 @@ fn choice_form(params: &Value) -> Option<(&str, &Vec<Value>, bool)> {
             return None;
         }
     }
-    Some((title, choices, props.contains_key("q1_other")))
+    Some(ChoiceForm {
+        title,
+        choices,
+        field: key,
+        free_text: props.contains_key(other).then_some(other),
+    })
 }
 
 impl Approval {
     async fn form(&mut self, params: &Value) -> Value {
         let cancel = json!({"action":"cancel"});
-        let Some((title, choices, other)) = choice_form(params) else {
+        let Some(ChoiceForm {
+            title,
+            choices,
+            field,
+            free_text,
+        }) = choice_form(params)
+        else {
             return cancel;
         };
         let options = choices
             .iter()
-            .map(|row| json!({"label":row["title"].as_str().unwrap().trim()}))
+            .map(|row| json!({"label":row["title"].as_str().unwrap().trim(),"description":row["description"].as_str()}))
             .collect::<Vec<_>>();
+        let detail = params["requestedSchema"]["properties"][field]["description"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
         let Some(answer) = self
             .ask(
-                json!({"question":title,"options":options}).to_string(),
+                json!({"question":detail.unwrap_or(title),"header":detail.map(|_|title),"options":options}).to_string(),
                 true,
             )
             .await
@@ -74,9 +98,9 @@ impl Approval {
             return cancel;
         };
         if let Some(index) = options.iter().position(|o| o["label"] == answer) {
-            json!({"action":"accept","content":{"q1":choices[index]["const"]}})
-        } else if other {
-            json!({"action":"accept","content":{"q1_other":answer}})
+            json!({"action":"accept","content":{(field):choices[index]["const"]}})
+        } else if let Some(other) = free_text {
+            json!({"action":"accept","content":{(other):answer}})
         } else {
             cancel
         }
@@ -469,7 +493,7 @@ pub(super) async fn execute(
 ) -> Report {
     let result = tokio::time::timeout(Duration::from_secs(300), async {
         let mut session = Session {
-            forms: task.agent == Agent::Antigravity,
+            forms: matches!(task.agent, Agent::Antigravity | Agent::Opencode),
             io: Lines::spawn(cmd, 1048576)?,
             clock: tools::GenerationClock::start(),
             usage: Some(Usage::default()),
