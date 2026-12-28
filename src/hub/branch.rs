@@ -55,6 +55,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             .is_some_and(|s| !isolated || !worktree::valid(s) || s.len() > 48)
         || req.instruction.trim().is_empty()
         || req.instruction.len() > 16384
+        || req.instruction.chars().count() > 16000
     {
         return Err(bad.into());
     }
@@ -124,7 +125,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             .optional()
             .map_err(|_| INTERNAL)?
             .ok_or(bad)?;
-        if req.boundary.as_deref() == Some("before") {
+        if req.boundary.as_deref() != Some("after") {
             seq
         } else {
             next.unwrap_or(i64::MAX)
@@ -132,6 +133,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     } else {
         i64::MAX
     };
+    let mut count = 0usize;
     let mut prompt = String::from("Previous conversation for reference (JSON lines):\n");
     {
         // Tool summaries have no per-steer timestamp. Only include them with the final reply.
@@ -145,10 +147,8 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
                 return Err(conflict("Reference contains attachments"));
             }
             let text: String = row.get(1).map_err(|_| INTERNAL)?;
-            if text.contains("data:image/") {
-                return Err(conflict("Reference contains an inline image"));
-            }
             let message: String = row.get(0).map_err(|_| INTERNAL)?;
+            count += 1 + usize::from(!text.is_empty());
             let mut turn = json!({"user":message,"assistant":text});
             let tools: String = row.get(3).map_err(|_| INTERNAL)?;
             if tools != "[]" {
@@ -156,9 +156,15 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             }
             let steering: String = row.get(4).map_err(|_| INTERNAL)?;
             if steering != "[]" {
-                turn["steering"] = serde_json::from_str(&steering).map_err(|_| INTERNAL)?;
+                let items: Vec<String> = serde_json::from_str(&steering).map_err(|_| INTERNAL)?;
+                count += items.len();
+                turn["steering"] = json!(items);
             }
-            prompt.push_str(&turn.to_string());
+            let line = turn.to_string();
+            if line.to_ascii_lowercase().contains("data:image/") {
+                return Err(conflict("Reference contains an inline image"));
+            }
+            prompt.push_str(&line);
             prompt.push('\n');
             if prompt.len() > 262144 {
                 return Err(Rejection(
@@ -194,6 +200,26 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
         params![id,machine,req.agent.name(),workspace,req.model,tree,prompt,req.instruction.chars().take(100).collect::<String>(),request.to_string(),signature]).map_err(|_|INTERNAL)?!=1{
         return Err(conflict("Target machine, workspace or agent unavailable"));
     }
+    let digest = ring::digest::digest(&ring::digest::SHA256, signature.as_bytes());
+    let fingerprint = digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut metadata = json!({"sourceSessionId":source,"boundary":req.boundary.as_deref().unwrap_or("before"),
+        "mode":"visible-text","requestFingerprint":fingerprint,"messageCount":count,
+        "workspace":req.workspace.as_deref().unwrap_or("current")});
+    if let Some(value) = req.message_id {
+        metadata["messageId"] = json!(value);
+    }
+    if let Some(value) = req.message_local_id {
+        metadata["messageLocalId"] = json!(value);
+    }
+    tx.execute(
+        "INSERT INTO branch_metadata(thread,body) VALUES(?1,?2)",
+        params![id, metadata.to_string()],
+    )
+    .map_err(|_| INTERNAL)?;
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"sessionId":id})))

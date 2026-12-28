@@ -418,6 +418,10 @@ fn modify(hub: &Hub, thread: &str, id: &str, action: Action) -> Reply {
 }
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS branch_metadata(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);
+        CREATE TEMP VIEW branch_info AS SELECT b.thread,json_set(b.body,'$.createdAt',s.created*1000,'$.state',
+          CASE WHEN s.started IS NOT NULL THEN 'started' WHEN s.state='queued' THEN 'launching' ELSE 'uncertain' END) body
+        FROM branch_metadata b JOIN sessions s ON s.id=b.thread;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS message_epochs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,epoch INTEGER NOT NULL);")?;
     if matches!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?,
@@ -672,8 +676,10 @@ fn summaries(
         FROM (SELECT *,row_number() OVER(PARTITION BY thread ORDER BY since,key) n FROM requests) GROUP BY thread)
       SELECT json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
         'createdAt',r.created*1000,'lastUserMessageAt',t.last_input,'updatedAt',t.updated,'activeAt',t.updated,
-        'metadata',json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
+        'metadata',json_patch(json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
           'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
+          CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
+            'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
         'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),'metadataVersion',r.head,'contentRevision',r.head,
         'agentStateVersion',0,'todoProgress',NULL,'todosUpdatedAt',0,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),
@@ -896,8 +902,10 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
         'createdAt',r.created*1000,'updatedAt',stats.updated,'activeAt',stats.updated,
         'active',json(iif(stats.active,'true','false')),'thinking',json(iif(stats.thinking,'true','false')),
         'thinkingAt',stats.updated,'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),
-        'metadata',json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'path',r.workspace,'host',r.machine,'machineId',r.machine,
+        'metadata',json_patch(json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'path',r.workspace,'host',r.machine,'machineId',r.machine,
           'flavor',r.agent,'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100))),
+          CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
+            'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
         'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
         'model',s.model,'modelReasoningEffort',s.effort)
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last
