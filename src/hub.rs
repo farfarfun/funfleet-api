@@ -296,8 +296,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
-    #[serde(default,rename="planMode")]
-    plan:bool,
+    #[serde(default, rename = "planMode")]
+    plan: bool,
     #[serde(default, rename = "denyToolRequests")]
     deny_tools: bool,
     #[serde(default, rename = "allowPeerWrites")]
@@ -721,7 +721,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let plan=request.codex_plan && request.codex_models.is_some() && request.agents.contains(&Agent::Codex);
+    let plan = request.codex_plan
+        && request.codex_models.is_some()
+        && request.agents.contains(&Agent::Codex);
     let models = request.codex_models.map(|m| json!(m).to_string());
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
@@ -1097,7 +1099,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     uploads::init(&db)?;
     messages::init(&db)?;
     scratch::init(&db)?;
-    if db.pragma_query_value(None,"user_version",|r|r.get::<_,i32>(0))?==23{
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 23 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN plan INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=24; COMMIT;")?;
     }
     devices::init(&db)?;
