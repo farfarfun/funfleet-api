@@ -1,9 +1,61 @@
 use super::*;
 use reqwest::{Client, Url};
+use serde_json::Value;
 use std::{env, path::PathBuf, time::Duration};
-use tokio::{process::Command, time::sleep};
+use tokio::{process::Command, sync::watch, time::sleep};
 
-async fn execute(root: PathBuf, task: Task) -> Report {
+#[derive(Default)]
+struct Transcript {
+    resume: Option<String>,
+    output: String,
+    failed: bool,
+}
+
+impl Transcript {
+    fn accept(&mut self, line: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let text = match event["type"].as_str() {
+            Some("thread.started") => {
+                self.resume = event["thread_id"].as_str().map(String::from);
+                None
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                event["item"]["text"].as_str()
+            }
+            Some("assistant") => {
+                if let Some(blocks) = event["message"]["content"].as_array() {
+                    for block in blocks {
+                        if let Some(text) = block["text"].as_str() {
+                            self.output.push_str(text);
+                        }
+                    }
+                }
+                None
+            }
+            Some("result") => {
+                self.resume = event["session_id"].as_str().map(String::from);
+                self.failed = event["is_error"] == true;
+                self.output.clear();
+                event["result"].as_str()
+            }
+            Some("turn.failed") => {
+                self.failed = true;
+                event["error"]["message"].as_str()
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            if !self.output.is_empty() {
+                self.output.push('\n');
+            }
+            self.output.push_str(text);
+        }
+    }
+}
+
+async fn execute(root: PathBuf, task: Task, progress: watch::Sender<String>) -> Report {
     let mut cmd = Command::new(task.agent.name());
     cmd.current_dir(root);
     for key in [
@@ -14,20 +66,72 @@ async fn execute(root: PathBuf, task: Task) -> Report {
         cmd.env_remove(key);
     }
     match task.agent {
-        Agent::Codex => cmd.args(["exec", "--ephemeral", "--sandbox", "read-only", "-"]),
-        Agent::Claude => cmd.args(["-p", "--tools", "", "--no-session-persistence"]),
+        Agent::Codex => {
+            cmd.args(["exec", "--json", "--sandbox", "read-only"]);
+            if let Some(id) = &task.resume {
+                cmd.args(["resume", id]);
+            }
+            cmd.arg("-");
+        }
+        Agent::Claude => {
+            cmd.args([
+                "-p",
+                "--tools",
+                "",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ]);
+            if let Some(id) = &task.resume {
+                cmd.args(["--resume", id]);
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    let mut transcript = Transcript::default();
+    let result = funfleet_core::capture_stream(
+        cmd,
+        &task.prompt,
+        1048576,
+        Duration::from_secs(300),
+        |chunk| {
+            pending.extend_from_slice(chunk);
+            if let Some(end) = pending.iter().rposition(|&b| b == b'\n') {
+                for line in pending[..end].split(|&b| b == b'\n') {
+                    transcript.accept(line);
+                }
+                pending.drain(..=end);
+                if transcript.output.len() <= 196608 {
+                    progress.send_if_modified(|prev| {
+                        if prev == &transcript.output {
+                            return false;
+                        }
+                        prev.clone_from(&transcript.output);
+                        true
+                    });
+                }
+            }
+        },
+    )
+    .await;
+    transcript.accept(&pending);
+    let resume = transcript
+        .resume
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+    let (success, output) = match result {
+        Err(e) => (false, e.to_string()),
+        Ok((false, e)) if transcript.output.is_empty() && e.len() <= 196608 => (false, e),
+        _ if transcript.output.len() > 196608 => (false, "output limit exceeded".into()),
+        _ if transcript.output.is_empty() => (false, "No agent response".into()),
+        Ok((ok, _)) => (ok && !transcript.failed, transcript.output),
     };
-    let (success, output) =
-        funfleet_core::capture(cmd, &task.prompt, 65536, Duration::from_secs(300))
-            .await
-            .unwrap_or_else(|e| (false, e.to_string()));
     Report {
         id: task.id,
         success,
         output,
+        resume,
     }
 }
-
 pub async fn runner(root: PathBuf) -> Result<(), Error> {
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
     let base =
@@ -64,12 +168,17 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
         agents,
         busy: false,
         report: None,
+        progress: None,
     };
     let mut worker: Option<tokio::task::JoinHandle<Report>> = None;
+    let mut updates = watch::channel(String::new()).1;
     loop {
         if worker.as_ref().is_some_and(|w| w.is_finished()) {
             pending.report = Some(worker.take().unwrap().await?);
             pending.busy = false;
+            pending.progress = None;
+        } else if let Some(progress) = &mut pending.progress {
+            progress.output.clone_from(&updates.borrow());
         }
         let response = client
             .post(endpoint.clone())
@@ -79,13 +188,30 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
             .await;
         match response {
             Ok(r) if r.status().is_success() => {
-                if let Ok(next) = r.json::<Option<Task>>().await {
+                if let Ok(next) = r.json::<Value>().await {
+                    if next["stop"]
+                        .as_str()
+                        .is_some_and(|id| pending.progress.as_ref().is_some_and(|p| p.id == id))
+                    {
+                        if let Some(handle) = worker.take() {
+                            handle.abort();
+                            let _ = handle.await;
+                        }
+                        pending.progress = None;
+                        pending.busy = false;
+                    }
                     pending.report = None;
-                    if let Some(task) = next
+                    if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()
                     {
                         pending.busy = true;
-                        worker = Some(tokio::spawn(execute(root.clone(), task)));
+                        pending.progress = Some(Progress {
+                            id: task.id.clone(),
+                            output: String::new(),
+                        });
+                        let (tx, rx) = watch::channel(String::new());
+                        updates = rx;
+                        worker = Some(tokio::spawn(execute(root.clone(), task, tx)));
                     }
                 }
             }

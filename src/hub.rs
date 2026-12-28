@@ -1,7 +1,7 @@
 use super::*;
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -40,38 +40,68 @@ impl Hub {
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StatusCode> {
         let db = self.db.lock().map_err(|_| INTERNAL)?;
-        db.execute("UPDATE sessions SET state='interrupted' WHERE (state='running' AND started<unixepoch()-330) OR (state='queued' AND created<unixepoch()-600)",[]).map_err(|_|INTERNAL)?;
+        db.execute("UPDATE sessions SET state='interrupted' WHERE (state='running' AND started<unixepoch()-330) OR (state='queued' AND max(created,coalesce(scheduled,0))<unixepoch()-600)",[]).map_err(|_|INTERNAL)?;
+        db.execute("UPDATE sessions SET state='interrupted' WHERE state='queued' AND thread!=id AND thread IN
+        (SELECT id FROM sessions WHERE id=thread AND native IS NULL AND state NOT IN ('queued','running'))",[]).map_err(|_|INTERNAL)?;
         Ok(db)
     }
 }
-fn query(db: &Connection, sql: &str) -> Result<Vec<Value>, StatusCode> {
+fn query(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<Value>, StatusCode> {
     let mut stmt = db.prepare(sql).map_err(|_| INTERNAL)?;
-    stmt.query_map([], |r| r.get::<_, String>(0))
+    stmt.query_map(args, |r| r.get::<_, String>(0))
         .map_err(|_| INTERNAL)?
         .map(|s| serde_json::from_str(&s.map_err(|_| INTERNAL)?).map_err(|_| INTERNAL))
         .collect()
 }
-async fn snapshot(State(hub): State<Shared>, h: HeaderMap) -> Reply {
+#[derive(Deserialize, Default)]
+struct Filter {
+    q: Option<String>,
+    thread: Option<String>,
+    offset: Option<u32>,
+    before: Option<i64>,
+    archived: Option<bool>,
+}
+
+async fn snapshot(State(hub): State<Shared>, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
     let machines = query(
         &db,
         "SELECT json_object('name',name,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        [],
     )?;
-    let sessions = query(
-        &db,
-        "SELECT json_object('id',id,'machine',machine,'agent',agent,'prompt',prompt,'state',state,'output',output,'created',created) FROM sessions ORDER BY rowid DESC LIMIT 40",
-    )?;
-    Ok(Json(json!({"machines":machines,"sessions":sessions})))
+    let sessions = query(&db,
+        "WITH latest AS (SELECT thread,max(rowid) AS last FROM sessions GROUP BY thread)
+        SELECT json_object('id',s.id,'thread',r.id,'title',coalesce(r.title,substr(r.prompt,1,100)),
+        'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'agent',s.agent,
+        'prompt',s.prompt,'state',s.state,'output',s.output,'created',s.created,'resumable',r.native IS NOT NULL)
+        FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
+        WHERE r.archived=?1 AND (?2='' OR instr(lower(r.title),lower(?2)) OR EXISTS(
+          SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
+        ORDER BY r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
+        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0)])?;
+    let messages = query(&db,
+        "SELECT json_object('id',id,'seq',rowid,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
+        FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
+        params![f.thread,f.before.unwrap_or(i64::MAX)])?;
+    Ok(Json(
+        json!({"machines":machines,"sessions":sessions,"messages":messages}),
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
     id: String,
+    thread: Option<String>,
     machine: String,
     agent: Agent,
     prompt: String,
+    scheduled: Option<i64>,
 }
 
 async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>) -> Reply {
@@ -79,29 +109,77 @@ async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>
     if uuid::Uuid::parse_str(&req.id).is_err()
         || req.prompt.trim().is_empty()
         || req.prompt.len() > 16384
+        || req
+            .scheduled
+            .is_some_and(|t| !(0..=253402300799).contains(&t))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    let args = params![req.id, req.machine, req.agent.name(), req.prompt];
+    let thread = req.thread.as_ref().unwrap_or(&req.id);
+    let args = params![
+        req.id,
+        req.machine,
+        req.agent.name(),
+        req.prompt,
+        thread,
+        req.scheduled
+    ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt)
-        SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
-        WHERE name=?2 AND seen>=unixepoch()-15 AND value=?3)",
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled)
+        SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
+        WHERE name=?2 AND seen>=unixepoch()-15 AND value=?3)
+        AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
+        AND agent=?3 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4)",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6)",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
-    Ok(Json(json!({"id":req.id})))
+    Ok(Json(json!({"id":req.id,"thread":thread})))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    title: Option<String>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+}
+
+async fn edit(
+    State(hub): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(edit): Json<Edit>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if edit
+        .title
+        .as_ref()
+        .is_some_and(|s| s.trim().is_empty() || s.len() > 512)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived)
+        WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
+        params![id,edit.title,edit.pinned,edit.archived]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
+    Ok(Json(json!({"id":id})))
+}
+
+async fn cancel(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    if db.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND state IN ('queued','running','cancelled')",[&id]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
+    Ok(Json(json!({"id":id})))
+}
 async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>) -> Reply {
     let token = credential(&h)?;
     let name = hub.runners.get(token).ok_or(StatusCode::UNAUTHORIZED)?;
-    let db = hub.lock()?;
+    let mut db = hub.lock()?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     db.execute(
         "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch())",
@@ -112,7 +190,8 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
         if report.output.len() > 196608 {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        db.execute(
+        let tx = db.transaction().map_err(|_| INTERNAL)?;
+        let updated = tx.execute(
             "UPDATE sessions SET state=?1,output=?2 WHERE id=?3 AND machine=?4 AND state='running'",
             params![
                 if report.success { "done" } else { "failed" },
@@ -122,15 +201,40 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
             ],
         )
         .map_err(|_| INTERNAL)?;
+        if updated == 1
+            && let Some(id) = report.resume.and_then(|id| uuid::Uuid::parse_str(&id).ok())
+        {
+            tx.execute("UPDATE sessions SET native=?1 WHERE id=(SELECT thread FROM sessions WHERE id=?2) AND native IS NULL",
+                params![id.to_string(),report.id]).map_err(|_|INTERNAL)?;
+        }
+        tx.commit().map_err(|_| INTERNAL)?;
+        return Ok(Json(Value::Null));
+    }
+    if let Some(progress) = request.progress {
+        if progress.output.len() > 196608 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        if db
+            .execute(
+                "UPDATE sessions SET output=?1 WHERE id=?2 AND machine=?3 AND state='running'",
+                params![progress.output, progress.id, name],
+            )
+            .map_err(|_| INTERNAL)?
+            == 0
+        {
+            return Ok(Json(json!({"stop":progress.id})));
+        }
         return Ok(Json(Value::Null));
     }
     if request.busy {
         return Ok(Json(Value::Null));
     }
     let task=db.query_row("UPDATE sessions SET state='running',started=unixepoch() WHERE rowid=(
-        SELECT rowid FROM sessions WHERE machine=?1 AND state='queued' AND agent IN (SELECT value FROM json_each(?2))
-        AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running') ORDER BY rowid LIMIT 1)
-        RETURNING id,agent,prompt",params![name,agents],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?}))).optional().map_err(|_|INTERNAL)?;
+        SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
+        WHERE s.machine=?1 AND s.state='queued' AND coalesce(s.scheduled,0)<=unixepoch()
+        AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
+        AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running') ORDER BY s.rowid LIMIT 1)
+        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread)",params![name,agents],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?}))).optional().map_err(|_|INTERNAL)?;
     Ok(Json(task.unwrap_or(Value::Null)))
 }
 
@@ -154,7 +258,25 @@ pub async fn hub() -> Result<(), Error> {
     db.execute_batch("CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 0 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+          ALTER TABLE sessions ADD COLUMN thread TEXT;
+          ALTER TABLE sessions ADD COLUMN native TEXT;
+          ALTER TABLE sessions ADD COLUMN title TEXT;
+          ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE sessions ADD COLUMN scheduled INTEGER;
+          UPDATE sessions SET thread=id;
+          CREATE INDEX sessions_thread ON sessions(thread);
+          CREATE INDEX sessions_state ON sessions(state,machine);
+          PRAGMA user_version=1;
+          COMMIT;",
+        )?;
+    }
     let app = Router::new()
+        .route("/api/v1/sessions/{id}", post(edit))
+        .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
         .route("/api/v1/poll", post(poll))
