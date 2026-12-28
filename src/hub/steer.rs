@@ -46,7 +46,7 @@ pub(super) fn settle(
 ) -> Result<(), StatusCode> {
     if let Some(ack) = ack {
         db.execute(
-            "UPDATE steering SET state=?3 WHERE task=?1 AND id=?2 AND state='pending'",
+            "UPDATE steering SET state=?3,accepted_at=iif(?3='accepted',unixepoch()*1000,NULL) WHERE task=?1 AND id=?2 AND state='pending'",
             params![
                 task,
                 ack.id,

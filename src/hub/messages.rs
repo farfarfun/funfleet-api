@@ -113,3 +113,82 @@ pub(super) async fn send(
     tx.commit().map_err(|_| INTERNAL)?;
     ok()
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct StateRequest {
+    local_ids: Vec<String>,
+}
+
+pub(super) async fn queued_state(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Json(input): Json<StateRequest>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if input.local_ids.len() > 1000
+        || input
+            .local_ids
+            .iter()
+            .any(|v| v.trim().is_empty() || v.len() > 256)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    if !db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",
+            [&thread],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|_| INTERNAL)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let rows=query(&db,"WITH wanted AS (SELECT value,min(key) n FROM json_each(?2) GROUP BY value)
+        SELECT json_object('localId',m.local,'state',s.state,'steer',t.state,'invokedAt',coalesce(s.started*1000,t.accepted_at))
+        FROM wanted w JOIN message_keys m ON m.thread=?1 AND m.local=w.value
+        LEFT JOIN sessions s ON s.id=m.delivery AND s.thread=m.thread
+        LEFT JOIN steering t ON t.id=m.delivery ORDER BY w.n",params![thread,json!(input.local_ids).to_string()])?;
+    let mut queued = vec![];
+    let mut uncertain = vec![];
+    let mut invoked = vec![];
+    for row in &rows {
+        let local = &row["localId"];
+        if !row["invokedAt"].is_null() {
+            invoked.push(json!({"localId":local,"invokedAt":row["invokedAt"]}));
+        } else if row["state"] == "queued" {
+            queued.push(local);
+        } else if row["steer"] == "pending" || row["steer"] == "accepted" {
+            uncertain.push(local);
+        }
+    }
+    Ok(Json(
+        json!({"queuedLocalIds":queued,"indeterminateLocalIds":uncertain,"invokedLocalMessages":invoked}),
+    ))
+}
+
+pub(super) async fn cancel(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let message=query(&db,"SELECT json_object('id',s.id,'localId',m.local,'seq',s.rowid,'createdAt',s.created*1000,'invokedAt',s.started*1000,
+        'scheduledAt',s.scheduled*1000,'content',json_object('role','user','content',json_object('type','text','text',s.prompt)))
+        FROM sessions s LEFT JOIN message_keys m ON m.thread=s.thread AND m.delivery=s.id
+        WHERE s.thread=?1 AND s.id=?2 AND s.thread!=s.id
+        AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",params![thread,id])?.pop().ok_or(StatusCode::NOT_FOUND)?;
+    if !message["invokedAt"].is_null() {
+        return Ok(Json(json!({"status":"invoked","message":message})));
+    }
+    if db.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND thread=?2 AND state IN ('queued','cancelled') AND started IS NULL",params![id,thread]).map_err(|_|INTERNAL)?==0{
+        return Err(StatusCode::CONFLICT);
+    }
+    hub.notify();
+    Ok(Json(
+        json!({"status":"cancelled","localId":message["localId"]}),
+    ))
+}
