@@ -70,12 +70,14 @@ fn choice_form(params: &Value) -> Option<Vec<ChoiceForm<'_>>> {
         let detail = question["description"]
             .as_str()
             .filter(|s| !s.trim().is_empty());
-        let details=json!({"question":detail.unwrap_or(title),"header":detail.map(|_|title),"options":options}).to_string();
+        let other = format!("{field}{suffix}");
+        let free_text = props.contains_key(&other).then_some(other);
+        let details=json!({"question":detail.unwrap_or(title),"header":detail.map(|_|title),
+            "options":options,"allowFreeText":free_text.is_some(),
+            "formIndex":forms.len()+1,"formCount":props.keys().filter(|key|!key.ends_with(suffix)).count()}).to_string();
         if details.len() > 16384 {
             return None;
         }
-        let other = format!("{field}{suffix}");
-        let free_text = props.contains_key(&other).then_some(other);
         count += 1 + usize::from(free_text.is_some());
         forms.push(ChoiceForm {
             field,
@@ -542,6 +544,54 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn custom_form_answers_and_skip_are_atomic() {
+        let q = json!({"title":"Color","type":"string","oneOf":[{"const":"2","title":"Blue"}]});
+        let request = json!({"mode":"form","requestedSchema":{"type":"object","properties":{"q1":q,"q2":q,"q2_other":{"type":"string"}}}});
+        for accept in [true, false] {
+            let (asks, mut pending) = watch::channel(None);
+            let (sender, decisions) = watch::channel(None);
+            let mut approval = Approval {
+                asks,
+                decisions,
+                tools: watch::channel(Vec::new()).0,
+                steers: watch::channel(None).1,
+                ack: watch::channel(None).0,
+            };
+            let respond = async {
+                for (step, answer) in [(1, "Blue"), (2, "Green")] {
+                    let ask = pending
+                        .wait_for(Option::is_some)
+                        .await
+                        .unwrap()
+                        .clone()
+                        .unwrap();
+                    let details: Value = serde_json::from_str(&ask.details).unwrap();
+                    assert_eq!(details["formIndex"], step);
+                    assert_eq!(details["formCount"], 2);
+                    assert_eq!(details["allowFreeText"], step == 2);
+                    sender.send_replace(Some((
+                        ask.key,
+                        step == 1 || accept,
+                        Some(answer.to_owned()),
+                    )));
+                    if step == 1 {
+                        pending.changed().await.unwrap();
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(approval.form(&request), respond);
+            assert_eq!(
+                result,
+                if accept {
+                    json!({"action":"accept","content":{"q1":"2","q2_other":"Green"}})
+                } else {
+                    json!({"action":"cancel"})
+                }
+            );
+        }
+    }
 
     #[test]
     fn consecutive_questions_are_validated_before_prompting() {
