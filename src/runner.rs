@@ -199,7 +199,7 @@ async fn execute(
             cmd.arg("-c").arg(format!(r#"mcp_servers.funfleet={{command={},args=["mcp"],env_vars=["FUNFLEET_PEER_TOKEN","FUNFLEET_URL"]{tools}}}"#,serde_json::json!(path)));
         }
     }
-    if task.fast
+    if (task.fast || task.plan)
         && (task.agent != Agent::Codex
             || env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() != Ok("1"))
     {
@@ -209,7 +209,12 @@ async fn execute(
             success: false,
             resume: None,
             usage: None,
-            output: "Fast mode unavailable".into(),
+            output: if task.plan {
+                "Plan mode unavailable"
+            } else {
+                "Fast mode unavailable"
+            }
+            .into(),
         };
     }
     if let Some(args) = task.agent.acp() {
@@ -418,6 +423,7 @@ async fn run_slot(
     ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        codex_plan: codex_models.is_some(),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
         codex_models,

@@ -149,13 +149,16 @@ pub(super) async fn execute(
                 .map(|path| json!({"type":"localImage","path":path.0})),
         );
         let mut clock = tools::GenerationClock::start();
-        let response = call(
-            &mut io,
-            3,
-            "turn/start",
-            json!({"threadId":thread,"input":input,"effort":task.effort}),
-        )
-        .await?;
+        let mut turn_params = json!({"threadId":thread,"input":input,"effort":task.effort});
+        if task.plan {
+            let model = ready["model"]
+                .as_str()
+                .or(task.model.as_deref())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| io::Error::other("Plan mode requires a resolved model"))?;
+            turn_params["collaborationMode"] = json!({"mode":"plan","settings":{"model":model,"reasoning_effort":task.effort,"developer_instructions":null}});
+        }
+        let response = call(&mut io, 3, "turn/start", turn_params).await?;
         let turn = response["turn"]["id"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing Codex turn"))?;
@@ -259,7 +262,7 @@ pub(super) async fn execute(
             }
             let item = &p["item"];
             match event["method"].as_str() {
-                Some("item/agentMessage/delta") => {
+                Some("item/agentMessage/delta" | "item/plan/delta") => {
                     if let Some(delta) = p["delta"].as_str() {
                         if progress.borrow().len() + delta.len() > 196608 {
                             return Err(io::Error::other("output limit exceeded"));
@@ -278,8 +281,12 @@ pub(super) async fn execute(
                     finished.push_str(&image);
                     progress.send_replace(finished.clone());
                 }
-                Some("item/completed") if item["type"] == "agentMessage" => {
-                    questions.observe(item);
+                Some("item/completed")
+                    if item["type"] == "agentMessage" || item["type"] == "plan" =>
+                {
+                    if item["type"] == "agentMessage" {
+                        questions.observe(item);
+                    }
                     if let Some(text) = item["text"].as_str() {
                         if !finished.is_empty() {
                             finished.push('\n');

@@ -74,6 +74,8 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    #[serde(default)]
+    plan: bool,
     peer_token: Option<String>,
     worktree: Option<String>,
     #[serde(default)]
@@ -116,6 +118,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    codex_plan: bool,
     #[serde(default)]
     peers: bool,
     #[serde(default)]
