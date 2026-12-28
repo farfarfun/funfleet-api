@@ -172,6 +172,28 @@ pub(super) async fn recheck(Tenant(hub): Tenant, h: HeaderMap) -> Status {
     check(&hub, &token, secret, rev, true).await
 }
 
+fn expiration(text: &str) -> Option<String> {
+    let iso = text.trim().replace(" UTC", "Z").replacen(' ', "T", 1);
+    time::OffsetDateTime::parse(&iso, &time::format_description::well_known::Rfc3339).ok()?;
+    Some(iso)
+}
+
+fn rejection(previous: &Value, message: &str, now: i64) -> Option<&'static str> {
+    if message.to_ascii_lowercase().contains("expired")
+        || previous["check"]["expiredReason"] == "confirmed"
+    {
+        return Some("confirmed");
+    }
+    // Rejection before the known expiry remains invalid even after that date.
+    if previous["check"]["result"] == "invalid" {
+        return None;
+    }
+    let date = previous["confirmedExpiresAt"].as_str()?;
+    let expires =
+        time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339).ok()?;
+    (expires.unix_timestamp() <= now).then_some("inferred")
+}
+
 async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bool) -> Status {
     let client = reqwest::Client::builder()
         .user_agent("FunFleet")
@@ -185,6 +207,23 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
         .send()
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let previous = if rechecking {
+        let db = hub.lock()?;
+        let value = status(&db)?;
+        if value["revision"] != rev {
+            return Ok(response(value, true));
+        }
+        value
+    } else {
+        Value::Null
+    };
+    let expires = user
+        .headers()
+        .get("github-authentication-token-expiration")
+        .and_then(|v| v.to_str().ok())
+        .and_then(expiration)
+        .or_else(|| previous["check"]["expiresAt"].as_str().map(String::from));
+    let mut reason = None;
     let scopes: Vec<_> = user
         .headers()
         .get("x-oauth-scopes")
@@ -232,8 +271,45 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
             ("valid", Some(user.login))
         }
         401 if !rechecking => return Err(StatusCode::UNPROCESSABLE_ENTITY),
-        401 => ("invalid", None),
-        403 | 429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+        401 => {
+            let body = user.json::<Value>().await.unwrap_or_default();
+            reason = rejection(
+                &previous,
+                body["message"].as_str().unwrap_or_default(),
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            );
+            (
+                if reason.is_some() {
+                    "expired"
+                } else {
+                    "invalid"
+                },
+                None,
+            )
+        }
+        403 => {
+            let limited = user.headers().contains_key("retry-after")
+                || user
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0");
+            let body = user.json::<Value>().await.unwrap_or_default();
+            let message = body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            return Err(
+                if limited
+                    || message.contains("secondary rate limit")
+                    || message.contains("abuse detection")
+                {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+            );
+        }
+        429 => return Err(StatusCode::TOO_MANY_REQUESTS),
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
     let more = repos.len() > 10;
@@ -244,8 +320,13 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
             r.get(0)
         })
         .map_err(|_| INTERNAL)?;
+    let confirmed = if login.is_some() || reason == Some("confirmed") {
+        json!(expires)
+    } else {
+        previous["confirmedExpiresAt"].clone()
+    };
     let summary = json!({"configured":true,"hint":format!("••••{}",&token[token.len()-4..]),"broadScopeWarning":broad,
-      "confirmedExpiresAt":null,"check":{"result":result,"login":login,"expiresAt":null,"visibleRepoCount":(repo_error.is_none() && login.is_some() && !more).then_some(repos.len()),
+      "confirmedExpiresAt":confirmed,"check":{"result":result,"expiredReason":reason,"login":login,"expiresAt":expires,"visibleRepoCount":(repo_error.is_none() && login.is_some() && !more).then_some(repos.len()),
       "visibleRepos":repos,"hasMoreRepos":more,"visibleReposError":repo_error,"classicScopes":scopes,"error":null,"checkedAt":checked}});
     save(&db, rev, Some(secret), Some(summary))
 }
@@ -253,6 +334,25 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expiration_requires_rejection_and_same_token_evidence() {
+        let expiry = expiration("2024-01-01 00:00:00 UTC").unwrap();
+        assert_eq!(expiry, "2024-01-01T00:00:00Z");
+        assert!(expiration("2024-02-31 00:00:00 UTC").is_none());
+        let mut prior = json!({"confirmedExpiresAt":expiry,"check":{"result":"valid"}});
+        assert_eq!(rejection(&prior, "Bad credentials", 1704067199), None);
+        assert_eq!(
+            rejection(&prior, "Bad credentials", 1704067200),
+            Some("inferred")
+        );
+        prior["check"]["result"] = json!("invalid");
+        assert_eq!(rejection(&prior, "Bad credentials", 1704067201), None);
+        assert_eq!(
+            rejection(&Value::Null, "Token expired", 0),
+            Some("confirmed")
+        );
+        assert_eq!(rejection(&Value::Null, "Bad credentials", 1704067201), None);
+    }
     #[test]
     fn owner_secret_and_stale_edits() {
         let db = Connection::open_in_memory().unwrap();
