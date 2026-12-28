@@ -148,6 +148,14 @@ async fn fetch(
                 account["note"] = json!("Spend control limit reached");
             }
         }
+        if agent == "claude" {
+            if raw["signedOut"] == true {
+                account["status"] = json!("unauthenticated");
+                account["buckets"] = json!([]);
+            } else if raw["customProvider"] == true && buckets.is_empty() {
+                account["status"] = json!("custom_provider");
+            }
+        }
         accounts.push(account);
     }
     let data = json!({"accounts":accounts,"fetchedAt":time});

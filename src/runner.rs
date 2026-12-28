@@ -839,6 +839,7 @@ async fn claude_quotas(mut cmd: Command) -> std::io::Result<Value> {
     let mut io = funfleet_core::Lines::spawn(cmd, 1024 * 1024)?;
     for (id, body) in [
         ("init", json!({"subtype":"initialize"})),
+        ("status", json!({"subtype":"get_status"})),
         (
             "quota",
             json!({"subtype":"get_usage","skip_behaviors":true}),
@@ -849,13 +850,58 @@ async fn claude_quotas(mut cmd: Command) -> std::io::Result<Value> {
         )?)
         .await?;
     }
-    loop {
-        let msg: Value = serde_json::from_slice(&io.receive().await?)?;
-        if msg["type"] != "control_response" || msg["response"]["request_id"] != "quota" {
+    let mut status_seen = false;
+    let mut usage_seen = false;
+    let mut custom = false;
+    let mut out = json!({});
+    while !status_seen || !usage_seen {
+        let line = if usage_seen {
+            match tokio::time::timeout(Duration::from_millis(300), io.receive()).await {
+                Ok(Ok(line)) => line,
+                _ => break,
+            }
+        } else {
+            io.receive().await?
+        };
+        let msg: Value = serde_json::from_slice(&line)?;
+        if msg["type"] != "control_response" {
             continue;
         }
-        let limits = &msg["response"]["response"]["rate_limits"];
-        let mut out = json!({});
+        let response = &msg["response"]["response"];
+        match msg["response"]["request_id"].as_str() {
+            Some("status") => {
+                status_seen = true;
+                for row in response["sections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|s| s["rows"].as_array().into_iter().flatten())
+                {
+                    let Some(value) = row["value"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    match row["label"].as_str() {
+                        Some("Login") if value.to_ascii_lowercase().starts_with("expired") => {
+                            return Ok(json!({"signedOut":true}));
+                        }
+                        Some(
+                            "Anthropic base URL" | "Gateway URL" | "Bedrock base URL"
+                            | "Vertex base URL",
+                        ) => custom = true,
+                        Some("API provider") if value != "firstParty" => custom = true,
+                        _ => (),
+                    }
+                }
+                continue;
+            }
+            Some("quota") => usage_seen = true,
+            _ => continue,
+        }
+        let limits = &response["rate_limits"];
         for (name, key, minutes) in [
             ("five_hour", "primary", 300),
             ("seven_day", "secondary", 10080),
@@ -866,8 +912,11 @@ async fn claude_quotas(mut cmd: Command) -> std::io::Result<Value> {
                 out[key] = json!({"used":used,"minutes":minutes,"reset":stamp});
             }
         }
-        return Ok(out);
     }
+    if custom {
+        out["customProvider"] = json!(true);
+    }
+    Ok(out)
 }
 
 pub(super) async fn quotas(agents: &[Agent], root: &std::path::Path) -> Value {
