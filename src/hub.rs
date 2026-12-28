@@ -194,11 +194,21 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
             |r| r.get(0),
         )
         .map_err(|_| INTERNAL)?;
-    let machines = query(
+    let mut machines = query(
         &db,
         "SELECT json_object('name',name,'worktrees',worktrees,'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
+    for machine in &mut machines {
+        let agents: Vec<Agent> =
+            serde_json::from_value(machine["agents"].clone()).map_err(|_| INTERNAL)?;
+        machine["toolApprovalAgents"] = json!(
+            agents
+                .into_iter()
+                .filter(|agent| agent.acp().is_some())
+                .collect::<Vec<_>>()
+        );
+    }
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
