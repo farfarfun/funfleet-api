@@ -157,19 +157,44 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(input): Json<Val
 
 pub(super) async fn recheck(Tenant(hub): Tenant, h: HeaderMap) -> Status {
     owner(&hub, &h)?;
-    let (rev, secret): (i64, Option<Vec<u8>>) = hub
-        .lock()?
-        .query_row(
-            "SELECT revision,secret FROM github_credential WHERE id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(|_| INTERNAL)?;
-    let Some(secret) = secret else {
-        return Err(BAD);
+    let (rev, secret) = {
+        let db = hub.lock()?;
+        claim(&db, false)?.ok_or(BAD)?
     };
+    verify(&hub, rev, secret).await
+}
+
+fn claim(db: &Connection, automatic: bool) -> Result<Option<(i64, Vec<u8>)>, StatusCode> {
+    // Stamp before network I/O so failed requests and restarts share the same retry window.
+    db.query_row("WITH timing AS (
+        SELECT max(coalesce(unixepoch(summary->>'$.check.checkedAt'),0),coalesce(summary->>'lastAttempt',0)) last,
+          unixepoch(summary->>'$.check.expiresAt') expiry FROM github_credential WHERE id=1
+        )
+        UPDATE github_credential SET summary=json_set(summary,'$.lastAttempt',unixepoch())
+        WHERE id=1 AND secret IS NOT NULL AND (NOT ?1 OR EXISTS(
+          SELECT 1 FROM timing WHERE last<=unixepoch()-21600 OR (expiry>last AND expiry<=unixepoch())))
+        RETURNING revision,secret",[automatic],|r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)
+}
+
+pub(super) async fn periodic(hub: Arc<Hub>) {
+    loop {
+        let pending = hub.lock().and_then(|db| claim(&db, true));
+        match pending {
+            Ok(Some((rev, secret))) => {
+                if verify(&hub, rev, secret).await.is_err() {
+                    eprintln!("GitHub credential recheck failed");
+                }
+            }
+            Err(_) => eprintln!("GitHub credential status unavailable"),
+            Ok(None) => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
+async fn verify(hub: &Hub, rev: i64, secret: Vec<u8>) -> Status {
     let token = decrypt(&key()?, &mut secret.clone())?;
-    check(&hub, &token, secret, rev, true).await
+    check(hub, &token, secret, rev, true).await
 }
 
 fn expiration(text: &str) -> Option<String> {
@@ -352,6 +377,20 @@ mod tests {
             Some("confirmed")
         );
         assert_eq!(rejection(&Value::Null, "Bad credentials", 1704067201), None);
+    }
+    #[test]
+    fn overdue_check_is_claimed_once_across_restarts() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        assert!(claim(&db, true).unwrap().is_none());
+        save(&db, 0, Some(vec![1]), Some(json!({"configured":true}))).unwrap();
+        assert_eq!(claim(&db, true).unwrap(), Some((1, vec![1])));
+        init(&db).unwrap();
+        assert!(claim(&db, true).unwrap().is_none());
+        db.execute("UPDATE github_credential SET summary=json_set(summary,'$.lastAttempt',unixepoch()-60,'$.check.expiresAt',datetime('now','-30 seconds'))",[]).unwrap();
+        assert!(claim(&db, true).unwrap().is_some());
+        assert!(claim(&db, true).unwrap().is_none());
+        assert!(claim(&db, false).unwrap().is_some());
     }
     #[test]
     fn owner_secret_and_stale_edits() {

@@ -1039,6 +1039,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             .route("/api/passkey/local/login/finish", post(passkeys::finish))
             .layer(axum::Extension(service));
     }
+    let owner_hub = hubs[0].clone();
     let mut registry = HashMap::new();
     for hub in hubs {
         for key in std::iter::once(&hub.token).chain(hub.runners.keys()) {
@@ -1124,6 +1125,11 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7310").await?;
+    if env::var("FUNFLEET_GITHUB_RECHECK").as_deref() == Ok("1")
+        && env::var_os("FUNFLEET_GITHUB_KEY").is_some()
+    {
+        tokio::spawn(github::periodic(owner_hub));
+    }
     println!("FunFleet http://127.0.0.1:7310");
     if relay {
         tokio::select! {
