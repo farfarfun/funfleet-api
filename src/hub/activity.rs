@@ -120,3 +120,37 @@ pub(super) async fn usage(
         json!({"range":{"from":from,"to":now},"totals":totals,"daily":daily,"byAgent":agents,"byModel":models,"updatedAt":now}),
     ))
 }
+
+// Codex exec reports cumulative totals across resumes. Keep the baseline on the
+// root so a priority change cannot reorder the subtraction.
+pub(super) fn codex_delta(db: &Connection, id: &str, usage: &Usage) -> rusqlite::Result<()> {
+    let previous:Option<Option<String>>=db.query_row("SELECT codex_total FROM sessions WHERE agent='codex' AND id=(SELECT thread FROM sessions WHERE id=?1)",[id],|row|row.get(0)).optional()?;
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    db.execute(
+        "UPDATE sessions SET codex_total=?2 WHERE id=(SELECT thread FROM sessions WHERE id=?1)",
+        params![id, json!(usage).to_string()],
+    )?;
+    if let Some(previous) = previous.and_then(|s| serde_json::from_str::<Usage>(&s).ok()) {
+        let delta = || {
+            Some(Usage {
+                input_tokens: usage.input_tokens.checked_sub(previous.input_tokens)?,
+                output_tokens: usage.output_tokens.checked_sub(previous.output_tokens)?,
+                cache_read_tokens: usage
+                    .cache_read_tokens
+                    .checked_sub(previous.cache_read_tokens)?,
+                cache_creation_tokens: usage
+                    .cache_creation_tokens
+                    .checked_sub(previous.cache_creation_tokens)?,
+            })
+        };
+        if let Some(d) = delta() {
+            db.execute(
+                "UPDATE sessions SET usage=?2 WHERE id=?1",
+                params![id, json!(d).to_string()],
+            )?;
+        }
+    }
+    Ok(())
+}

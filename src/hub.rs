@@ -481,6 +481,11 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let tx = db.transaction().map_err(|_| INTERNAL)?;
+        let usage = report.usage.filter(|u| {
+            u.cache_read_tokens
+                .checked_add(u.cache_creation_tokens)
+                .is_some_and(|n| n <= u.input_tokens)
+        });
         let updated = tx.execute(
             "UPDATE sessions SET state=?1,output=?2,unread=1,usage=?5 WHERE id=?3 AND machine=?4 AND state='running'",
             params![
@@ -488,10 +493,15 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                 report.output,
                 report.id,
                 name,
-                report.usage.filter(|u| u.cache_read_tokens.checked_add(u.cache_creation_tokens).is_some_and(|n| n<=u.input_tokens)).map(|u|json!(u).to_string())
+                usage.as_ref().map(|u|json!(u).to_string())
             ],
         )
         .map_err(|_| INTERNAL)?;
+        if updated == 1
+            && let Some(usage) = usage
+        {
+            activity::codex_delta(&tx, &report.id, &usage).map_err(|_| INTERNAL)?;
+        }
         if updated == 1
             && let Some(id) = report.resume.filter(|id| !id.is_empty() && id.len() <= 512)
         {
@@ -672,6 +682,20 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
             UPDATE sessions SET revision=(SELECT head FROM sessions WHERE id=NEW.thread) WHERE id=NEW.id;
           END;
           PRAGMA user_version=8; COMMIT;")?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 8 {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN codex_total TEXT;")?;
+        {
+            let mut prior=tx.prepare("SELECT id,usage FROM sessions WHERE agent='codex' AND usage IS NOT NULL ORDER BY thread,ended,revision,rowid")?;
+            let mut rows = prior.query([])?;
+            while let Some(row) = rows.next()? {
+                let usage = serde_json::from_str::<Usage>(&row.get::<_, String>(1)?)?;
+                activity::codex_delta(&tx, &row.get::<_, String>(0)?, &usage)?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version=9;")?;
+        tx.commit()?;
     }
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
