@@ -12,6 +12,33 @@ fn refresh(params: &HashMap<String, String>) -> bool {
     )
 }
 
+fn credits_label(raw: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if raw["unlimited"] == true {
+        parts.push("Unlimited credits".to_owned());
+    } else if let Some(amount) = raw["balance"].as_f64().filter(|v| v.is_finite()) {
+        let rounded = format!("{amount:.2}");
+        let (whole, fraction) = rounded.split_once('.')?;
+        let mut number = String::new();
+        for (i, c) in whole.char_indices() {
+            if i > 0 && (whole.len() - i) % 3 == 0 && !number.ends_with('-') {
+                number.push(',');
+            }
+            number.push(c);
+        }
+        let fraction = fraction.trim_end_matches('0');
+        if !fraction.is_empty() {
+            number.push('.');
+            number.push_str(fraction);
+        }
+        parts.push(format!("{number} credits"));
+    }
+    if let Some(n) = raw["freeResets"].as_u64().filter(|n| *n > 0) {
+        parts.push(format!("{n} free reset{}", if n == 1 { "" } else { "s" }));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 async fn fetch(
     hub: Arc<Hub>,
     headers: HeaderMap,
@@ -100,7 +127,12 @@ async fn fetch(
                 buckets.push(bucket);
             }
         }
-        accounts.push(json!({"agent":agent,"available":true,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}));
+        let credits = if agent == "codex" {
+            credits_label(raw)
+        } else {
+            None
+        };
+        accounts.push(json!({"agent":agent,"available":true,"creditsLabel":credits,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}));
     }
     let data = json!({"accounts":accounts,"fetchedAt":time});
     hub.lock()?
@@ -178,4 +210,24 @@ pub(super) async fn all(
         Json(json!({"machines":machines,"updatedAt":now()})),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn credits_accept_only_numeric_fields() {
+        assert_eq!(
+            credits_label(&json!({"balance":1234.5,"freeResets":1})).as_deref(),
+            Some("1,234.5 credits · 1 free reset")
+        );
+        assert_eq!(
+            credits_label(&json!({"unlimited":true,"balance":12,"freeResets":0})).as_deref(),
+            Some("Unlimited credits")
+        );
+        assert_eq!(
+            credits_label(&json!({"balance":"private","freeResets":-1})),
+            None
+        );
+    }
 }

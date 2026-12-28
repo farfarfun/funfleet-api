@@ -532,6 +532,20 @@ pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
         out
     };
     let mut out = windows(&reply["rateLimits"]);
+    let credits = &reply["rateLimits"]["credits"];
+    if credits["unlimited"] == true {
+        out["unlimited"] = json!(true);
+    } else if credits["hasCredits"] == true {
+        let balance = &credits["balance"];
+        if let Some(value) = balance.as_f64().or_else(|| balance.as_str()?.parse().ok())
+            && value.is_finite()
+        {
+            out["balance"] = json!(value);
+        }
+    }
+    if let Some(count) = reply["rateLimitResetCredits"]["availableCount"].as_u64() {
+        out["freeResets"] = json!(count);
+    }
     if let Some(groups) = reply["rateLimitsByLimitId"].as_object() {
         for (id, entry) in groups.iter().take(32) {
             if !quota_id(id) {
