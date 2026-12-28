@@ -324,7 +324,26 @@ impl Console {
         label: &str,
         args: &[&str],
     ) -> Result<(), Error> {
+        self.run_with_options(
+            thread,
+            key,
+            &["--label", label, "--progress", "unknown"],
+            args,
+        )
+        .await
+    }
+    pub async fn run_with_options(
+        &self,
+        thread: &str,
+        key: &str,
+        options: &[&str],
+        args: &[&str],
+    ) -> Result<(), Error> {
         let (program, args) = args.split_first().ok_or("missing job command")?;
+        let (mut body, end, wake) = job_options("run", options)?;
+        if body.get("status").is_some() || body.get("runId").is_some() {
+            return Err("run controls its own status and id".into());
+        }
         let url = self.jobs_url(thread, Some(key))?;
         let prior = self.jobs(thread).await?;
         let previous = prior["jobs"]
@@ -334,10 +353,12 @@ impl Console {
             .find(|j| j["key"] == key)
             .map(|j| &j["runId"]);
         let run = uuid::Uuid::new_v4().to_string();
+        body["runId"] = json!(run);
+        body["replaceFromRunId"] = json!(previous);
         self.client
             .put(url.clone())
             .bearer_auth(&self.token)
-            .json(&json!({"label":label,"runId":run,"replaceFromRunId":previous}))
+            .json(&body)
             .send()
             .await?
             .error_for_status()?;
@@ -355,7 +376,9 @@ impl Console {
                 tokio::select!{
                     result=child.wait()=>return result,
                     _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
-                        if !patch(json!({"expectedRunId":run})).await.is_ok_and(|r|r.status().is_success()){
+                        let mut heartbeat=json!({"expectedRunId":run});
+                        if let Some(end)=end{heartbeat["remaining"]=json!((end-now_ms()).max(0) as f64/1000.0);}
+                        if !patch(heartbeat).await.is_ok_and(|r|r.status().is_success()){
                             eprintln!("Job heartbeat not acknowledged");
                         }
                     }
@@ -366,6 +389,14 @@ impl Console {
         patch(json!({"expectedRunId":run,"status":if success{"completed"}else{"failed"}}))
             .await?
             .error_for_status()?;
+        if wake {
+            let message = format!(
+                "Background job {} {}.",
+                json!(key),
+                if success { "completed" } else { "failed" }
+            );
+            self.deliver(thread, &message, true, "queue", false).await?;
+        }
         let status = result?;
         if !success {
             return Err(format!("job exited with {status}").into());
@@ -383,30 +414,7 @@ impl Console {
         args: &[&str],
     ) -> Result<String, Error> {
         let url = self.jobs_url(thread, Some(key))?;
-        let mut body = json!({});
-        let mut args = args.iter().copied();
-        while let Some(arg) = args.next() {
-            let text = args.next().ok_or("missing job option value")?;
-            let (name, value) = match arg {
-                "--label" | "--unit" | "--detail" | "--status" => (&arg[2..], json!(text)),
-                "--done" | "--remaining" | "--total" => {
-                    let value = text.parse::<f64>()?;
-                    if !value.is_finite() {
-                        return Err("invalid count".into());
-                    }
-                    (&arg[2..], json!(value))
-                }
-                "--progress" if matches!(text, "unknown" | "fraction" | "until") => continue,
-                "--run-id" => ("runId", json!(text)),
-                "--expected-run-id" => ("expectedRunId", json!(text)),
-                "--started-at" => ("startedAt", json!(text.parse::<u64>()?)),
-                _ => return Err("invalid job option".into()),
-            };
-            if body.get(name).is_some() {
-                return Err("duplicate job option".into());
-            }
-            body[name] = value;
-        }
+        let (body, _, _) = job_options(action, args)?;
         let request = match action {
             "set" => self.client.put(url).json(&body),
             "update" => self.client.patch(url).json(&body),
@@ -575,4 +583,102 @@ impl Console {
         let _ = publish(None).await;
         outcome
     }
+}
+
+fn now_ms() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+fn deadline(text: &str, now: i64) -> Result<i64, Error> {
+    if let Ok(ms) = text.parse::<i64>() {
+        return Ok(ms);
+    }
+    if let Ok(date) =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+    {
+        return Ok((date.unix_timestamp_nanos() / 1_000_000).try_into()?);
+    }
+    let (count, unit) = text
+        .split_at_checked(text.len().saturating_sub(1))
+        .ok_or("invalid duration")?;
+    let unit = match unit {
+        "s" => 1000,
+        "m" => 60000,
+        "h" => 3600000,
+        "d" => 86400000,
+        _ => return Err("invalid deadline".into()),
+    };
+    Ok(count
+        .parse::<i64>()?
+        .checked_mul(unit)
+        .and_then(|n| now.checked_add(n))
+        .ok_or("deadline overflow")?)
+}
+
+fn job_options(action: &str, args: &[&str]) -> Result<(Value, Option<i64>, bool), Error> {
+    let mut body = json!({});
+    let mut mode = None;
+    let mut until = None;
+    let mut wake = false;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        if arg == "--wake-on-terminal" && action == "run" && !wake {
+            wake = true;
+            continue;
+        }
+        let text = args.next().ok_or("missing job option value")?;
+        let (name, value) = match arg {
+            "--label" | "--unit" | "--detail" | "--status" => (&arg[2..], json!(text)),
+            "--done" | "--remaining" | "--total" => {
+                let value = text.parse::<f64>()?;
+                if !value.is_finite() {
+                    return Err("invalid count".into());
+                }
+                (&arg[2..], json!(value))
+            }
+            "--progress" if mode.is_none() && matches!(action, "set" | "run") => {
+                mode = Some(text);
+                continue;
+            }
+            "--until" if until.is_none() => {
+                until = Some(text);
+                continue;
+            }
+            "--run-id" => ("runId", json!(text)),
+            "--expected-run-id" => ("expectedRunId", json!(text)),
+            "--started-at" => ("startedAt", json!(text.parse::<u64>()?)),
+            _ => return Err("invalid job option".into()),
+        };
+        if body.get(name).is_some() {
+            return Err("duplicate job option".into());
+        }
+        body[name] = value;
+    }
+
+    let now = now_ms();
+    let counts = body.get("done").is_some()
+        || body.get("remaining").is_some()
+        || body.get("total").is_some();
+    let end = match (mode, until) {
+        (Some("until"), Some(text)) if !counts => {
+            let end = deadline(text, now)?;
+            let start = body["startedAt"].as_i64().unwrap_or(now);
+            if end <= now || start > now || end > 9007199254740991 {
+                return Err("invalid countdown window".into());
+            }
+            body["unit"] = json!("s");
+            body["total"] = json!((end - start) as f64 / 1000.0);
+            body["remaining"] = json!((end - now) as f64 / 1000.0);
+            Some(end)
+        }
+        (Some("fraction"), None)
+            if body.get("total").is_some()
+                && (body.get("done").is_some() ^ body.get("remaining").is_some()) =>
+        {
+            None
+        }
+        (Some("unknown"), None) if !counts => None,
+        (None, None) if action != "run" => None,
+        _ => return Err("invalid progress mode or counts".into()),
+    };
+    Ok((body, end, wake))
 }
