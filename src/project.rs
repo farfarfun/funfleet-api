@@ -204,6 +204,14 @@ pub(super) async fn read(
             "--exclude-standard",
             "--",
             ".agents/skills",
+            ".agent/skills",
+            "_agent/skills",
+            "_agents/skills",
+            ".grok/skills",
+            ".grok/commands",
+            ".github/skills",
+            ".copilot/skills",
+            ".dsh/skills",
             ".claude/skills",
             ".claude/commands",
             ".codex/skills",
@@ -266,14 +274,25 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
             continue;
         }
         let (prefix, name) = match parts.as_slice() {
-            [".agents" | ".codex", "skills", name, "SKILL.md"] if agent == Agent::Codex => {
-                ("$", Some(*name))
+            [config, "skills", name, "SKILL.md"]
+                if *config == ".agents"
+                    || matches!(
+                        (agent, *config),
+                        (Agent::Codex, ".codex")
+                            | (Agent::Claude, ".claude")
+                            | (Agent::Dsh, ".dsh")
+                            | (Agent::Grok, ".grok")
+                            | (Agent::Copilot, ".github" | ".copilot")
+                            | (Agent::Antigravity, ".agent" | "_agent" | "_agents")
+                    ) =>
+            {
+                (if agent == Agent::Claude { "/" } else { "$" }, Some(*name))
             }
-            [".claude", "skills", name, "SKILL.md"] if agent == Agent::Claude => ("/", Some(*name)),
             [config, commands, folders @ .., file]
                 if matches!(
                     (agent, *config, *commands),
                     (Agent::Claude, ".claude", "commands")
+                        | (Agent::Grok, ".grok", "commands")
                         | (Agent::Opencode, ".opencode", "command")
                 ) =>
             {
@@ -299,7 +318,7 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
         if let Some(name) = name.filter(|name| hub::valid_model(name) && !name.starts_with('.')) {
             choices.insert(
                 format!("{prefix}{name}"),
-                if agent == Agent::Copilot {
+                if agent == Agent::Copilot && prefix == "/" {
                     Origin::ProjectCommand
                 } else {
                     Origin::ProjectSkill
@@ -310,32 +329,71 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
     if std::env::var("FUNFLEET_USER_SUGGESTIONS").as_deref() == Ok("1")
         && let Some(home) = std::env::home_dir()
     {
-        let (config, prefix) = match agent {
-            Agent::Codex => (
-                std::env::var_os("CODEX_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".codex")),
-                "$",
-            ),
-            Agent::Claude => (
-                std::env::var_os("CLAUDE_CONFIG_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".claude")),
-                "/",
-            ),
+        let prefix = if agent == Agent::Claude { "/" } else { "$" };
+        let mut remaining = 512;
+        let shared = home.join(".agents");
+        if !shared.is_symlink() {
+            scan_user(
+                &shared.join("skills"),
+                prefix,
+                true,
+                &mut choices,
+                &mut remaining,
+            );
+            if agent == Agent::Grok {
+                scan_user(
+                    &shared.join("commands"),
+                    "/",
+                    false,
+                    &mut choices,
+                    &mut remaining,
+                );
+            }
+        }
+        let configured = |key: &str, default: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(default))
+        };
+        let config = match agent {
+            Agent::Codex => configured("CODEX_HOME", ".codex"),
+            Agent::Claude => configured("CLAUDE_CONFIG_DIR", ".claude"),
+            Agent::Grok => configured("GROK_HOME", ".grok"),
+            Agent::Dsh => configured("DSH_HOME", ".dsh"),
+            Agent::Copilot => home.join(".copilot"),
+            Agent::Antigravity => {
+                let base = home.join(".gemini");
+                if base.is_symlink() {
+                    return choices;
+                }
+                let cli = base.join("antigravity-cli");
+                if !cli.is_symlink() {
+                    scan_user(
+                        &cli.join("skills"),
+                        prefix,
+                        true,
+                        &mut choices,
+                        &mut remaining,
+                    );
+                }
+                base.join("config")
+            }
             Agent::Opencode => {
-                let base = std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".config"));
+                let base = configured("XDG_CONFIG_HOME", ".config");
                 let dir = base.join("opencode");
                 if base.is_absolute() && !base.is_symlink() && !dir.is_symlink() {
-                    scan_user(&dir.join("command"), "/", false, &mut choices, &mut 512);
+                    scan_user(
+                        &dir.join("command"),
+                        "/",
+                        false,
+                        &mut choices,
+                        &mut remaining,
+                    );
                 }
                 return choices;
             }
             _ => return choices,
         };
-        let mut remaining = 512;
         if config.is_absolute() && !config.is_symlink() {
             scan_user(
                 &config.join("skills"),
@@ -353,15 +411,6 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
                     &mut remaining,
                 );
             }
-        }
-        if agent == Agent::Codex && !home.join(".agents").is_symlink() {
-            scan_user(
-                &home.join(".agents/skills"),
-                prefix,
-                true,
-                &mut choices,
-                &mut remaining,
-            );
         }
     }
     choices
