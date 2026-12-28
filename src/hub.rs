@@ -1930,6 +1930,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
         .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
         .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))
+        .route("/api/sessions/{id}/fork-preview",post(branch::preview))
         .route("/api/sessions/{id}/fork", post(branch::fork))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))

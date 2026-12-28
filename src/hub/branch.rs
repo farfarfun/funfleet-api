@@ -229,6 +229,28 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Fork {
     latest_completed: bool,
+    boundary: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Preview {
+    intent: String,
+}
+
+pub(super) async fn preview(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(source): Path<String>,
+    Json(req): Json<Preview>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if req.intent != "current" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    fork_source(&db, &source)?;
+    messages::fork_preview(&db, &source)
 }
 
 pub(super) fn fork_source(
@@ -253,14 +275,43 @@ pub(super) async fn fork(
     h: HeaderMap,
     Path(source): Path<String>,
     Json(options): Json<Fork>,
-) -> Reply {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    fork_latest(hub, h, source, options)
+        .await
+        .map_err(|status| {
+            if status == StatusCode::PRECONDITION_FAILED {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"Source changed since preview","code":"boundary_moved"})),
+                )
+            } else {
+                (
+                    status,
+                    Json(json!({"error":status.canonical_reason().unwrap_or("Fork failed")})),
+                )
+            }
+        })
+}
+
+async fn fork_latest(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork) -> Reply {
     hub.authorize(&h)?;
     if !options.latest_completed {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let validated = |db: &Connection| {
+        let snapshot = fork_source(db, &source);
+        if let Some(boundary) = &options.boundary {
+            if matches!(snapshot, Err(StatusCode::CONFLICT))
+                || *boundary != messages::fork_boundary(db, &source)?
+            {
+                return Err(StatusCode::PRECONDITION_FAILED);
+            }
+        }
+        snapshot
+    };
     let snapshot = {
         let db = hub.lock()?;
-        fork_source(&db, &source)?
+        validated(&db)?
     };
     let (machine, workspace, native, _) = &snapshot;
     let Json(result) = request_inspection(
@@ -282,7 +333,7 @@ pub(super) async fn fork(
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     // The source may have advanced while the runner was creating the snapshot.
-    if fork_source(&tx,&source)? != snapshot || tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND agent='codex' AND native=?2 UNION ALL SELECT 1 FROM codex_continuations WHERE machine=?1 AND native=?2)",params![machine,child], |r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if validated(&tx)? != snapshot || tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND agent='codex' AND native=?2 UNION ALL SELECT 1 FROM codex_continuations WHERE machine=?1 AND native=?2)",params![machine,child], |r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT);
     }
     let thread = uuid::Uuid::new_v4().to_string();

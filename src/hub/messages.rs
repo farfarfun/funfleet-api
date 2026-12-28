@@ -578,6 +578,34 @@ pub(super) async fn history(
     Ok(Json(json!({"messages":rows,"page":page})))
 }
 
+pub(super) fn fork_boundary(db: &Connection, thread: &str) -> Result<Value, StatusCode> {
+    let (epoch, _, _) = metadata(db, thread)?;
+    let seq: i64 = db
+        .query_row(
+            "SELECT coalesce(max(seq),0) FROM timeline WHERE thread=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
+    Ok(json!({"v":1,"mode":"latestCompleted","epoch":epoch,"tailSeq":seq,"sourceActive":false}))
+}
+
+pub(super) fn fork_preview(db: &Connection, thread: &str) -> Reply {
+    let boundary = fork_boundary(db, thread)?;
+    let kept: i64 = db
+        .query_row(
+            "SELECT count(*) FROM timeline WHERE thread=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
+    let (tail, _) = positions(db, thread, (i64::MAX, i64::MAX), (0, 0), false, 12)?;
+    let rows = envelopes(db, thread, &tail, false)?;
+    Ok(Json(
+        json!({"mode":"latestCompleted","boundary":boundary,"keptTail":rows,"excluded":[],"counts":{"kept":kept,"excluded":0}}),
+    ))
+}
+
 fn metadata(db: &Connection, thread: &str) -> Result<(i64, i64, Option<Position>), StatusCode> {
     let (epoch,revision):(i64,i64)=db.query_row(
         "SELECT coalesce(e.epoch,0),r.head FROM sessions r LEFT JOIN message_epochs e ON e.thread=r.id
