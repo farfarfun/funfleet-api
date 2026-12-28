@@ -159,6 +159,51 @@ pub(super) fn verify(hub: &Hub, token: &str) -> bool {
         && c.exp.checked_sub(c.iat) == Some(LIFE)
 }
 
+pub(super) fn stream_expiry(
+    hub: &Hub,
+    h: &HeaderMap,
+) -> Result<impl Future<Output = ()> + use<>, StatusCode> {
+    hub.authorize(h)?;
+    let token = credential(h)?;
+    let exp = if token == hub.token {
+        None
+    } else {
+        Some(claims(token).ok_or(StatusCode::UNAUTHORIZED)?.exp)
+    };
+    Ok(wait_for_expiry(exp))
+}
+
+async fn wait_for_expiry(exp: Option<u64>) {
+    let Some(exp) = exp else {
+        return std::future::pending().await;
+    };
+    if let Ok(delay) =
+        (UNIX_EPOCH + std::time::Duration::from_secs(exp)).duration_since(SystemTime::now())
+    {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+#[tokio::test]
+async fn expired_stream_stops_before_replay() {
+    use futures_util::stream;
+    let replay = || stream::iter([1, 2]);
+    assert!(
+        replay()
+            .take_until(wait_for_expiry(Some(0)))
+            .collect::<Vec<_>>()
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        replay()
+            .take_until(wait_for_expiry(None))
+            .collect::<Vec<_>>()
+            .await,
+        vec![1, 2]
+    );
+}
+
 pub(super) async fn pairing(Tenant(hub): Tenant, h: HeaderMap) -> LoginResult {
     use axum::response::IntoResponse;
     use ring::rand::SecureRandom;

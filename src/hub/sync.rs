@@ -25,6 +25,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         END;
         CREATE TEMP TRIGGER queue_consumed AFTER UPDATE OF started ON sessions
         WHEN OLD.started IS NULL AND NEW.started IS NOT NULL BEGIN
+          INSERT INTO broadcast(kind,target) SELECT 'scheduled-matured',NEW.thread WHERE NEW.scheduled IS NOT NULL;
           INSERT INTO broadcast(kind,target,payload)
           SELECT 'messages-consumed',thread,json_object('type','messages-consumed','sessionId',thread,'localIds',json_array(local),'invokedAt',NEW.started*1000)
           FROM message_keys WHERE delivery=NEW.id AND thread=NEW.thread;
@@ -35,8 +36,10 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
           SELECT 'messages-consumed',thread,json_object('type','messages-consumed','sessionId',thread,'localIds',json_array(local),'invokedAt',NEW.accepted_at)
           FROM message_keys WHERE delivery=NEW.id;
         END;
-        CREATE TEMP TRIGGER steer_uncertain AFTER UPDATE OF state ON sessions
+        CREATE TEMP TRIGGER session_ended AFTER UPDATE OF state ON sessions
         WHEN OLD.state='running' AND NEW.state!='running' BEGIN
+          INSERT INTO broadcast(kind,target,payload) VALUES('session-ended',NEW.thread,
+            json_object('type','session-ended','sessionId',NEW.thread,'reason',CASE NEW.state WHEN 'done' THEN 'completed' WHEN 'failed' THEN 'error' ELSE 'terminated' END));
           INSERT INTO broadcast(kind,target,payload)
           SELECT 'messages-indeterminate',k.thread,json_object('type','messages-indeterminate','sessionId',k.thread,'localIds',json_array(k.local))
           FROM message_keys k JOIN steering t ON t.id=k.delivery WHERE t.task=NEW.id AND t.state='pending' AND k.thread=NEW.thread;
@@ -161,7 +164,7 @@ pub(super) async fn events(
     h: HeaderMap,
     Query(filter): Query<Filter>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    hub.authorize(&h)?;
+    let expiry = auth::stream_expiry(&hub, &h)?;
     let changes = hub.changes.subscribe();
     let (floor, head): (i64, i64) = {
         let db = hub.lock()?;
@@ -245,5 +248,5 @@ pub(super) async fn events(
         };
         Some((Ok::<_, std::convert::Infallible>(event), s))
     });
-    Ok(Sse::new(stream))
+    Ok(Sse::new(stream.take_until(expiry)))
 }

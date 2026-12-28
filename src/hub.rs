@@ -31,6 +31,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -98,7 +99,7 @@ async fn events(
     h: HeaderMap,
     Query(query): Query<Cursor>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    hub.authorize(&h)?;
+    let expiry = auth::stream_expiry(&hub, &h)?;
     let generation = hub.generation;
     let mut rx = hub.changes.subscribe();
     let current = *rx.borrow_and_update();
@@ -129,7 +130,7 @@ async fn events(
             (rx, Some(revision)),
         ))
     });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(stream.take_until(expiry)).keep_alive(KeepAlive::default()))
 }
 
 impl Hub {
