@@ -89,7 +89,7 @@ pub(super) async fn create(
         return Err(conflict);
     }
     // Imported turns have no runner start time. Never include uninvoked queued input.
-    let invoked = "thread=?1 AND id NOT GLOB 'job-wake:*' AND (started IS NOT NULL OR
+    let invoked = "thread=?1 AND id NOT GLOB 'job-wake:*' AND id NOT GLOB 'hapi-receipt:*' AND (started IS NOT NULL OR
         (state='done' AND EXISTS(SELECT 1 FROM imported WHERE thread=?1)))";
     let cutoff = if req.message_id.is_some() || req.message_local_id.is_some() {
         let n: i64 = tx
