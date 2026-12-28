@@ -162,6 +162,7 @@ fn query(
 struct Filter {
     q: Option<String>,
     compact: Option<bool>,
+    progress: Option<String>,
     notes: Option<bool>,
     thread: Option<String>,
     offset: Option<u32>,
@@ -175,6 +176,12 @@ struct Filter {
 async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
+    let progress = match f.progress.as_deref() {
+        None | Some("off") => 0,
+        Some("jobs") => 1,
+        Some("all") => 2,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     let controlled: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM terminal_control WHERE thread=?1 AND expires>unixepoch())",
@@ -197,8 +204,10 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
         WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2)) OR EXISTS(
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
-        ORDER BY r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
-        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact])?;
+        ORDER BY (r.archived=0 AND ?8>0 AND ((?8=2 AND latest.active) OR EXISTS(
+          SELECT 1 FROM session_jobs WHERE thread=r.id AND body->>'status'='running'))) DESC,
+          r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
+        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact,progress])?;
     let notes = if f.notes == Some(true)
         && let Some(id) = &f.thread
     {
