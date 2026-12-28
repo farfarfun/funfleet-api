@@ -66,11 +66,14 @@ pub(super) async fn get(
     Tenant(hub): Tenant,
     State(registry): State<Registry>,
     h: HeaderMap,
-) -> Reply {
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
     hub.authorize(&h)?;
     let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
     let db = owner.lock()?;
-    Ok(Json(settings(&db, hub.owner)?))
+    Ok((
+        [("cache-control", "no-store")],
+        Json(settings(&db, hub.owner)?),
+    ))
 }
 
 // Existing and explicitly requested locks are 1. Only 2 is owned by name_once.
