@@ -88,6 +88,7 @@ struct Filter {
     offset: Option<u32>,
     unread: Option<bool>,
     active: Option<bool>,
+    exact: Option<String>,
     before: Option<i64>,
     archived: Option<bool>,
 }
@@ -107,10 +108,10 @@ async fn snapshot(State(hub): State<Shared>, h: HeaderMap, Query(f): Query<Filte
         'unread',latest.unread,'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
-        WHERE r.archived=?1 AND latest.unread>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.title),lower(?2)) OR EXISTS(
+        WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND latest.unread>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2)) OR EXISTS(
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
         ORDER BY r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
-        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false)])?;
+        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact])?;
     let messages = query(&db,
         "SELECT json_object('id',id,'seq',rowid,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
@@ -127,6 +128,7 @@ async fn snapshot(State(hub): State<Shared>, h: HeaderMap, Query(f): Query<Filte
 struct Create {
     id: String,
     thread: Option<String>,
+    title: Option<String>,
     machine: String,
     agent: Agent,
     prompt: String,
@@ -151,6 +153,10 @@ async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>
             .as_deref()
             .is_some_and(|e| !matches!(e, "low" | "medium" | "high"))
         || (req.agent.acp().is_some() && req.effort.is_some())
+        || req
+            .title
+            .as_ref()
+            .is_some_and(|s| req.thread.is_some() || s.len() > 512 || s.trim().is_empty())
         || req.prompt.trim().is_empty()
         || req.prompt.len() > 16384
         || req
@@ -169,19 +175,20 @@ async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>
         thread,
         req.scheduled,
         req.model,
-        req.effort
+        req.effort,
+        req.title
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND seen>=unixepoch()-15 AND value=?3)
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
         AND agent=?3 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8)",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();

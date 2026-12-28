@@ -155,8 +155,7 @@ async fn execute(
         resume,
     }
 }
-pub async fn runner(root: PathBuf) -> Result<(), Error> {
-    let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
+pub(super) fn connection() -> Result<(Client, Url), Error> {
     let base =
         Url::parse(&env::var("FUNFLEET_URL").unwrap_or_else(|_| "http://127.0.0.1:7310".into()))?;
     if base.scheme() != "https"
@@ -164,11 +163,16 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
     {
         return Err("remote runners require HTTPS".into());
     }
-    let endpoint = base.join("/api/v1/poll")?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
         .build()?;
+    Ok((client, base))
+}
+pub async fn runner(root: PathBuf) -> Result<(), Error> {
+    let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
+    let (client, base) = connection()?;
+    let endpoint = base.join("/api/v1/poll")?;
     let mut agents = vec![];
     let mut enabled = vec![Agent::Codex, Agent::Claude, Agent::Pi];
     if let Ok(config) = env::var("FUNFLEET_ACP") {
