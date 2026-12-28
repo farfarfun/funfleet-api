@@ -5,6 +5,7 @@ mod machine;
 mod read;
 mod scratch;
 mod settings;
+mod steer;
 use super::*;
 use axum::{
     Json, Router,
@@ -185,7 +186,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let receipt = if f.before.is_none()
@@ -528,6 +529,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             ],
         )
         .map_err(|_| INTERNAL)?;
+        if updated == 1 {
+            steer::settle(&tx, &report.id, request.steer_ack.as_ref())?;
+        }
         if updated == 1
             && let Some(usage) = usage
         {
@@ -549,8 +553,8 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         }
         if db
             .execute(
-                "UPDATE sessions SET output=?1,tools=?4 WHERE id=?2 AND machine=?3 AND state='running'",
-                params![progress.output, progress.id, name,tools],
+                "UPDATE sessions SET output=?1,tools=?4,steerable=?5 WHERE id=?2 AND machine=?3 AND state='running'",
+                params![progress.output, progress.id, name,tools,progress.steerable],
             )
             .map_err(|_| INTERNAL)?
             == 0
@@ -558,6 +562,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             return Ok(Json(json!({"stop":progress.id})));
         }
         hub.notify();
+        steer::settle(&db, &progress.id, request.steer_ack.as_ref())?;
         if let Some(ask) = progress.ask {
             if ask.details.len() > 16384 || uuid::Uuid::parse_str(&ask.key).is_err() {
                 return Err(StatusCode::BAD_REQUEST);
@@ -580,8 +585,14 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                 .map_err(|_| StatusCode::CONFLICT)?;
             return Ok(Json(json!({"key":ask.key,"allow":allow,"answer":answer})));
         }
-        db.execute("DELETE FROM approvals WHERE task=?1", [progress.id])
+        db.execute("DELETE FROM approvals WHERE task=?1", [&progress.id])
             .map_err(|_| INTERNAL)?;
+        if progress.steerable {
+            let next=query(&db,"SELECT json_object('id',id,'text',body) FROM steering WHERE task=?1 AND state='pending'",[&progress.id])?.pop();
+            if let Some(next) = next {
+                return Ok(Json(json!({"steer":next})));
+            }
+        }
         return Ok(Json(Value::Null));
     }
     if request.busy {
@@ -739,6 +750,12 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 10 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN tools TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version=11; COMMIT;")?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 11 {
+        db.execute_batch("BEGIN IMMEDIATE;
+        ALTER TABLE sessions ADD COLUMN steerable INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE steering(id TEXT PRIMARY KEY,task TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending');
+        CREATE INDEX steering_task ON steering(task); PRAGMA user_version=12; COMMIT;")?;
+    }
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
             INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
@@ -829,6 +846,7 @@ pub async fn hub() -> Result<(), Error> {
         .route("/api/v1/machines/{name}/project", post(inspect))
         .route("/api/v1/runner", get(machine::status))
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
+        .route("/api/v1/sessions/{id}/steer", post(steer::submit))
         .route("/api/v1/poll", post(poll))
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));

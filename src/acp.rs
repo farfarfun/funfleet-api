@@ -5,6 +5,8 @@ use std::{io, path::PathBuf, time::Duration};
 use tokio::{process::Command, sync::watch};
 
 pub(super) struct Approval {
+    pub steers: watch::Receiver<Option<Steer>>,
+    pub ack: watch::Sender<Option<SteerAck>>,
     pub tools: tools::Updates,
     pub asks: watch::Sender<Option<Ask>>,
     pub decisions: watch::Receiver<Option<(String, bool, Option<String>)>>,

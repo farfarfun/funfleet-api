@@ -297,6 +297,7 @@ async fn run_slot(
     parallel: u8,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        steer_ack: None,
         tools: vec![],
         workspaces: Some(roots.keys().cloned().collect()),
         parallel: Some(parallel),
@@ -312,6 +313,8 @@ async fn run_slot(
     let mut updates = watch::channel(String::new()).1;
     let (tools, tool_changes) = watch::channel(Vec::new());
     let (asks, requests) = watch::channel(None);
+    let (steer, steers) = watch::channel(None::<Steer>);
+    let (ack, acks) = watch::channel(None::<SteerAck>);
     let (decide, decisions) = watch::channel(None);
     loop {
         if worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -327,6 +330,7 @@ async fn run_slot(
         } else {
             pending.tools.clear();
         }
+        pending.steer_ack = acks.borrow().clone();
         let response = client
             .post(endpoint.clone())
             .bearer_auth(token)
@@ -356,6 +360,17 @@ async fn run_slot(
                             next["answer"].as_str().map(String::from),
                         )));
                     }
+                    if let Ok(input) = serde_json::from_value::<Steer>(next["steer"].clone())
+                        && pending.progress.is_some()
+                    {
+                        steer.send_if_modified(|prev| {
+                            if prev.as_ref().is_some_and(|p| p.id == input.id) {
+                                return false;
+                            }
+                            *prev = Some(input);
+                            true
+                        });
+                    }
                     pending.report = None;
                     pending.result = None;
                     if pending.project
@@ -368,6 +383,8 @@ async fn run_slot(
                         && worker.is_none()
                     {
                         tools.send_replace(vec![]);
+                        steer.send_replace(None);
+                        ack.send_replace(None);
                         let Some(root) = roots.get(&task.workspace) else {
                             pending.report = Some(Report {
                                 usage: None,
@@ -380,6 +397,8 @@ async fn run_slot(
                         };
                         pending.busy = true;
                         pending.progress = Some(Progress {
+                            steerable: task.agent == Agent::Codex
+                                && env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1"),
                             ask: None,
                             id: task.id.clone(),
                             output: String::new(),
@@ -389,6 +408,8 @@ async fn run_slot(
                         asks.send_replace(None);
                         decide.send_replace(None);
                         let approval = acp::Approval {
+                            steers: steers.clone(),
+                            ack: ack.clone(),
                             tools: tools.clone(),
                             asks: asks.clone(),
                             decisions: decisions.clone(),

@@ -95,6 +95,7 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    steer_ack: Option<SteerAck>,
     #[serde(default)]
     tools: Vec<tools::Tool>,
     workspaces: Option<Vec<String>>,
@@ -110,6 +111,8 @@ struct Poll {
 
 #[derive(Serialize, Deserialize)]
 struct Progress {
+    #[serde(default)]
+    steerable: bool,
     ask: Option<Ask>,
     id: String,
     output: String,
@@ -121,4 +124,15 @@ struct Ask {
     question: bool,
     key: String,
     details: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Steer {
+    id: String,
+    text: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct SteerAck {
+    id: String,
+    accepted: bool,
 }

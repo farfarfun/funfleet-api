@@ -8,38 +8,39 @@ async fn send(io: &mut Lines, body: Value) -> io::Result<()> {
     io.send(&serde_json::to_vec(&body)?).await
 }
 
-async fn receive(io: &mut Lines) -> io::Result<Value> {
-    loop {
-        let event: Value = serde_json::from_slice(&io.receive().await?)?;
-        if event["method"] == "item/tool/requestUserInput" && event.get("id").is_some() {
-            return Ok(event);
-        }
-        if event.get("method").is_some() && event.get("id").is_some() {
-            // A read-only run never upgrades permissions on a server request.
-            let answer = match event["method"].as_str() {
-                Some(
-                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
-                ) => json!({"id":event["id"],"result":{"decision":"decline"}}),
-                _ => {
-                    json!({"id":event["id"],"error":{"code":-32601,"message":"Unsupported request"}})
-                }
-            };
-            send(io, answer).await?;
-            continue;
-        }
-        if let Some(message) = event["error"]["message"].as_str() {
-            return Err(io::Error::other(
-                message.chars().take(512).collect::<String>(),
-            ));
-        }
-        return Ok(event);
+async fn decode(io: &mut Lines, line: &[u8]) -> io::Result<Option<Value>> {
+    let event: Value = serde_json::from_slice(line)?;
+    if event["method"] == "item/tool/requestUserInput" && event.get("id").is_some() {
+        return Ok(Some(event));
     }
+    if event.get("method").is_some() && event.get("id").is_some() {
+        // A read-only run never upgrades permissions on a server request.
+        let answer = match event["method"].as_str() {
+            Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval") => {
+                json!({"id":event["id"],"result":{"decision":"decline"}})
+            }
+            _ => {
+                json!({"id":event["id"],"error":{"code":-32601,"message":"Unsupported request"}})
+            }
+        };
+        send(io, answer).await?;
+        return Ok(None);
+    }
+    if let Some(message) = event["error"]["message"].as_str() {
+        return Err(io::Error::other(
+            message.chars().take(512).collect::<String>(),
+        ));
+    }
+    Ok(Some(event))
 }
 
 async fn call(io: &mut Lines, id: u32, method: &str, params: Value) -> io::Result<Value> {
     send(io, json!({"id":id,"method":method,"params":params})).await?;
     loop {
-        let event = receive(io).await?;
+        let line = io.receive().await?;
+        let Some(event) = decode(io, &line).await? else {
+            continue;
+        };
         if event.get("method").is_some() && event.get("id").is_some() {
             send(
                 io,
@@ -109,8 +110,34 @@ pub(super) async fn execute(
             .as_str()
             .ok_or_else(|| io::Error::other("missing Codex turn"))?;
         let mut finished = String::new();
+        let mut inflight = None::<String>;
         loop {
-            let event = receive(&mut io).await?;
+            let line = tokio::select! {
+                data=io.receive()=>data?,
+                changed=approval.steers.changed(),if inflight.is_none()=>{
+                    changed.map_err(|_|io::Error::other("Runner closed"))?;
+                    let Some(input)=approval.steers.borrow_and_update().clone()else{continue};
+                    send(&mut io,json!({"id":input.id,"method":"turn/steer","params":{
+                        "threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":input.text}]
+                    }})).await?;
+                    inflight=Some(input.id);
+                    continue;
+                }
+            };
+            if let Some(id) = &inflight {
+                let event: Value = serde_json::from_slice(&line)?;
+                if event.get("method").is_none() && event["id"] == id.as_str() {
+                    approval.ack.send_replace(Some(SteerAck {
+                        id: id.clone(),
+                        accepted: event["result"]["turnId"] == turn,
+                    }));
+                    inflight = None;
+                    continue;
+                }
+            }
+            let Some(event) = decode(&mut io, &line).await? else {
+                continue;
+            };
             let p = &event["params"];
             if event["method"] == "item/tool/requestUserInput" && event.get("id").is_some() {
                 let mut answers = json!({});
