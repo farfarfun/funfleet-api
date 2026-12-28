@@ -6,6 +6,9 @@ use tokio::process::Command;
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
     Quotas,
+    Paths {
+        paths: Vec<String>,
+    },
     ForkSnapshot {
         workspace: String,
         native: String,
@@ -66,6 +69,12 @@ pub(super) fn valid_path(path: &str) -> bool {
 impl View {
     pub fn valid(&self) -> bool {
         match self {
+            View::Paths { paths } => {
+                (1..=1000).contains(&paths.len())
+                    && paths
+                        .iter()
+                        .all(|p| valid_path(p.strip_suffix('/').unwrap_or(p)))
+            }
             View::LocalHistory {
                 agent,
                 workspace,
@@ -164,6 +173,18 @@ pub(super) async fn read(
         descriptions: BTreeMap::new(),
         output: "Project inspection disabled or invalid".into(),
     };
+    if let View::Paths { paths } = &request.view {
+        #[cfg(unix)]
+        if request.view.valid()
+            && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && let Ok(Some(flags)) =
+                tokio::time::timeout(Duration::from_secs(8), existing_paths(roots, paths)).await
+        {
+            result.output = serde_json::json!(flags).to_string();
+            result.success = true;
+        }
+        return result;
+    }
     let alias = match &request.view {
         View::ForkSnapshot { workspace, .. }
         | View::LocalHistory { workspace, .. }
@@ -250,7 +271,10 @@ pub(super) async fn read(
     };
     let mut cmd = git(root);
     match &request.view {
-        View::ForkSnapshot { .. } | View::Quotas | View::LocalHistory { .. } => unreachable!(),
+        View::Paths { .. }
+        | View::ForkSnapshot { .. }
+        | View::Quotas
+        | View::LocalHistory { .. } => unreachable!(),
         View::File { path, limit, .. } => {
             result.output = if std::env::var("FUNFLEET_PROJECT_FILES").as_deref() != Ok("1") {
                 "access-denied".into()
@@ -474,14 +498,65 @@ async fn read_file(
 }
 
 #[cfg(unix)]
-fn read_regular(root: &std::path::Path, path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+async fn existing_paths(
+    roots: &BTreeMap<String, PathBuf>,
+    paths: &[String],
+) -> Option<Vec<Option<bool>>> {
+    let mut flags = vec![None; paths.len()];
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (index, path) in paths.iter().enumerate() {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let (alias, relative) = path.split_once('/').unwrap_or((path, ""));
+        if let Some(root) = roots.get(alias) {
+            if relative.is_empty() {
+                flags[index] = Some(root.is_dir());
+            } else {
+                groups.entry(root).or_default().push((index, relative));
+            }
+        }
+    }
+    for (root, items) in groups {
+        if !root.join(".git").exists() {
+            return None;
+        }
+        let mut cmd = git(root);
+        cmd.args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ]);
+        let (true, output) = funfleet_core::capture(cmd, "", 65536, Duration::from_secs(4))
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        let mut visible = std::collections::HashSet::new();
+        for file in output.split_terminator('\0') {
+            visible.insert(file);
+            for (i, _) in file.match_indices('/') {
+                visible.insert(&file[..i]);
+            }
+        }
+        for (index, path) in items {
+            flags[index] = Some(
+                visible.contains(path)
+                    && open_project_path(root, path)
+                        .and_then(|file| file.metadata().map_err(|_| "read-failed"))
+                        .is_ok_and(|m| m.is_dir() || (m.is_file() && !paths[index].ends_with('/'))),
+            );
+        }
+    }
+    Some(flags)
+}
+
+#[cfg(unix)]
+fn open_project_path(root: &std::path::Path, path: &str) -> Result<std::fs::File, &'static str> {
     use std::{
         fs::File,
-        io::Read,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::fs::MetadataExt,
-        },
+        os::fd::{AsRawFd, FromRawFd},
     };
     let mut file = File::open(root).map_err(|_| "access-denied")?;
     let mut parts = path.split('/').peekable();
@@ -499,6 +574,13 @@ fn read_regular(root: &std::path::Path, path: &str, limit: usize) -> Result<Vec<
         // openat returned a new owned descriptor.
         file = unsafe { File::from_raw_fd(fd) };
     }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn read_regular(root: &std::path::Path, path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let file = open_project_path(root, path)?;
     let meta = file.metadata().map_err(|_| "read-failed")?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err("not-regular-file");

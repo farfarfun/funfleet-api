@@ -1098,6 +1098,48 @@ struct MachineDirectory {
     include_hidden: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachinePaths {
+    paths: Vec<String>,
+}
+
+async fn machine_paths(
+    tenant: Tenant,
+    h: HeaderMap,
+    name: Path<String>,
+    Json(MachinePaths { paths }): Json<MachinePaths>,
+) -> Reply {
+    let Json(data) = inspect(
+        tenant,
+        h,
+        name,
+        Json(project::View::Paths {
+            paths: paths.clone(),
+        }),
+    )
+    .await?;
+    if !data.success {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let flags: Vec<Option<bool>> =
+        serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if flags.len() != paths.len() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let mut exists = serde_json::Map::new();
+    let mut outside = Vec::new();
+    for (path, flag) in paths.into_iter().zip(flags) {
+        if flag.is_none() {
+            outside.push(path.clone());
+        }
+        exists.insert(path, Value::Bool(flag.unwrap_or(false)));
+    }
+    Ok(Json(
+        json!({"exists":exists,"outsideWorkspaceRoots":outside}),
+    ))
+}
+
 async fn machine_directory(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -1376,7 +1418,7 @@ async fn inspect(
     if !view.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND (CASE WHEN ?2 THEN quotas ELSE project END) AND seen>=unixepoch()-15)",params![name,matches!(view,project::View::Quotas)],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
+    if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND (CASE WHEN ?2 THEN quotas WHEN ?3 THEN project AND project_paths ELSE project END) AND seen>=unixepoch()-15)",params![name,matches!(view,project::View::Quotas),matches!(view,project::View::Paths{..})],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
     if let project::View::LocalHistory{workspace,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -1451,6 +1493,8 @@ async fn poll(
                     request.quotas
                 } else if matches!(item.job.view, project::View::ForkSnapshot { .. }) {
                     request.project && request.pinned_fork
+                } else if matches!(item.job.view, project::View::Paths { .. }) {
+                    request.project && request.project_paths
                 } else {
                     request.project
                 }
@@ -1530,7 +1574,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16)",
         params![
             name,
             agents,
@@ -1539,7 +1583,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1830,7 +1874,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -2236,6 +2280,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/voice/transcription",post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26*1024*1024)))
         .route("/api/usage/quotas",get(quotas::all))
         .route("/api/machines",get(machine::list))
+        .route("/api/machines/{id}/paths/exists",post(machine_paths))
         .route("/api/machines/{id}/list-directory",post(machine_directory))
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))
         .route("/api/sessions/{id}/codex-models",get(machine::codex_models))

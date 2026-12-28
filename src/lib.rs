@@ -153,6 +153,8 @@ struct Poll {
     #[serde(default)]
     codex_tiers: bool,
     #[serde(default)]
+    project_paths: bool,
+    #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,
     version: Option<String>,
