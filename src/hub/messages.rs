@@ -296,7 +296,7 @@ pub(super) async fn history(
         .prepare(&sql)
         .map_err(|_| INTERNAL)?
         .query_map(
-            params![thread, from.0, from.1, end.0, end.1, limit + 1],
+            params![thread, from.0, from.1, end.0, end.1, limit as i64 + 1],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
         .map_err(|_| INTERNAL)?
