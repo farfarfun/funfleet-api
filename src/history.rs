@@ -204,7 +204,9 @@ fn inline_images(body: &Value) -> Result<Vec<attachments::File>, Error> {
 pub(super) fn local_id(agent: Agent, id: &str) -> bool {
     match agent {
         Agent::Opencode => opencode_id(id),
-        Agent::Pi | Agent::Claude => uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id),
+        Agent::Pi | Agent::Claude | Agent::Codex => {
+            uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
+        }
         _ => false,
     }
 }
@@ -213,8 +215,9 @@ fn transcripts(
     agent: Agent,
     root: &Path,
     workspace: &str,
-) -> Result<std::collections::BTreeMap<String, (History, u64)>, Error> {
+) -> Result<std::collections::BTreeMap<String, (History, u64, String)>, Error> {
     let key = match agent {
+        Agent::Codex => "FUNFLEET_CODEX_HISTORY",
         Agent::Pi => "FUNFLEET_PI_HISTORY",
         Agent::Claude => "FUNFLEET_CLAUDE_HISTORY",
         _ => return Err("unsupported transcript source".into()),
@@ -256,7 +259,14 @@ fn transcripts(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
         if found
-            .insert(body.native.clone(), (body, modified))
+            .insert(
+                body.native.clone(),
+                (
+                    body,
+                    modified,
+                    entry.file_name().to_string_lossy().into_owned(),
+                ),
+            )
             .is_some()
         {
             return Err("duplicate native session".into());
@@ -284,8 +294,8 @@ pub(super) async fn local_history(
         files = transcripts(agent, root, workspace)?;
         if ids.is_none() {
             let mut rows: Vec<_> = files.into_values().collect();
-            rows.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
-            return Ok(serde_json::to_string(&rows.iter().take(100).map(|(body,time)|serde_json::json!({"id":body.native,"title":body.turns[0].prompt.chars().take(80).collect::<String>(),"modifiedAt":time,"cwd":workspace})).collect::<Vec<_>>())?);
+            rows.sort_by_key(|(_, time, _)| std::cmp::Reverse(*time));
+            return Ok(serde_json::to_string(&rows.iter().take(100).map(|(body,time,file)|serde_json::json!({"id":body.native,"title":body.turns[0].prompt.chars().take(80).collect::<String>(),"modifiedAt":time,"cwd":workspace,"file":file})).collect::<Vec<_>>())?);
         }
         None
     };

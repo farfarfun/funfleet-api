@@ -218,6 +218,12 @@ pub(super) async fn selected(
     Json(q): Json<Selection>,
 ) -> Reply {
     let machine = q.machine_id;
+    let mut ids = q.session_ids;
+    let mut seen = std::collections::HashSet::new();
+    if ids.len() > 8 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    ids.retain(|id| seen.insert(id.clone()));
     let Json(data) = inspect(
         tenant,
         h,
@@ -225,7 +231,7 @@ pub(super) async fn selected(
         Json(project::View::LocalHistory {
             agent,
             workspace: q.cwd.unwrap_or_else(|| "default".into()),
-            ids: Some(q.session_ids),
+            ids: Some(ids.clone()),
         }),
     )
     .await?;
@@ -233,7 +239,15 @@ pub(super) async fn selected(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let results: Vec<Value> = serde_json::from_str(&data.output).map_err(|_| INTERNAL)?;
-    Ok(Json(
-        json!({"machineId":machine,"success":results.iter().all(|r|r.get("error").is_none()),"results":results}),
-    ))
+    let mut response = json!({"machineId":machine,"success":results.iter().all(|r|r.get("error").is_none()),"results":results});
+    if agent == Agent::Codex {
+        let synced: Vec<_> = results
+            .iter()
+            .filter_map(|r| r["hapiSessionId"].as_str())
+            .collect();
+        response["sessionIds"] = json!(ids);
+        response["hapiSessionIds"] = json!(synced);
+        response["syncedCount"] = json!(synced.len());
+    }
+    Ok(Json(response))
 }

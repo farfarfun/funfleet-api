@@ -41,8 +41,10 @@ impl View {
                 workspace,
                 ids,
             } => {
-                matches!(agent, Agent::Opencode | Agent::Pi | Agent::Claude)
-                    && !workspace.is_empty()
+                matches!(
+                    agent,
+                    Agent::Opencode | Agent::Pi | Agent::Claude | Agent::Codex
+                ) && !workspace.is_empty()
                     && workspace.len() <= 64
                     && ids.as_ref().is_none_or(|v| {
                         (1..=8).contains(&v.len())

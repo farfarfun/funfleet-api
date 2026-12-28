@@ -1435,6 +1435,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/machines/{name}/project", post(inspect))
         .route("/api/opencode/sessions",get(import::list).layer(axum::Extension(Agent::Opencode)))
         .route("/api/opencode/import-sessions",post(import::selected).layer(axum::Extension(Agent::Opencode)))
+        .route("/api/codex/sessions",get(import::list).layer(axum::Extension(Agent::Codex)))
+        .route("/api/codex/sync-session",post(import::selected).layer(axum::Extension(Agent::Codex)))
         .route("/api/pi/sessions",get(import::list).layer(axum::Extension(Agent::Pi)))
         .route("/api/pi/import-sessions",post(import::selected).layer(axum::Extension(Agent::Pi)))
         .route("/api/claude/sessions",get(import::list).layer(axum::Extension(Agent::Claude)))
