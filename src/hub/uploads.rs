@@ -63,7 +63,7 @@ pub(super) async fn upload(
     let path = format!("upload:{}", uuid::Uuid::new_v4());
     if db.execute("INSERT INTO uploads SELECT ?1,?2,?3,?4,?5,?6,unixepoch()+1800
         WHERE (SELECT count(*) FROM uploads)<128 AND (SELECT coalesce(sum(size),0) FROM uploads)+?5<=16777216",
-        params![path,thread,file.name,file.mime,size,file.data]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::TOO_MANY_REQUESTS)}
+        params![path,thread,file.name,file.mime,size as i64,file.data]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::TOO_MANY_REQUESTS)}
     Ok(Json(json!({"success":true,"path":path})))
 }
 
@@ -103,7 +103,7 @@ pub(super) fn take(
         if metadata.iter().any(|v: &Value| v["id"] == id) {
             return Err(bad);
         }
-        let (file, size): (attachments::File, usize) = db
+        let (file, size): (attachments::File, i64) = db
             .query_row(
                 "DELETE FROM uploads WHERE path=?1 AND thread=?2 AND expires>unixepoch()
             RETURNING name,mime,content,size",
