@@ -310,14 +310,20 @@ impl Session {
         if init["protocolVersion"] != 1 {
             return Err(io::Error::other("unsupported ACP version"));
         }
-        let load = init["agentCapabilities"]["loadSession"] == true;
+        let capabilities = &init["agentCapabilities"];
+        let restore = if capabilities["loadSession"] == true {
+            Some("session/load")
+        } else if capabilities["sessionCapabilities"]["resume"].is_object() {
+            Some("session/resume")
+        } else {
+            None
+        };
         let mut options = json!({"cwd":root,"mcpServers":[]});
         let (session, mut config) = if let Some(id) = &task.resume {
-            if !load {
-                return Err(io::Error::other("agent cannot load sessions"));
-            }
+            let method =
+                restore.ok_or_else(|| io::Error::other("agent cannot restore sessions"))?;
             options["sessionId"] = json!(id);
-            (id.clone(), self.call(2, "session/load", options).await?)
+            (id.clone(), self.call(2, method, options).await?)
         } else {
             let created = self.call(2, "session/new", options).await?;
             let id = created["sessionId"]
@@ -355,7 +361,7 @@ impl Session {
         if task.agent == Agent::Opencode && self.usage.as_ref().is_some_and(|u| u.turns.is_none()) {
             self.usage = opencode_usage(&result["usage"]);
         }
-        Ok(load.then_some(session))
+        Ok(restore.map(|_| session))
     }
 }
 
