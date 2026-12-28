@@ -520,6 +520,51 @@ async fn import_at(
     submit(body, token, images, tools).await
 }
 
+// Pi resumes the last entry. Keep only its ancestors, never sibling prompts.
+fn pi_branch(input: &str) -> Result<String, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        id: String,
+        parent_id: Option<String>,
+        r#type: String,
+    }
+    let mut lines = input.lines().filter(|line| !line.trim().is_empty());
+    let header = lines.next().ok_or("missing Pi session header")?;
+    if serde_json::from_str::<Value>(header)?["type"] != "session" {
+        return Err("missing Pi session header".into());
+    }
+    let mut tree = std::collections::HashMap::new();
+    let mut leaf = None;
+    for line in lines {
+        let entry: Entry = serde_json::from_str(line)?;
+        if entry.r#type == "session"
+            || entry.id.is_empty()
+            || entry.id.len() > 256
+            || tree.len() >= 100000
+            || entry
+                .parent_id
+                .as_ref()
+                .is_some_and(|p| !tree.contains_key(p))
+            || tree
+                .insert(entry.id.clone(), (entry.parent_id, line))
+                .is_some()
+        {
+            return Err("invalid Pi history tree".into());
+        }
+        leaf = Some(entry.id);
+    }
+    let mut selected = Vec::new();
+    while let Some(id) = leaf {
+        let (parent, line) = tree.remove(&id).ok_or("missing Pi entry")?;
+        selected.push(line);
+        leaf = parent;
+    }
+    selected.push(header);
+    selected.reverse();
+    Ok(selected.join("\n"))
+}
+
 fn transcript(
     agent: Agent,
     root: &Path,
@@ -539,17 +584,13 @@ fn transcript(
         return Err("transcript exceeds 16 MiB".into());
     }
     let mut native = None;
-    let mut previous = Value::Null;
+    if agent == Agent::Pi {
+        input = pi_branch(&input)?;
+    }
     let mut turns = Vec::<Turn>::new();
     for line in input.lines().filter(|s| !s.trim().is_empty()) {
         let row: Value = serde_json::from_str(line)?;
         let kind = row["type"].as_str().unwrap_or_default();
-        if agent == Agent::Pi && kind != "session" {
-            if native.is_none() || !row["id"].is_string() || row["parentId"] != previous {
-                return Err("non-linear Pi history requires explicit branch selection".into());
-            }
-            previous = row["id"].clone();
-        }
         let payload = &row["payload"];
         let meta = match (agent, kind) {
             (Agent::Pi, "session") => {
