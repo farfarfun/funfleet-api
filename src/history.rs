@@ -230,6 +230,13 @@ fn transcripts(
     }
     let mut found = std::collections::BTreeMap::new();
     let mut budget = 64 * 1024 * 1024u64;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     for (index, entry) in dir.read_dir()?.enumerate() {
         if index >= 1024 {
             return Err("too many directory entries".into());
@@ -239,14 +246,21 @@ fn transcripts(
         if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let meta = entry.metadata()?;
+        let Ok(file) = options.open(&path) else {
+            continue;
+        };
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            continue;
+        }
         budget = budget
             .checked_sub(meta.len())
             .ok_or("history directory exceeds 64 MiB")?;
         let Ok(body) = transcript(
             agent,
             root,
-            &path,
+            file,
             (workspace != "default").then(|| workspace.to_owned()),
             false,
             false,
@@ -516,7 +530,14 @@ async fn import_at(
         _ => return Err("unsupported transcript".into()),
     };
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
-    let body = transcript(agent, root, path, workspace, images, tools)?;
+    let body = transcript(
+        agent,
+        root,
+        std::fs::File::open(path)?,
+        workspace,
+        images,
+        tools,
+    )?;
     submit(body, token, images, tools).await
 }
 
@@ -568,13 +589,12 @@ fn pi_branch(input: &str) -> Result<String, Error> {
 fn transcript(
     agent: Agent,
     root: &Path,
-    path: &Path,
+    file: std::fs::File,
     workspace: Option<String>,
     images: bool,
     tools: bool,
 ) -> Result<History, Error> {
     let root = root.canonicalize()?;
-    let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() || !root.is_dir() {
         return Err("expected workspace directory and transcript file".into());
     }
