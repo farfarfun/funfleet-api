@@ -472,7 +472,68 @@ pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
     Ok(out)
 }
 
-pub(super) async fn models(cmd: Command) -> io::Result<Vec<String>> {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Model {
+    pub id: String,
+    display_name: String,
+    is_default: bool,
+    default_reasoning_effort: Option<String>,
+    default_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supported_reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    service_tiers: Vec<String>,
+}
+
+impl Model {
+    pub fn valid(&self) -> bool {
+        hub::valid_model(&self.id)
+            && self.display_name.len() <= 256
+            && !self.display_name.chars().any(char::is_control)
+            && self.service_tiers.len() <= 32
+            && self.supported_reasoning_efforts.len() <= 32
+            && self
+                .supported_reasoning_efforts
+                .iter()
+                .chain(&self.service_tiers)
+                .chain(&self.default_reasoning_effort)
+                .chain(&self.default_service_tier)
+                .all(|v| hub::valid_model(v))
+    }
+    fn parse(entry: &Value) -> Option<Self> {
+        let id = entry["model"].as_str().or_else(|| entry["id"].as_str())?;
+        let mut tiers = std::collections::BTreeSet::new();
+        for item in entry["serviceTiers"].as_array().into_iter().flatten() {
+            for field in ["id", "name"] {
+                if let Some(token) = item[field].as_str().filter(|v| hub::valid_model(v)) {
+                    tiers.insert(token.to_ascii_lowercase());
+                }
+            }
+        }
+        let model = Self {
+            id: id.into(),
+            display_name: entry["displayName"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id)
+                .into(),
+            is_default: entry["isDefault"] == true,
+            default_reasoning_effort: entry["defaultReasoningEffort"].as_str().map(String::from),
+            default_service_tier: entry["defaultServiceTier"].as_str().map(String::from),
+            supported_reasoning_efforts: entry["supportedReasoningEfforts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["reasoningEffort"].as_str().map(String::from))
+                .collect(),
+            service_tiers: tiers.into_iter().collect(),
+        };
+        model.valid().then_some(model)
+    }
+}
+
+pub(super) async fn models(cmd: Command) -> io::Result<Vec<Model>> {
     let mut io = initialize(cmd, false).await?;
     let result = call(&mut io, 2, "model/list", json!({"limit":100})).await?;
     Ok(result["data"]
@@ -480,10 +541,8 @@ pub(super) async fn models(cmd: Command) -> io::Result<Vec<String>> {
         .into_iter()
         .flatten()
         .filter(|m| m["hidden"] != true)
-        .filter_map(|m| m["model"].as_str().or_else(|| m["id"].as_str()))
-        .filter(|s| hub::valid_model(s))
+        .filter_map(Model::parse)
         .take(100)
-        .map(String::from)
         .collect())
 }
 

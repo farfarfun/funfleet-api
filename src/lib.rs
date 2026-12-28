@@ -133,6 +133,7 @@ struct Poll {
     #[serde(default)]
     worktrees: bool,
     codex_models: Option<Vec<String>>,
+    catalog: Option<Vec<codex::Model>>,
     steer_ack: Option<SteerAck>,
     #[serde(default)]
     tools: Vec<tools::Tool>,

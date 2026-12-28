@@ -116,3 +116,40 @@ pub(super) async fn availability(
     });
     Ok(Json(json!({"agents":agents})))
 }
+
+pub(super) async fn codex_models(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let machine = if uri.path().starts_with("/api/sessions/") {
+        let (machine,valid):(String,bool)=db.query_row("SELECT machine,agent='codex' AND EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running'))
+          FROM sessions WHERE id=?1 AND thread=id AND archived=0",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+        if !valid {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"success":false,"error":"An active Codex session is required"})),
+            ));
+        }
+        machine
+    } else {
+        id
+    };
+    let models=query(&db,"SELECT coalesce(catalog,(SELECT json_group_array(json_object('id',value,'displayName',value,'isDefault',json('false'))) FROM json_each(codex_models)))
+      FROM machines WHERE name=?1 AND seen>=unixepoch()-15 AND codex_models IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(agents) WHERE value='codex')",[machine])?.pop();
+    match models {
+        Some(entries) if entries.as_array().is_some_and(|v| !v.is_empty()) => Ok((
+            StatusCode::OK,
+            Json(json!({"success":true,"models":entries})),
+        )),
+        _ => Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                json!({"success":false,"error":"Codex model catalog unavailable","code":"rpc_target_missing"}),
+            ),
+        )),
+    }
+}

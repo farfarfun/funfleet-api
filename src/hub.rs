@@ -886,6 +886,22 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let plan = request.codex_plan
         && request.codex_models.is_some()
         && request.agents.contains(&Agent::Codex);
+    if let Some(entries) = &request.catalog {
+        let ids = request
+            .codex_models
+            .as_ref()
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        if !request.agents.contains(&Agent::Codex)
+            || entries.len() != ids.len()
+            || entries
+                .iter()
+                .zip(ids)
+                .any(|(m, id)| !m.valid() || &m.id != id)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let catalog = request.catalog.map(|v| json!(v).to_string());
     let models = request.codex_models.map(|m| json!(m).to_string());
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
@@ -896,7 +912,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()))",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11)",
         params![
             name,
             agents,
@@ -905,7 +921,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version
+            quotas,request.platform,request.version,catalog
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1135,7 +1151,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -1469,6 +1485,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/activity", get(activity::activity))
         .route("/api/usage/quotas",get(quotas::all))
         .route("/api/machines",get(machine::list))
+        .route("/api/machines/{id}/codex-models",get(machine::codex_models))
+        .route("/api/sessions/{id}/codex-models",get(machine::codex_models))
         .route("/api/machines/{id}",axum::routing::patch(machine::rename))
         .route("/api/machines/{id}/agent-availability",get(machine::availability))
         .route("/api/machines/{id}/agent-quotas",get(quotas::one))
