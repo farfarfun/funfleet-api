@@ -320,6 +320,130 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    #[tokio::test]
+    #[ignore = "requires test/native.py's isolated Hub and Codex socket"]
+    async fn external_owner() -> Result<(), Error> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::process::Command;
+        let socket = std::env::var("FIXTURE_SOCKET")?;
+        let dir = Path::new(&socket).parent().unwrap();
+        let cli = std::env::var("FIXTURE_CLI")?;
+        let uri = format!("unix://{socket}");
+        let mut owner = Engine::connect(Path::new(&socket)).await?;
+        let started=owner.call("thread/start",json!({"cwd":dir,"developerInstructions":"owner-only-fixture","sandbox":"read-only","approvalPolicy":"never"})).await?;
+        let native = started["thread"]["id"].as_str().unwrap();
+        owner
+            .call(
+                "thread/metadata/update",
+                json!({"threadId":native,"gitInfo":{"sha":null}}),
+            )
+            .await?;
+        let list = Command::new(&cli)
+            .args(["attach", "--socket", &uri, "--list"])
+            .output()
+            .await?;
+        assert!(list.status.success(), "{:?}", list.stderr);
+        let rows: Vec<Value> = serde_json::from_slice(&list.stdout)?;
+        assert!(!String::from_utf8_lossy(&list.stdout).contains("owner-only-fixture"));
+        assert!(
+            rows.iter()
+                .any(|t| t["id"] == native && t["cwd"] == json!(dir))
+        );
+        let read = json!({"threadId":native,"includeTurns":true});
+        assert_eq!(
+            owner.call("thread/read", read.clone()).await?["thread"]["turns"],
+            json!([])
+        );
+        let mut cmd = Command::new(&cli);
+        cmd.args(["attach", native, "--socket", &uri])
+            .current_dir(dir)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped());
+        let mut observer = cmd.spawn()?;
+        let mut lines = BufReader::new(observer.stdout.take().unwrap()).lines();
+        let mut view = String::new();
+        for (index, (prompt, expected)) in [
+            ("prompt-turn-one", "ack-turn-one"),
+            ("prompt-turn-two", "history-ok"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            owner
+                .call(
+                    "turn/start",
+                    json!({"threadId":native,"input":[{"type":"text","text":prompt}]}),
+                )
+                .await?;
+            let line = tokio::time::timeout(Duration::from_secs(40), lines.next_line())
+                .await??
+                .ok_or("observer exited")?;
+            let receipt: Value = serde_json::from_str(&line)?;
+            if index == 0 {
+                view = receipt["sessionId"].as_str().unwrap().to_owned();
+            }
+            assert_eq!(
+                receipt,
+                json!({"sessionId":view,"added":1,"status":if index==0{"created"}else{"updated"}})
+            );
+            let page: Value = reqwest::Client::new()
+                .get(format!(
+                    "http://127.0.0.1:7310/api/v1/fleet?thread={view}&exact={view}"
+                ))
+                .bearer_auth(std::env::var("FIXTURE_TOKEN")?)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(page["desktopView"], true);
+            assert_eq!(page["sessions"][0]["unread"], index);
+            assert_eq!(
+                page["messages"][0]["output"].as_str().unwrap().trim(),
+                *expected
+            );
+        }
+        // SAFETY: this live child belongs to the test and has not been reaped.
+        assert_eq!(
+            unsafe { libc::kill(observer.id().unwrap() as i32, libc::SIGINT) },
+            0
+        );
+        assert!(observer.wait().await?.success());
+        let mut fresh = cmd.arg("--new-view").spawn()?;
+        let line = BufReader::new(fresh.stdout.take().unwrap())
+            .lines()
+            .next_line()
+            .await?
+            .ok_or("new observer exited")?;
+        let receipt: Value = serde_json::from_str(&line)?;
+        let id = receipt["sessionId"].as_str().unwrap();
+        assert_ne!(id, view);
+        assert_eq!(receipt["added"], 2);
+        assert!(
+            !Command::new(&cli)
+                .args(["detach", &view])
+                .status()
+                .await?
+                .success()
+        );
+        assert!(
+            Command::new(&cli)
+                .args(["detach", id])
+                .status()
+                .await?
+                .success()
+        );
+        assert!(fresh.wait().await?.success());
+        assert_eq!(
+            owner.call("thread/read", read).await?["thread"]["turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        Ok(())
+    }
+
     #[test]
     fn share_completed_text_only() {
         let items = json!([
