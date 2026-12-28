@@ -68,6 +68,12 @@ async fn execute(root: PathBuf, task: Task, progress: watch::Sender<String>) -> 
     match task.agent {
         Agent::Codex => {
             cmd.args(["exec", "--json", "--sandbox", "read-only"]);
+            if let Some(model) = &task.model {
+                cmd.args(["--model", model]);
+            }
+            if let Some(effort) = &task.effort {
+                cmd.args(["-c", &format!("model_reasoning_effort={effort:?}")]);
+            }
             if let Some(id) = &task.resume {
                 cmd.args(["resume", id]);
             }
@@ -82,6 +88,12 @@ async fn execute(root: PathBuf, task: Task, progress: watch::Sender<String>) -> 
                 "stream-json",
                 "--verbose",
             ]);
+            if let Some(model) = &task.model {
+                cmd.args(["--model", model]);
+            }
+            if let Some(effort) = &task.effort {
+                cmd.args(["--effort", effort]);
+            }
             if let Some(id) = &task.resume {
                 cmd.args(["--resume", id]);
             }

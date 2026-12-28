@@ -23,6 +23,8 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    model: Option<String>,
+    effort: Option<String>,
     resume: Option<String>,
     id: String,
     agent: Agent,
