@@ -47,7 +47,7 @@ pub(super) fn init(db: &Connection, raw: &str) -> Result<Arc<Service>, Error> {
     }))
 }
 
-fn fingerprint(hub: &Hub) -> String {
+pub(super) fn fingerprint(hub: &Hub) -> String {
     B64.encode(ring::digest::digest(
         &ring::digest::SHA256,
         hub.token.as_bytes(),

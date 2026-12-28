@@ -80,34 +80,48 @@ pub(super) async fn bind(
         .get(&req.access_token)
         .filter(|hub| hub.token == req.access_token)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    login(&registry, &req.init_data, Some(&hub.namespace))
+    login(&registry, &req.init_data, Some(hub))
 }
 
-pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&str>) -> auth::LoginResult {
+fn scope(hub: &Hub) -> String {
+    format!("{}:{}", hub.read_scope, passkeys::fingerprint(hub))
+}
+
+fn bound<'a>(
+    registry: &'a Registry,
+    db: &Connection,
+    id: i64,
+) -> Result<Option<&'a Arc<Hub>>, StatusCode> {
+    let binding: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT namespace,scope FROM telegram_bindings WHERE telegram_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    let Some((ns, Some(stamp))) = binding else {
+        return Ok(None);
+    };
+    Ok(registry
+        .values()
+        .find(|h| h.namespace == ns && scope(h) == stamp))
+}
+
+pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&Hub>) -> auth::LoginResult {
     use axum::response::IntoResponse;
     let user = validate(raw)?;
     let id = user["telegramId"].as_i64().ok_or(INTERNAL)?;
     let owner = registry.values().find(|h| h.owner).ok_or(INTERNAL)?;
     let db = owner.lock()?;
-    if let Some(ns) = bind {
-        db.execute(
-            "INSERT OR IGNORE INTO telegram_bindings VALUES(?1,?2)",
-            params![id, ns],
-        )
-        .map_err(|_| INTERNAL)?;
+    if let Some(hub) = bind {
+        if db.execute("INSERT INTO telegram_bindings(telegram_id,namespace,scope) VALUES(?1,?2,?3)
+            ON CONFLICT(telegram_id) DO UPDATE SET scope=excluded.scope WHERE namespace=excluded.namespace",
+            params![id, hub.namespace, scope(hub)]).map_err(|_| INTERNAL)? == 0 {
+            return Ok((StatusCode::CONFLICT, Json(json!({"error":"already_bound"}))).into_response());
+        }
     }
-    let ns: Option<String> = db
-        .query_row(
-            "SELECT namespace FROM telegram_bindings WHERE telegram_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|_| INTERNAL)?;
-    let Some(hub) = registry
-        .values()
-        .find(|h| Some(&h.namespace) == ns.as_ref())
-    else {
+    let Some(hub) = bound(registry, &db, id)? else {
         return Ok((
             StatusCode::UNAUTHORIZED,
             [("cache-control", "no-store")],
@@ -115,9 +129,6 @@ pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&str>) -> auth:
         )
             .into_response());
     };
-    if bind.is_some_and(|n| n != hub.namespace) {
-        return Ok((StatusCode::CONFLICT, Json(json!({"error":"already_bound"}))).into_response());
-    }
     auth::issue(hub, user)
 }
 
@@ -136,7 +147,10 @@ pub(super) async fn webhook(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         })
         .ok_or(disabled)?;
-    if h.get("x-telegram-bot-api-secret-token")
+    let mut secrets = h.get_all("x-telegram-bot-api-secret-token").into_iter();
+    if secrets
+        .next()
+        .filter(|_| secrets.next().is_none())
         .and_then(|v| v.to_str().ok())
         != Some(secret.as_str())
     {
@@ -179,8 +193,11 @@ pub(super) async fn webhook(
         .as_str()
         .and_then(|s| s.split_whitespace().next())
     {
-        Some("/start") => "欢迎使用 FunFleet。打开小程序管理会话。",
-        Some("/app") => "打开 FunFleet 小程序",
+        Some("/start") => {
+            Some("欢迎使用 FunFleet。打开小程序管理会话，或使用 /pending 查询待处理数量。")
+        }
+        Some("/app") => Some("打开 FunFleet 小程序"),
+        Some("/pending") => None,
         _ => return Ok(ignore),
     };
     let id = update["update_id"]
@@ -204,6 +221,21 @@ pub(super) async fn webhook(
     {
         return Ok(ignore);
     }
+    let text = if let Some(text) = text {
+        text.to_owned()
+    } else {
+        let target = bound(&registry, &db, chat)?;
+        drop(db);
+        if let Some(hub) = target {
+            let (permissions,questions):(i64,i64) = hub.lock()?.query_row(
+                "SELECT count(*) FILTER(WHERE question=0),count(*) FILTER(WHERE question=1)
+                 FROM approvals a JOIN sessions s ON s.id=a.task WHERE s.state='running' AND a.allow IS NULL",
+                [],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|INTERNAL)?;
+            format!("待审批 {permissions} · 待回答 {questions}。请打开小程序核对并处理。")
+        } else {
+            "请先打开小程序绑定当前空间。".to_owned()
+        }
+    };
     Ok(Json(
         json!({"method":"sendMessage","chat_id":chat,"text":text,
         "reply_markup":{"inline_keyboard":[[{"text":"打开应用","web_app":{"url":url.as_str()}}]]}}),

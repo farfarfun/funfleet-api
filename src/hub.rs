@@ -2249,6 +2249,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         github::init(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS pr_awareness(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO pr_awareness VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_updates(id INTEGER PRIMARY KEY,received INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('telegram_bindings') WHERE name='scope')",[],|r|r.get::<_,bool>(0))? {
+            db.execute_batch("ALTER TABLE telegram_bindings ADD COLUMN scope TEXT;")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS title_settings(id INTEGER PRIMARY KEY, policy TEXT NOT NULL);
             INSERT OR IGNORE INTO title_settings VALUES(1,'allow_rename');")?;
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
