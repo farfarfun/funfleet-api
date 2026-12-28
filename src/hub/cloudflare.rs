@@ -6,19 +6,77 @@ use std::time::{Duration, Instant};
 const DENY: StatusCode = StatusCode::UNAUTHORIZED;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
-async fn keys(issuer: &str) -> Result<Value, StatusCode> {
+fn lookup(jwks: &Value, kid: &str) -> Result<Value, StatusCode> {
+    let mut matches = jwks["keys"]
+        .as_array()
+        .ok_or(UNAVAILABLE)?
+        .iter()
+        .filter(|k| {
+            k["kid"] == kid
+                && k["kty"] == "RSA"
+                && k.get("alg").is_none_or(|a| a == "RS256")
+                && k.get("use").is_none_or(|u| u == "sig")
+        });
+    let key = matches.next().ok_or(DENY)?;
+    if matches.next().is_some() {
+        return Err(DENY);
+    }
+    Ok(key.clone())
+}
+
+struct Cache {
+    issuer: String,
+    fetched: Option<(Instant, Value)>,
+    attempted: Instant,
+    failed: bool,
+}
+
+async fn key(issuer: &str, kid: &str) -> Result<Value, StatusCode> {
     if let Ok(raw) = env::var("CF_ACCESS_JWKS") {
-        return serde_json::from_str(&raw).map_err(|_| UNAVAILABLE);
+        return lookup(&serde_json::from_str(&raw).map_err(|_| UNAVAILABLE)?, kid);
     }
-    static CACHE: tokio::sync::Mutex<Option<(String, Instant, Value)>> =
-        tokio::sync::Mutex::const_new(None);
+    static CACHE: tokio::sync::Mutex<Option<Cache>> = tokio::sync::Mutex::const_new(None);
     let mut cache = CACHE.lock().await;
-    if let Some((name, stamp, keyset)) = cache.as_ref()
-        && name == issuer
-        && stamp.elapsed() < Duration::from_secs(300)
+    resolve(&mut cache, issuer, kid).await
+}
+
+async fn resolve(cache: &mut Option<Cache>, issuer: &str, kid: &str) -> Result<Value, StatusCode> {
+    let now = Instant::now();
+    if let Some(entry) = cache.as_ref()
+        && entry.issuer == issuer
     {
-        return Ok(keyset.clone());
+        if let Some((stamp, keys)) = &entry.fetched
+            && stamp.elapsed() < Duration::from_secs(300)
+            && let Ok(key) = lookup(keys, kid)
+        {
+            return Ok(key);
+        }
+        // A new key ID can trigger an early refresh, at most once per cooldown.
+        if entry.attempted.elapsed() < Duration::from_secs(30) {
+            return Err(if entry.failed { UNAVAILABLE } else { DENY });
+        }
     }
+    let previous = cache
+        .take()
+        .filter(|c| c.issuer == issuer)
+        .and_then(|c| c.fetched);
+    let entry = cache.insert(Cache {
+        issuer: issuer.into(),
+        fetched: previous,
+        attempted: now,
+        failed: true,
+    });
+    let data = fetch(issuer).await?;
+    if !data["keys"].as_array().is_some_and(|keys| !keys.is_empty()) {
+        return Err(UNAVAILABLE);
+    }
+    let result = lookup(&data, kid);
+    entry.fetched = Some((Instant::now(), data));
+    entry.failed = false;
+    result
+}
+
+async fn fetch(issuer: &str) -> Result<Value, StatusCode> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
@@ -39,9 +97,7 @@ async fn keys(issuer: &str) -> Result<Value, StatusCode> {
         }
         data.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&data).map_err(|_| UNAVAILABLE)?;
-    *cache = Some((issuer.into(), Instant::now(), value.clone()));
-    Ok(value)
+    serde_json::from_slice(&data).map_err(|_| UNAVAILABLE)
 }
 
 pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
@@ -79,18 +135,7 @@ pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
     if info["alg"] != "RS256" || info.get("crit").is_some() {
         return Err(DENY);
     }
-    let jwks = keys(&issuer).await?;
-    let key = jwks["keys"]
-        .as_array()
-        .ok_or(UNAVAILABLE)?
-        .iter()
-        .find(|k| {
-            k["kid"] == kid
-                && k["kty"] == "RSA"
-                && k.get("alg").is_none_or(|a| a == "RS256")
-                && k.get("use").is_none_or(|u| u == "sig")
-        })
-        .ok_or(DENY)?;
+    let key = key(&issuer, kid).await?;
     let public = RsaPublicKeyComponents {
         n: decode(key["n"].as_str().ok_or(DENY)?)?,
         e: decode(key["e"].as_str().ok_or(DENY)?)?,
@@ -128,4 +173,44 @@ pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn rotated_keys_and_failed_refresh_cooldown() {
+        let app = Router::new().route(
+            "/cdn-cgi/access/certs",
+            get(|| async { Json(json!({"keys":[{"kid":"new","kty":"RSA"}]})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cache = Some(Cache {
+            issuer: issuer.clone(),
+            attempted: Instant::now(),
+            failed: false,
+            fetched: Some((Instant::now(), json!({"keys":[{"kid":"old","kty":"RSA"}]}))),
+        });
+        assert_eq!(resolve(&mut cache, &issuer, "new").await, Err(DENY));
+        cache.as_mut().unwrap().attempted -= Duration::from_secs(31);
+        assert_eq!(
+            resolve(&mut cache, &issuer, "new").await.unwrap()["kid"],
+            "new"
+        );
+        service.abort();
+        let _ = service.await;
+        assert_eq!(resolve(&mut cache, &issuer, "old").await, Err(DENY));
+        cache.as_mut().unwrap().attempted -= Duration::from_secs(31);
+        assert_eq!(
+            resolve(&mut cache, &issuer, "missing").await,
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(
+            resolve(&mut cache, &issuer, "other").await,
+            Err(UNAVAILABLE)
+        );
+        assert!(resolve(&mut cache, &issuer, "new").await.is_ok());
+    }
 }
