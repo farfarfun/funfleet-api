@@ -162,3 +162,36 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     tx.commit().map_err(|_| INTERNAL)?;
     Ok(Json(result))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Mode {
+    mode: String,
+}
+
+pub(super) async fn set_mode(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Mode>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let mut guard = hub.lock()?;
+    let db = guard.transaction().map_err(|_| INTERNAL)?;
+    let (agent,busy):(String,bool)=db.query_row("SELECT agent,EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='running') FROM sessions WHERE id=?1 AND id=thread AND archived=0",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    if agent != "opencode" || !matches!(input.mode.as_str(), "plan" | "default") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if busy {
+        return Err(StatusCode::CONFLICT);
+    }
+    db.execute("INSERT INTO opencode_modes VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET mode=excluded.mode",params![id,input.mode]).map_err(|_|INTERNAL)?;
+    db.execute(
+        "INSERT INTO broadcast(kind,target) VALUES('session-updated',?1)",
+        [&id],
+    )
+    .map_err(|_| INTERNAL)?;
+    db.commit().map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}

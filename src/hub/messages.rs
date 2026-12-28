@@ -680,7 +680,7 @@ fn summaries(
           'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
           CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
-        'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),'metadataVersion',r.head,'contentRevision',r.head,
+        'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'metadataVersion',r.head,'contentRevision',r.head,
         'agentStateVersion',0,'todoProgress',NULL,'todosUpdatedAt',0,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),
         'pendingRequestsCount',coalesce(p.total,0),'pendingRequests',json(coalesce(p.items,'[]')),
@@ -906,7 +906,7 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
           'flavor',r.agent,'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100))),
           CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
-        'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
+        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
         'model',s.model,'modelReasoningEffort',s.effort)
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last
       WHERE r.id=?1 AND r.thread=r.id AND r.archived=0", params![thread,namespace])?

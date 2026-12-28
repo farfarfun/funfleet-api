@@ -74,6 +74,7 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    opencode_mode: Option<String>,
     #[serde(default)]
     codex_fork: bool,
     #[serde(default)]
@@ -126,6 +127,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    opencode_modes: bool,
     #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,

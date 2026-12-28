@@ -452,6 +452,34 @@ impl Session {
                 .to_owned();
             (id, created)
         };
+        if let Some(mode) = task.opencode_mode.as_deref() {
+            let target = match (task.agent, mode) {
+                (Agent::Opencode, "plan") => "plan",
+                (Agent::Opencode, "default") => "build",
+                _ => return Err(io::Error::other("invalid OpenCode session mode")),
+            };
+            if config["configOptions"]
+                .as_array()
+                .is_some_and(|opts| opts.iter().any(|o| o["category"] == "mode"))
+            {
+                self.configure(&session, &mut config, "mode", target, 8)
+                    .await?;
+            } else if config["modes"]["availableModes"]
+                .as_array()
+                .is_some_and(|modes| modes.iter().any(|m| m["id"] == target))
+            {
+                self.call(
+                    8,
+                    "session/set_mode",
+                    json!({"sessionId":session,"modeId":target}),
+                )
+                .await?;
+            } else {
+                return Err(io::Error::other(
+                    "OpenCode did not advertise requested mode",
+                ));
+            }
+        }
         if let Some(model) = &task.model {
             self.configure(&session, &mut config, "model", model, 3)
                 .await?;

@@ -66,6 +66,55 @@ impl Console {
         Ok(response.error_for_status()?.json().await?)
     }
 
+    pub async fn set_mode(&self, prefix: &str, mode: &str) -> Result<String, Error> {
+        if self.peer
+            || prefix.is_empty()
+            || prefix.starts_with('-')
+            || !matches!(mode, "default" | "plan")
+        {
+            return Err(
+                "requires console credentials and an OpenCode session with mode default or plan"
+                    .into(),
+            );
+        }
+        let list: Value = self
+            .client
+            .get(self.base.join("/api/sessions")?)
+            .bearer_auth(&self.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut matches = list["sessions"]
+            .as_array()
+            .ok_or("missing session list")?
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .filter(|id| id.starts_with(prefix));
+        let id = matches.next().ok_or("session not found")?;
+        if matches.next().is_some() {
+            return Err("ambiguous session prefix".into());
+        }
+        let mut url = self.base.join("/api/sessions")?;
+        url.path_segments_mut()
+            .map_err(|_| "invalid Hub URL")?
+            .push(id)
+            .push("permission-mode");
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&json!({"mode":mode}))
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Err("cannot change mode while a turn is running".into());
+        }
+        response.error_for_status()?;
+        Ok(id.to_owned())
+    }
+
     pub async fn link_pr(&self, input: &str) -> Result<String, Error> {
         let response = self.peer_call("link_pr", json!({"input":input})).await?;
         Ok(response["sessionId"]
