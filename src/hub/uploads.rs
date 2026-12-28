@@ -23,6 +23,10 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
 }
 
 fn check(db: &Connection, thread: &str) -> Result<(), StatusCode> {
+    if let Some(id) = thread.strip_prefix("draft-") {
+        uuid::Uuid::parse_str(id).map_err(|_| StatusCode::BAD_REQUEST)?;
+        return control::check(db, id, None);
+    }
     let exists: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",
