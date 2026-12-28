@@ -670,6 +670,8 @@ impl Console {
                 .env_remove("FUNFLEET_PEER_TOKEN")
                 .env_remove("FUNFLEET_TOKEN")
                 .env_remove("FUNFLEET_GITHUB_KEY")
+                .env_remove("FUNFLEET_TRANSCRIPTION_KEY")
+                .env_remove("FUNFLEET_TRANSLATION_KEY")
                 .env_remove("TELEGRAM_BOT_TOKEN")
                 .env_remove("FUNFLEET_RUNNER_TOKEN")
                 .env_remove("FUNFLEET_RUNNERS")

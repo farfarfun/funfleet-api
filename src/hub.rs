@@ -25,6 +25,7 @@ mod sync;
 mod telegram;
 mod translation;
 mod uploads;
+mod voice;
 use super::*;
 use axum::{
     Json, Router,
@@ -722,6 +723,23 @@ async fn edit(
     }
     hub.notify();
     Ok(Json(json!({"id":id})))
+}
+
+fn model_endpoint(prefix: &str) -> Option<(reqwest::Url, String, String)> {
+    let url = reqwest::Url::parse(&std::env::var(format!("{prefix}_URL")).ok()?).ok()?;
+    let model = std::env::var(format!("{prefix}_MODEL")).ok()?;
+    let key = std::env::var(format!("{prefix}_KEY")).ok()?;
+    if !(url.scheme() == "https" || url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+        || model.trim().is_empty()
+        || key.trim().is_empty()
+    {
+        return None;
+    }
+    Some((url, model, key))
 }
 
 async fn abort_turn(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
@@ -2087,6 +2105,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             axum::routing::put(read::acknowledge),
         )
         .route("/api/activity", get(activity::activity))
+        .route("/api/voice/transcription/providers",get(voice::providers))
+        .route("/api/voice/transcription",post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26*1024*1024)))
         .route("/api/usage/quotas",get(quotas::all))
         .route("/api/machines",get(machine::list))
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))

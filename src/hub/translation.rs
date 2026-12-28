@@ -1,24 +1,7 @@
 use super::*;
 
-fn provider() -> Option<(reqwest::Url, String, String)> {
-    let url = reqwest::Url::parse(&std::env::var("FUNFLEET_TRANSLATION_URL").ok()?).ok()?;
-    let model = std::env::var("FUNFLEET_TRANSLATION_MODEL").ok()?;
-    let key = std::env::var("FUNFLEET_TRANSLATION_KEY").ok()?;
-    if !(url.scheme() == "https" || url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.query().is_some()
-        || model.trim().is_empty()
-        || key.trim().is_empty()
-    {
-        return None;
-    }
-    Some((url, model, key))
-}
-
 pub(super) fn available() -> bool {
-    provider().is_some()
+    model_endpoint("FUNFLEET_TRANSLATION").is_some()
 }
 
 pub(super) fn default_enabled(db: &Connection) -> Result<bool, StatusCode> {
@@ -36,7 +19,7 @@ pub(super) async fn prepare(
     thread: Option<&str>,
     text: &str,
 ) -> Option<String> {
-    let (url, model, key) = provider()?;
+    let (url, model, key) = model_endpoint("FUNFLEET_TRANSLATION")?;
     // Keep commands, code and file references byte-for-byte intact.
     if text.is_ascii()
         || text.len() > 16384

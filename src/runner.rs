@@ -742,6 +742,8 @@ pub(super) fn agent_command(agent: Agent) -> Command {
     for key in [
         "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_GITHUB_KEY",
+        "FUNFLEET_TRANSCRIPTION_KEY",
+        "FUNFLEET_TRANSLATION_KEY",
         "TELEGRAM_BOT_TOKEN",
         "FUNFLEET_TOKEN",
         "FUNFLEET_RUNNERS",
