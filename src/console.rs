@@ -116,9 +116,10 @@ impl Console {
         machine: &str,
         agent: &str,
         title: &str,
+        parent: Option<&str>,
         prompt: &str,
     ) -> Result<String, Error> {
-        self.send(json!({"machine":machine,"agent":agent,"title":title,"prompt":prompt}))
+        self.send(json!({"parentSessionId":parent,"machine":machine,"agent":agent,"title":title,"prompt":prompt}))
             .await
     }
 }

@@ -1,4 +1,5 @@
 mod activity;
+mod groups;
 mod read;
 mod scratch;
 use super::*;
@@ -159,7 +160,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'title',coalesce(r.title,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'metadata',json_object('groupLeaderId',r.leader),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
@@ -197,6 +198,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(rename = "parentSessionId")]
+    parent: Option<String>,
     #[serde(default)]
     files: Vec<attachments::File>,
     id: String,
@@ -213,7 +216,8 @@ struct Create {
 
 async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
-    if uuid::Uuid::parse_str(&req.id).is_err()
+    if req.parent.is_some() && req.thread.is_some()
+        || uuid::Uuid::parse_str(&req.id).is_err()
         || req.model.as_ref().is_some_and(|model| {
             model.is_empty()
                 || model.len() > 100
@@ -255,19 +259,21 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
         req.effort,
         req.title,
         encoded,
-        req.workspace.as_deref().unwrap_or("default")
+        req.workspace.as_deref().unwrap_or("default"),
+        req.parent
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0)
+        WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
         AND agent=?3 AND workspace=?11 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11)",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -697,6 +703,14 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
         tx.execute_batch("PRAGMA user_version=9;")?;
         tx.commit()?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 9 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+          ALTER TABLE sessions ADD COLUMN leader TEXT REFERENCES sessions(id) ON DELETE SET NULL;
+          CREATE INDEX sessions_leader ON sessions(leader);
+          PRAGMA user_version=10; COMMIT;",
+        )?;
+    }
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
@@ -758,6 +772,10 @@ pub async fn hub() -> Result<(), Error> {
         )
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
+        .route(
+            "/api/v1/sessions/{id}/dissolve",
+            get(groups::preview).post(groups::dissolve),
+        )
         .route("/api/v1/sessions/{id}/queue", post(queue_edit))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/events", get(events))
