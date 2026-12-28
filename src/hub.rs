@@ -716,6 +716,24 @@ async fn catalog(
         .optional()
         .map_err(|_| INTERNAL)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    let skills = uri.path().ends_with("/skills");
+    if !skills && agent == "codex" {
+        let commands = [
+            ("help", "列出可用命令"),
+            ("status", "查看当前会话设置"),
+            ("model", "查看或选择模型"),
+            ("effort", "查看或设置推理强度"),
+            ("reasoning", "查看或设置推理强度"),
+            ("fast", "切换本轮快速模式"),
+            ("plan", "切换本轮计划模式"),
+            ("default", "退出计划模式"),
+            ("execute", "退出计划模式"),
+        ]
+        .map(
+            |(name, description)| json!({"name":name,"description":description,"source":"builtin"}),
+        );
+        return Ok(Json(json!({"success":true,"commands":commands})));
+    }
     let agent = serde_json::from_value(json!(agent)).map_err(|_| INTERNAL)?;
     let Json(data) = inspect(
         Tenant(hub),
@@ -733,7 +751,6 @@ async fn catalog(
             json!({"success":false,"error":"Suggestions unavailable"}),
         ));
     };
-    let skills = uri.path().ends_with("/skills");
     let mut items = Vec::new();
     for (label, origin) in choices {
         let Some(name) = label.strip_prefix(['/', '$']) else {
