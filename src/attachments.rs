@@ -9,13 +9,16 @@ pub(super) struct File {
     pub data: String,
 }
 
+pub(super) fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 255
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
 impl File {
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        if self.name.trim().is_empty()
-            || self.name.len() > 255
-            || self.name.contains(['/', '\\'])
-            || self.name.chars().any(char::is_control)
-        {
+        if !valid_name(&self.name) {
             return None;
         }
         let bytes = STANDARD.decode(&self.data).ok()?;

@@ -1187,6 +1187,10 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             post(devices::register).delete(devices::unregister),
         )
         .route("/api/bind", post(telegram::bind))
+        .route("/api/sessions/{id}/uploads",post(uploads::start))
+        .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk))
+        .route("/api/sessions/{id}/uploads/{upload}/finalize",post(uploads::finalize))
+        .route("/api/sessions/{id}/uploads/{upload}/abort",post(uploads::abort))
         .route("/api/sessions/{id}/upload",post(uploads::upload))
         .route("/api/sessions/{id}/upload/delete",post(uploads::remove))
         .route("/api/sessions/{id}/messages",get(messages::history).post(messages::send))

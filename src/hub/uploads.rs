@@ -16,7 +16,7 @@ pub(super) struct Delete {
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TEMP TABLE uploads(path TEXT PRIMARY KEY,thread TEXT NOT NULL,name TEXT NOT NULL,mime TEXT NOT NULL,
-        size INTEGER NOT NULL,content TEXT NOT NULL,expires INTEGER NOT NULL);
+        size INTEGER NOT NULL,content TEXT NOT NULL,expires INTEGER NOT NULL,next INTEGER);
         CREATE TEMP TRIGGER discard_uploads AFTER DELETE ON main.sessions WHEN OLD.thread=OLD.id
           BEGIN DELETE FROM uploads WHERE thread=OLD.id; END;
         CREATE TABLE IF NOT EXISTS message_files(delivery TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,metadata TEXT NOT NULL);")
@@ -58,12 +58,18 @@ pub(super) async fn upload(
     }
     let db = hub.lock()?;
     check(&db, &thread)?;
-    db.execute("DELETE FROM uploads WHERE expires<=unixepoch()", [])
-        .map_err(|_| INTERNAL)?;
     let path = format!("upload:{}", uuid::Uuid::new_v4());
-    if db.execute("INSERT INTO uploads SELECT ?1,?2,?3,?4,?5,?6,unixepoch()+1800
-        WHERE (SELECT count(*) FROM uploads)<128 AND (SELECT coalesce(sum(size),0) FROM uploads)+?5<=16777216",
-        params![path,thread,file.name,file.mime,size as i64,file.data]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::TOO_MANY_REQUESTS)}
+    reserve(
+        &db,
+        &thread,
+        &path,
+        &Start {
+            filename: file.name,
+            mime_type: file.mime,
+            size: size as i64,
+        },
+        Some(&file.data),
+    )?;
     Ok(Json(json!({"success":true,"path":path})))
 }
 
@@ -77,7 +83,7 @@ pub(super) async fn remove(
     let db = hub.lock()?;
     check(&db, &thread)?;
     db.execute(
-        "DELETE FROM uploads WHERE path=?1 AND thread=?2",
+        "DELETE FROM uploads WHERE path=?1 AND thread=?2 AND next IS NULL",
         params![input.path, thread],
     )
     .map_err(|_| INTERNAL)?;
@@ -105,7 +111,7 @@ pub(super) fn take(
         }
         let (file, size): (attachments::File, i64) = db
             .query_row(
-                "DELETE FROM uploads WHERE path=?1 AND thread=?2 AND expires>unixepoch()
+                "DELETE FROM uploads WHERE path=?1 AND thread=?2 AND next IS NULL AND expires>unixepoch()
             RETURNING name,mime,content,size",
                 params![path, thread],
                 |r| {
@@ -135,4 +141,166 @@ pub(super) fn take(
         files.push(file);
     }
     Ok((files, metadata))
+}
+const MAX: i64 = 1048576;
+const CHUNK: usize = 262144;
+type UploadReply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+fn failure(code: &str) -> (StatusCode, Json<Value>) {
+    let status = match code {
+        "upload_not_found" => StatusCode::NOT_FOUND,
+        "upload_incomplete" | "upload_size_mismatch" | "upload_conflict" => StatusCode::CONFLICT,
+        "upload_too_large" | "upload_chunk_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (
+        status,
+        Json(json!({"success":false,"code":code,"error":code})),
+    )
+}
+fn request_error(status: StatusCode) -> (StatusCode, Json<Value>) {
+    (
+        status,
+        Json(json!({"success":false,"error":status.as_str()})),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Start {
+    filename: String,
+    mime_type: String,
+    size: i64,
+}
+
+pub(super) async fn start(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Json(input): Json<Start>,
+) -> UploadReply {
+    hub.authorize(&h).map_err(request_error)?;
+    if input.size > MAX {
+        return Err(failure("upload_too_large"));
+    }
+    if input.size <= 0
+        || !attachments::valid_name(&input.filename)
+        || !matches!(
+            input.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "text/plain"
+        )
+    {
+        return Err(failure("upload_invalid_file"));
+    }
+    let db = hub.lock().map_err(request_error)?;
+    check(&db, &thread).map_err(request_error)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    reserve(&db, &thread, &id, &input, None).map_err(|e| {
+        if e == StatusCode::TOO_MANY_REQUESTS {
+            failure("upload_conflict")
+        } else {
+            request_error(e)
+        }
+    })?;
+    Ok(Json(
+        json!({"success":true,"uploadId":id,"chunkSize":CHUNK,"maxUploadBytes":MAX}),
+    ))
+}
+
+fn reserve(
+    db: &Connection,
+    thread: &str,
+    id: &str,
+    input: &Start,
+    data: Option<&str>,
+) -> Result<(), StatusCode> {
+    db.execute("DELETE FROM uploads WHERE expires<=unixepoch()", [])
+        .map_err(|_| INTERNAL)?;
+    if db.execute("INSERT INTO uploads SELECT ?1,?2,?3,?4,?5,coalesce(?6,X''),unixepoch()+1800,iif(?6 IS NULL,0,NULL)
+        WHERE (SELECT count(*) FROM uploads)<128 AND (SELECT coalesce(sum(size),0) FROM uploads)+?5<=16777216",
+        params![id,thread,input.filename,input.mime_type,input.size,data]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::TOO_MANY_REQUESTS)}
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub(super) struct Index {
+    index: Option<String>,
+}
+pub(super) async fn chunk(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+    Query(q): Query<Index>,
+    body: axum::body::Bytes,
+) -> UploadReply {
+    hub.authorize(&h).map_err(request_error)?;
+    if body.len() > CHUNK {
+        return Err(failure("upload_chunk_too_large"));
+    }
+    if body.is_empty()
+        || h.get("content-type").and_then(|v| v.to_str().ok()) != Some("application/octet-stream")
+    {
+        return Err(failure("upload_invalid_chunk"));
+    }
+    let index = q
+        .index
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| failure("upload_invalid_chunk"))?;
+    let db = hub.lock().map_err(request_error)?;
+    check(&db, &thread).map_err(request_error)?;
+    let (next,received,size):(i64,i64,i64)=db.query_row("SELECT next,length(content),size FROM uploads WHERE thread=?1 AND path=?2 AND expires>unixepoch() AND next IS NOT NULL",params![thread,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|request_error(INTERNAL))?.ok_or_else(||failure("upload_not_found"))?;
+    if next != index {
+        return Err(failure("upload_invalid_chunk"));
+    }
+    let total = received + body.len() as i64;
+    if total > size {
+        db.execute("DELETE FROM uploads WHERE path=?1", [id])
+            .map_err(|_| request_error(INTERNAL))?;
+        return Err(failure("upload_size_mismatch"));
+    }
+    db.execute("UPDATE uploads SET content=CAST(content || ?1 AS BLOB),next=next+1,expires=unixepoch()+1800 WHERE path=?2",params![&body[..],id]).map_err(|_|request_error(INTERNAL))?;
+    Ok(Json(json!({"success":true,"receivedBytes":total})))
+}
+
+pub(super) async fn finalize(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+) -> UploadReply {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    hub.authorize(&h).map_err(request_error)?;
+    let db = hub.lock().map_err(request_error)?;
+    check(&db, &thread).map_err(request_error)?;
+    let (file,size,len)=db.query_row("SELECT name,mime,content,size FROM uploads WHERE thread=?1 AND path=?2 AND expires>unixepoch() AND next IS NOT NULL",params![thread,id],|r|{
+        let data:Vec<u8>=r.get(2)?;
+        Ok((attachments::File{name:r.get(0)?,mime:r.get(1)?,data:STANDARD.encode(&data)},r.get::<_,i64>(3)?,data.len() as i64))
+    }).optional().map_err(|_|request_error(INTERNAL))?.ok_or_else(||failure("upload_not_found"))?;
+    if len != size {
+        return Err(failure("upload_incomplete"));
+    }
+    if file.bytes().is_none() {
+        return Err(failure("upload_invalid_file"));
+    }
+    let path = format!("upload:{}", uuid::Uuid::new_v4());
+    db.execute(
+        "UPDATE uploads SET path=?1,content=?2,next=NULL,expires=unixepoch()+1800 WHERE path=?3",
+        params![path, file.data, id],
+    )
+    .map_err(|_| request_error(INTERNAL))?;
+    Ok(Json(json!({"success":true,"path":path})))
+}
+
+pub(super) async fn abort(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    check(&db, &thread)?;
+    db.execute(
+        "DELETE FROM uploads WHERE path=?1 AND thread=?2 AND next IS NOT NULL",
+        params![id, thread],
+    )
+    .map_err(|_| INTERNAL)?;
+    Ok(Json(json!({"success":true})))
 }
