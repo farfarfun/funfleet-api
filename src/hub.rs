@@ -754,6 +754,57 @@ async fn patch_title(
     Ok(Json(json!({"ok":true})))
 }
 
+async fn reopen(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    control::check(&db, &id, None)?;
+    let (archived,active,restorable,online,compatible):(bool,bool,bool,bool,bool)=db.query_row(
+        "SELECT s.archived,
+         EXISTS(SELECT 1 FROM sessions WHERE thread=s.id AND state IN ('queued','running')),
+         (s.native IS NOT NULL OR s.state='waiting') AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=s.id),
+         coalesce(m.seen>=unixepoch()-15,0),
+         coalesce(s.agent IN (SELECT value FROM json_each(m.agents))
+           AND s.workspace IN (SELECT value FROM json_each(m.workspaces))
+           AND (s.worktree IS NULL OR m.worktrees)
+           AND (m.codex_plan OR NOT EXISTS(SELECT 1 FROM codex_plans WHERE thread=s.id))
+           AND (m.codex_tiers OR NOT EXISTS(SELECT 1 FROM codex_tiers WHERE thread=s.id))
+           AND (iif(s.agent='claude',m.claude_modes,m.opencode_modes) OR NOT EXISTS(SELECT 1 FROM opencode_modes WHERE thread=s.id))
+           AND (m.codex_fork OR NOT EXISTS(SELECT 1 FROM codex_continuations WHERE thread=s.id AND native IS NULL)),0)
+         FROM sessions s LEFT JOIN machines m ON m.name=s.machine WHERE s.id=?1 AND s.thread=s.id",
+        [&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
+    ).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    if !active {
+        if !restorable || online && !compatible {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"error":"Session cannot be resumed on this machine","code":"resume_unavailable"}),
+                ),
+            ));
+        }
+        if !online {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"Machine is offline","code":"no_machine_online"})),
+            ));
+        }
+        // Workers start on the next real message. Never enqueue a placeholder turn.
+        if archived {
+            db.execute("UPDATE sessions SET archived=0 WHERE id=?1", [&id])
+                .map_err(|_| INTERNAL)?;
+            hub.notify();
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({"ok":true,"sessionId":id,"resumed":archived && !active})),
+    ))
+}
+
 async fn edit(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -1606,7 +1657,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17)",
         params![
             name,
             agents,
@@ -1615,7 +1666,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1906,7 +1957,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -2339,6 +2390,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
         .route("/api/sessions/{id}/pin",axum::routing::put(pin_session))
         .route("/api/sessions/{id}/summary",axum::routing::patch(patch_summary))
+        .route("/api/sessions/{id}/reopen",post(reopen))
         .route("/api/sessions/{id}/abort",post(abort_turn))
         .route("/api/sessions/{id}", get(messages::detail).patch(patch_title).delete(remove))
         .route("/api/sessions/{id}/export", get(messages::export))
