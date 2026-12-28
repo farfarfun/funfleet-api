@@ -71,6 +71,7 @@ async fn fetch(
     };
     let time = now();
     let mut accounts = Vec::new();
+    let mut ttl = 60;
     for agent in ["codex", "claude", "agy"] {
         let raw = if raw[agent].is_object() {
             &raw[agent]
@@ -79,6 +80,11 @@ async fn fetch(
         } else {
             continue;
         };
+        if raw["readFailed"] == true {
+            ttl = 30;
+            accounts.push(json!({"agent":agent,"available":true,"status":"error","buckets":[],"updatedAt":time}));
+            continue;
+        }
         let mut buckets = vec![];
         let groups = raw["groups"]
             .as_object()
@@ -161,8 +167,8 @@ async fn fetch(
     let data = json!({"accounts":accounts,"fetchedAt":time});
     hub.lock()?
         .execute(
-            "INSERT OR REPLACE INTO quota_cache VALUES(?1,?2,unixepoch()+60)",
-            params![name, data.to_string()],
+            "INSERT OR REPLACE INTO quota_cache VALUES(?1,?2,unixepoch()+?3)",
+            params![name, data.to_string(), ttl],
         )
         .map_err(|_| INTERNAL)?;
     Ok(data)
@@ -197,7 +203,7 @@ pub(super) async fn all(
     let force = refresh(&params);
     let online = query(
         &*hub.lock()?,
-        "SELECT json_object('machineId',name,'machineName',name,'supported',json(iif(quotas,'true','false')),'accounts',json('[]'),'fetchedAt',NULL) FROM machines WHERE seen>=unixepoch()-15 ORDER BY name",
+        "SELECT json_object('machineId',name,'machineName',coalesce((SELECT label FROM machine_labels WHERE machine=machines.name),name),'supported',json(iif(quotas,'true','false')),'accounts',json('[]'),'fetchedAt',NULL) FROM machines WHERE seen>=unixepoch()-15 ORDER BY name",
         [],
     )?;
     let mut jobs = tokio::task::JoinSet::new();

@@ -952,7 +952,7 @@ pub(super) async fn quotas(agents: &[Agent], root: &std::path::Path) -> Value {
             result
                 .ok()
                 .and_then(Result::ok)
-                .unwrap_or_else(|| serde_json::json!({})),
+                .unwrap_or_else(|| serde_json::json!({"readFailed":true})),
         )
     };
     let (codex, claude, agy) = tokio::join!(

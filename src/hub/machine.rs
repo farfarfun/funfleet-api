@@ -203,8 +203,10 @@ pub(super) async fn spawn(
     match reserve(&hub, machine, input, defaults) {
         Ok(result) => Ok((StatusCode::OK, result)),
         Err(StatusCode::CONFLICT) => Ok((
-            StatusCode::CONFLICT,
-            Json(json!({"type":"error","message":"Machine, agent or workspace unavailable"})),
+            StatusCode::OK,
+            Json(
+                json!({"type":"error","message":"Runner does not support the requested session options","code":"runner_upgrade_required"}),
+            ),
         )),
         Err(status) => Err(status),
     }
@@ -265,6 +267,28 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     request.launch_plan = launch_plan;
     let mut guard = hub.lock()?;
     let tx = guard.transaction().map_err(|_| INTERNAL)?;
+    let (online,allowed,available):(bool,bool,bool)=tx.query_row(
+        "SELECT seen>=unixepoch()-15,?2 IN (SELECT value FROM json_each(workspaces)),?3 IN (SELECT value FROM json_each(agents))
+         FROM machines WHERE name=?1",params![machine,input.directory,agent.name()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+    ).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    if !online {
+        return Ok(Json(json!({"type":"error","message":"Machine is offline"})));
+    }
+    if !allowed {
+        return Ok(Json(
+            json!({"type":"error","message":"Directory outside registered workspaces","code":"outside_workspace_roots"}),
+        ));
+    }
+    if !available {
+        let name = if agent == Agent::Antigravity {
+            "agy"
+        } else {
+            agent.name()
+        };
+        return Ok(Json(
+            json!({"type":"error","message":"Agent unavailable","code":"agent_unavailable","agent":name}),
+        ));
+    }
     if input.service_tier.is_some()
         && !tx
             .query_row(
