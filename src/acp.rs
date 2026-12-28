@@ -311,10 +311,16 @@ impl Session {
             return Err(io::Error::other("unsupported ACP version"));
         }
         let capabilities = &init["agentCapabilities"];
-        let restore = if capabilities["loadSession"] == true {
-            Some("session/load")
-        } else if capabilities["sessionCapabilities"]["resume"].is_object() {
+        if !task.files.is_empty() && capabilities["promptCapabilities"]["image"] != true {
+            return Err(io::Error::other(
+                "ACP agent does not advertise image prompts",
+            ));
+        }
+        // Avoid replaying the full transcript into the bounded process output.
+        let restore = if capabilities["sessionCapabilities"]["resume"].is_object() {
             Some("session/resume")
+        } else if capabilities["loadSession"] == true {
+            Some("session/load")
         } else {
             None
         };
