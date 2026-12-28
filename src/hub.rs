@@ -39,6 +39,7 @@ use std::{
 use tower_http::services::ServeDir;
 
 struct Inspection {
+    dispatched: bool,
     job: project::Request,
     reply: tokio::sync::oneshot::Sender<project::ResultData>,
 }
@@ -732,7 +733,14 @@ async fn inspect(
             id: uuid::Uuid::new_v4().to_string(),
             view,
         };
-        queue.insert(name, Inspection { job, reply });
+        queue.insert(
+            name,
+            Inspection {
+                job,
+                reply,
+                dispatched: false,
+            },
+        );
     }
     let data = tokio::time::timeout(std::time::Duration::from_secs(12), rx)
         .await
@@ -756,9 +764,19 @@ async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) 
             let _ = item.reply.send(result);
         }
         queue
-            .get(name)
-            .filter(|item| !item.reply.is_closed())
-            .map(|item| item.job.clone())
+            .get_mut(name)
+            .filter(|item| !item.dispatched && !item.reply.is_closed())
+            .filter(|item| {
+                if matches!(item.job.view, project::View::Quotas) {
+                    request.quotas
+                } else {
+                    request.project
+                }
+            })
+            .map(|item| {
+                item.dispatched = true;
+                item.job.clone()
+            })
     } else {
         None
     };
@@ -797,7 +815,10 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let models = request.codex_models.map(|m| json!(m).to_string());
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    let quotas = request.quotas
+        && (request.agents.contains(&Agent::Codex) || request.agents.contains(&Agent::Claude));
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
@@ -810,9 +831,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            request.quotas
-                && (request.agents.contains(&Agent::Codex)
-                    || request.agents.contains(&Agent::Claude))
+            quotas
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1038,6 +1057,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
+        CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;

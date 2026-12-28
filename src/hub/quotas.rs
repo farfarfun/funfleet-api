@@ -5,11 +5,35 @@ fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-async fn fetch(hub: Arc<Hub>, headers: HeaderMap, name: String) -> Result<Value, StatusCode> {
+fn refresh(params: &HashMap<String, String>) -> bool {
+    matches!(
+        params.get("refresh").map(String::as_str),
+        Some("1" | "true")
+    )
+}
+
+async fn fetch(
+    hub: Arc<Hub>,
+    headers: HeaderMap,
+    name: String,
+    force: bool,
+) -> Result<Value, StatusCode> {
+    hub.authorize(&headers)?;
+    if !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !force {
+        let cached:Option<String>=hub.lock()?.query_row(
+            "SELECT data FROM quota_cache JOIN machines ON name=machine WHERE machine=?1 AND quotas AND seen>=unixepoch()-15 AND expires>unixepoch()",
+            [&name],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+        if let Some(data) = cached {
+            return serde_json::from_str(&data).map_err(|_| INTERNAL);
+        }
+    }
     let Json(data) = inspect(
-        Tenant(hub),
+        Tenant(hub.clone()),
         headers,
-        Path(name),
+        Path(name.clone()),
         Json(project::View::Quotas),
     )
     .await?;
@@ -51,15 +75,23 @@ async fn fetch(hub: Arc<Hub>, headers: HeaderMap, name: String) -> Result<Value,
         }
         accounts.push(json!({"agent":agent,"available":true,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}));
     }
-    Ok(json!({"accounts":accounts,"fetchedAt":time}))
+    let data = json!({"accounts":accounts,"fetchedAt":time});
+    hub.lock()?
+        .execute(
+            "INSERT OR REPLACE INTO quota_cache VALUES(?1,?2,unixepoch()+60)",
+            params![name, data.to_string()],
+        )
+        .map_err(|_| INTERNAL)?;
+    Ok(data)
 }
 
 pub(super) async fn one(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
-    let (code, data) = match fetch(hub, h, name).await {
+    let (code, data) = match fetch(hub, h, name, refresh(&params)).await {
         Ok(data) => (StatusCode::OK, data),
         Err(StatusCode::CONFLICT) => (
             StatusCode::CONFLICT,
@@ -70,11 +102,16 @@ pub(super) async fn one(
     Ok((code, [("cache-control", "no-store")], Json(data)).into_response())
 }
 
-pub(super) async fn all(Tenant(hub): Tenant, h: HeaderMap) -> Result<Response, StatusCode> {
+pub(super) async fn all(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, StatusCode> {
     hub.authorize(&h)?;
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
     }
+    let force = refresh(&params);
     let online = query(
         &*hub.lock()?,
         "SELECT json_object('machineId',name,'machineName',name,'supported',json(iif(quotas,'true','false')),'accounts',json('[]'),'fetchedAt',NULL) FROM machines WHERE seen>=unixepoch()-15 ORDER BY name",
@@ -90,6 +127,7 @@ pub(super) async fn all(Tenant(hub): Tenant, h: HeaderMap) -> Result<Response, S
                     hub,
                     headers,
                     item["machineId"].as_str().unwrap_or_default().into(),
+                    force,
                 )
                 .await
                 {
