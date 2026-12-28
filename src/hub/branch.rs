@@ -18,6 +18,8 @@ pub(super) struct Branch {
     target_workspace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     copy_scratch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_attachments: Option<bool>,
 }
 
 pub(super) async fn create(
@@ -104,6 +106,11 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             .target_workspace
             .as_ref()
             .is_none_or(|w| w == &workspace);
+    let send_files = req.send_attachments == Some(true);
+    if send_files && (same_checkout || (req.message_id.is_none() && req.message_local_id.is_none()))
+    {
+        return Err(bad.into());
+    }
     let machine = req.target_machine.as_ref().unwrap_or(&machine);
     let workspace = req.target_workspace.as_ref().unwrap_or(&workspace);
     let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('running','queued'))",[&source],|r|r.get(0)).map_err(|_|INTERNAL)?;
@@ -140,6 +147,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     } else {
         i64::MAX
     };
+    let mut files = Vec::<attachments::File>::new();
     let mut count = 0usize;
     let mut prompt = String::from("Previous conversation for reference (JSON lines):\n");
     {
@@ -150,13 +158,37 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             FROM sessions WHERE {invoked} AND rowid*128<?2 ORDER BY rowid")).map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![source, cutoff]).map_err(|_| INTERNAL)?;
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
-            if row.get::<_, String>(2).map_err(|_| INTERNAL)? != "[]" {
-                return Err(conflict("Reference contains attachments"));
+            let start = files.len();
+            let stored = row
+                .get_ref(2)
+                .map_err(|_| INTERNAL)?
+                .as_str()
+                .map_err(|_| INTERNAL)?;
+            if stored != "[]" {
+                if !send_files {
+                    return Err(conflict("Reference contains attachments"));
+                }
+                if stored.len() > 2 * 1024 * 1024 {
+                    return Err(Rejection(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Attachment handoff exceeds 1 MiB",
+                    ));
+                }
+                files.extend(
+                    serde_json::from_str::<Vec<attachments::File>>(stored).map_err(|_| INTERNAL)?,
+                );
+                if !attachments::valid(&files) {
+                    return Err(conflict("Invalid attachments or more than 8 files / 1 MiB"));
+                }
             }
             let text: String = row.get(1).map_err(|_| INTERNAL)?;
             let message: String = row.get(0).map_err(|_| INTERNAL)?;
             count += 1 + usize::from(!text.is_empty());
             let mut turn = json!({"user":message,"assistant":text});
+            if files.len() > start {
+                turn["attachments"] =
+                    json!(files[start..].iter().map(|f| &f.name).collect::<Vec<_>>());
+            }
             let tools: String = row.get(3).map_err(|_| INTERNAL)?;
             if tools != "[]" {
                 turn["tools"] = serde_json::from_str(&tools).map_err(|_| INTERNAL)?;
@@ -201,10 +233,10 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     } else {
         None
     };
-    if tx.execute("INSERT INTO sessions(id,thread,machine,agent,workspace,model,worktree,prompt,title,branch_key,branch)
-        SELECT ?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS(SELECT 1 FROM machines WHERE name=?2 AND seen>=unixepoch()-15
+    if tx.execute("INSERT INTO sessions(id,thread,machine,agent,workspace,model,worktree,prompt,title,branch_key,branch,files)
+        SELECT ?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE EXISTS(SELECT 1 FROM machines WHERE name=?2 AND seen>=unixepoch()-15
         AND (?6 IS NULL OR worktrees=1) AND ?3 IN (SELECT value FROM json_each(agents)) AND ?4 IN (SELECT value FROM json_each(workspaces)))",
-        params![id,machine,req.agent.name(),workspace,req.model,tree,prompt,req.instruction.chars().take(100).collect::<String>(),request.to_string(),signature]).map_err(|_|INTERNAL)?!=1{
+        params![id,machine,req.agent.name(),workspace,req.model,tree,prompt,req.instruction.chars().take(100).collect::<String>(),request.to_string(),signature,serde_json::to_string(&files).map_err(|_|INTERNAL)?]).map_err(|_|INTERNAL)?!=1{
         return Err(conflict("Target machine, workspace or agent unavailable"));
     }
     if req.copy_scratch == Some(true) {
