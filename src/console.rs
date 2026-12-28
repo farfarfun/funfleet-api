@@ -430,3 +430,96 @@ impl Console {
             .await?)
     }
 }
+
+impl Console {
+    pub async fn resume(&self, id: Option<&str>) -> Result<(), Error> {
+        if self.peer {
+            return Err("resume requires console credentials".into());
+        }
+        let runner = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
+        let Some(id) = id else {
+            let machine: Value = serde_json::from_str(&runner::runner_control(None, false).await?)?;
+            let mut offset = 0;
+            loop {
+                let page = self.fleet(&[("offset", &offset.to_string())]).await?;
+                let sessions = page["sessions"].as_array().ok_or("missing sessions")?;
+                for row in sessions {
+                    if row["machine"] == machine["machine"] && row["resumable"] == 1 {
+                        println!(
+                            "{}",
+                            json!({"id":row["thread"],"agent":row["agent"],"workspace":row["workspace"],"title":row["title"]})
+                        );
+                    }
+                }
+                if sessions.len() < 40 {
+                    break;
+                }
+                offset += 40;
+            }
+            return Ok(());
+        };
+        uuid::Uuid::parse_str(id)?;
+        let terminal = self.base.join(&format!("/api/v1/sessions/{id}/terminal"))?;
+        let claim = || {
+            self.client
+                .post(terminal.clone())
+                .bearer_auth(&self.token)
+                .header("x-funfleet-runner", &runner)
+        };
+        let grant: Value = claim().send().await?.error_for_status()?.json().await?;
+        let ticket = grant["control"]
+            .as_str()
+            .ok_or("missing terminal control")?;
+        let outcome:Result<(),Error>=async{
+            use std::io::BufRead;
+            let (tx,mut rx)=tokio::sync::mpsc::channel(1);
+            std::thread::spawn(move||{
+                for line in std::io::stdin().lock().lines(){
+                    let Ok(line)=line else{break;};
+                    if tx.blocking_send(line).is_err(){break;}
+                }
+            });
+            let mut heartbeat=tokio::time::interval(std::time::Duration::from_secs(8));
+            let mut interval=tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut view=self.lookup(id).await?;
+            let mut last=Value::Null;
+            eprintln!("Terminal connected. /exit returns control to the Hub.");
+            loop {
+                if view["messages"][0]!=last{
+                    last=view["messages"][0].clone();
+                    println!("{}",json!({"state":last["state"],"output":last["output"]}));
+                }
+                tokio::select!{
+                    _=tokio::signal::ctrl_c()=>break,
+                    _=heartbeat.tick()=>{claim().header("x-funfleet-control",ticket).send().await?.error_for_status()?;}
+                    _=interval.tick()=>{view=self.lookup(id).await?;
+                        if view["session"]["agentState"]["controlledByUser"]!=true{break;}
+                    }
+                    line=rx.recv()=>{
+                        let Some(line)=line else{break};
+                        if line.trim()=="/exit"{break;}
+                        if line.trim().is_empty(){continue;}
+                        let session=&view["session"];
+                        let turn=&view["messages"][0];
+                        self.client.post(self.base.join("/api/v1/sessions")?).bearer_auth(&self.token)
+                            .header("x-funfleet-control",ticket)
+                            .json(&json!({"id":uuid::Uuid::new_v4().to_string(),"thread":id,"machine":session["machine"],
+                                "workspace":session["workspace"],"agent":session["agent"],"prompt":line,
+                                "model":turn["model"],"effort":turn["effort"]}))
+                            .send().await?.error_for_status()?;
+                        view=self.lookup(id).await?;
+                    }
+                }
+            }
+            Ok(())
+        }.await;
+        let _ = self
+            .client
+            .post(self.base.join(&format!("/api/sessions/{id}/switch"))?)
+            .bearer_auth(&self.token)
+            .header("x-funfleet-control", ticket)
+            .send()
+            .await;
+        outcome
+    }
+}

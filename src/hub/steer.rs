@@ -22,7 +22,7 @@ pub(super) async fn submit(
 pub(super) fn insert(db: &Connection, task: &str, id: &str, text: &str) -> Result<(), StatusCode> {
     let args = params![task, id, text];
     let changed=db.execute("INSERT OR IGNORE INTO steering(task,id,body) SELECT ?1,?2,?3
-        WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND state='running' AND agent='codex' AND steerable=1)
+        WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND state='running' AND agent='codex' AND steerable=1 AND NOT EXISTS(SELECT 1 FROM terminal_control c WHERE c.thread=sessions.thread AND c.expires>unixepoch()))
         AND NOT EXISTS(SELECT 1 FROM steering WHERE task=?1 AND state='pending')
         AND (SELECT count(*) FROM steering WHERE task=?1)<16",args).map_err(|_|INTERNAL)?;
     if changed == 0

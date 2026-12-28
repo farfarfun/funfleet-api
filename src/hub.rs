@@ -2,6 +2,7 @@ mod activity;
 mod auth;
 mod branch;
 mod cloudflare;
+mod control;
 mod devices;
 mod github;
 mod graph;
@@ -173,6 +174,13 @@ struct Filter {
 async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
+    let controlled: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM terminal_control WHERE thread=?1 AND expires>unixepoch())",
+            [&f.thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
     let machines = query(
         &db,
         "SELECT json_object('name',name,'worktrees',worktrees,'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
@@ -183,7 +191,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
         SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
-        'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
+        'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
         WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2)) OR EXISTS(
@@ -212,7 +220,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'question',question,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
-        json!({"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -253,6 +261,11 @@ pub(super) fn valid_model(model: &str) -> bool {
 async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
+    control::check(
+        &db,
+        req.thread.as_deref().unwrap_or(&req.id),
+        control::lease(&h)?,
+    )?;
     enqueue(&hub, &db, req)
 }
 
@@ -772,7 +785,8 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
             .open(path)?;
     }
     let db = Connection::open(path)?;
-    db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
+    db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
+        CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -1033,6 +1047,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
+        .route("/api/sessions/{id}/switch",post(control::release))
+        .route("/api/v1/sessions/{id}/terminal",post(control::claim))
         .route("/api/v1/peer", post(peer::tool))
         .route(
             "/api/devices/register",

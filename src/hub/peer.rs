@@ -125,6 +125,9 @@ pub(super) async fn tool(
                  AND (machine,workspace,agent)=(SELECT machine,workspace,agent FROM sessions WHERE id=?3)
                  AND (?4=0 OR worktree IS NULL)",params![target,group,caller,spawning],
                  |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::FORBIDDEN)?;
+            if !spawning {
+                control::check(&tx, target, None)?;
+            }
             if !spawning && !active && args["wake"] != true {
                 return Err(StatusCode::CONFLICT);
             }

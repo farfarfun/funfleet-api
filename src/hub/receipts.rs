@@ -69,6 +69,7 @@ pub(super) fn deliver(
          WHERE r.delivered IS NULL AND r.created>(unixepoch()-604800)*1000 AND p.machine=?1
          AND t.state NOT IN ('running','queued') AND p.archived=0 AND p.native IS NOT NULL
          AND p.agent IN (SELECT value FROM json_each(m.agents)) AND p.workspace IN (SELECT value FROM json_each(m.workspaces))
+         AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=p.id AND expires>unixepoch())
          AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=p.id AND state IN ('running','queued'))
          AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?2
          ORDER BY r.rowid LIMIT 1",params![machine,parallel],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|INTERNAL)?;
