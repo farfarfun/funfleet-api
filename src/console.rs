@@ -523,3 +523,56 @@ impl Console {
         outcome
     }
 }
+
+#[cfg(unix)]
+impl Console {
+    pub async fn share_pane(&self, id: &str, pane: &str) -> Result<(), Error> {
+        uuid::Uuid::parse_str(id)?;
+        if self.peer
+            || !pane
+                .strip_prefix('%')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Err(
+                "requires console credentials and an explicit tmux pane ID such as %3".into(),
+            );
+        }
+        let runner = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
+        let uri = self.base.join(&format!("/api/v1/sessions/{id}/screen"))?;
+        let share = uuid::Uuid::new_v4().to_string();
+        let publish = |text: Option<String>| {
+            self.client
+                .put(uri.clone())
+                .bearer_auth(&self.token)
+                .header("x-funfleet-runner", &runner)
+                .json(&json!({"share":share,"text":text}))
+                .send()
+        };
+        let run = async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            eprintln!(
+                "Sharing visible text from {pane} with this Hub namespace. Ctrl+C stops sharing."
+            );
+            loop {
+                tick.tick().await;
+                let mut cmd = tokio::process::Command::new("tmux");
+                cmd.args(["capture-pane", "-p", "-t", pane]).env_clear();
+                for key in ["PATH", "HOME", "TMUX", "TMUX_TMPDIR", "LANG"] {
+                    if let Some(v) = std::env::var_os(key) {
+                        cmd.env(key, v);
+                    }
+                }
+                let (ok, text) =
+                    funfleet_core::capture(cmd, "", 65536, std::time::Duration::from_secs(3))
+                        .await?;
+                if !ok {
+                    return Err::<(), Error>("tmux pane unavailable".into());
+                }
+                publish(Some(text)).await?.error_for_status()?;
+            }
+        };
+        let outcome = tokio::select! {result=run=>result,_=tokio::signal::ctrl_c()=>Ok(())};
+        let _ = publish(None).await;
+        outcome
+    }
+}

@@ -46,6 +46,7 @@ struct Hub {
     signer: ring::hmac::Key,
     owner: bool,
     inspections: Mutex<HashMap<String, Inspection>>,
+    screens: Mutex<HashMap<String, control::Screen>>,
     db: Mutex<Connection>,
     generation: uuid::Uuid,
     changes: tokio::sync::watch::Sender<u64>,
@@ -959,6 +960,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         .map_err(|_| "could not generate Hub signing key")?,
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
+        screens: Mutex::new(HashMap::new()),
         db: Mutex::new(db),
         generation: uuid::Uuid::new_v4(),
         changes: tokio::sync::watch::channel(0).0,
@@ -1047,6 +1049,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
+        .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish))
         .route("/api/sessions/{id}/switch",post(control::release))
         .route("/api/v1/sessions/{id}/terminal",post(control::claim))
         .route("/api/v1/peer", post(peer::tool))

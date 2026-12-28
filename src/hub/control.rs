@@ -23,11 +23,7 @@ pub(super) fn check(db: &Connection, id: &str, presented: Option<&str>) -> Resul
 
 pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<String>) -> Reply {
     hub.authorize(&h)?;
-    let runner = h
-        .get("x-funfleet-runner")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|t| hub.runners.get(t))
-        .ok_or(StatusCode::FORBIDDEN)?;
+    let runner = machine(&hub, &h)?;
     let db = hub.lock()?;
     let existing = lease(&h)?;
     check(&db, &thread, existing)?;
@@ -62,4 +58,91 @@ pub(super) async fn release(
     }
     hub.notify();
     Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Frame {
+    share: String,
+    text: Option<String>,
+}
+
+pub(super) async fn publish(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Json(frame): Json<Frame>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let runner = machine(&hub, &h)?;
+    if uuid::Uuid::parse_str(&frame.share).is_err()
+        || frame.text.as_ref().is_some_and(|s| s.len() > 65536)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    let allowed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND machine=?2 AND archived=0)",params![thread,runner],|r|r.get(0)).map_err(|_|INTERNAL)?;
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
+    frames.retain(|_, s| s.updated.elapsed().as_secs() < 6);
+    if frames.get(&thread).is_some_and(|s| s.share != frame.share) {
+        return Err(StatusCode::CONFLICT);
+    }
+    if let Some(text) = frame.text {
+        if frames.len() >= 32 && !frames.contains_key(&thread) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        frames.insert(
+            thread,
+            Screen {
+                share: frame.share,
+                text,
+                updated: std::time::Instant::now(),
+            },
+        );
+    } else {
+        frames.remove(&thread);
+    }
+    Ok(Json(json!({"ok":true})))
+}
+
+pub(super) struct Screen {
+    share: String,
+    text: String,
+    updated: std::time::Instant,
+}
+
+pub(super) async fn view(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let active: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",
+            [&thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
+    if !active {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
+    frames.retain(|_, s| s.updated.elapsed().as_secs() < 6);
+    let screen = frames.get(&thread).ok_or(StatusCode::NOT_FOUND)?;
+    Ok((
+        [("cache-control", "no-store")],
+        Json(json!({"text":screen.text,"readOnly":true})),
+    ))
+}
+
+fn machine<'a>(hub: &'a Hub, h: &HeaderMap) -> Result<&'a String, StatusCode> {
+    h.get("x-funfleet-runner")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|t| hub.runners.get(t))
+        .ok_or(StatusCode::FORBIDDEN)
 }
