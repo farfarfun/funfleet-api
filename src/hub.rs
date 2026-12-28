@@ -1,4 +1,5 @@
 mod activity;
+mod scratch;
 use super::*;
 use axum::{
     Json, Router,
@@ -106,6 +107,7 @@ fn query(
 struct Filter {
     q: Option<String>,
     compact: Option<bool>,
+    notes: Option<bool>,
     thread: Option<String>,
     offset: Option<u32>,
     unread: Option<bool>,
@@ -134,6 +136,13 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
         ORDER BY r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
         params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false),f.exact])?;
+    let notes = if f.notes == Some(true)
+        && let Some(id) = &f.thread
+    {
+        scratch::entries(&db, id)?
+    } else {
+        vec![]
+    };
     let messages = query(&db,
         "SELECT json_object('id',id,'seq',rowid,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
@@ -141,7 +150,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
-        json!({"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -529,6 +538,8 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
         COMMIT;")?;
     }
     db.execute_batch("UPDATE waits SET finish=unixepoch()*1000 WHERE finish IS NULL;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS scratch(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,id TEXT,body TEXT,created INTEGER,updated INTEGER,PRIMARY KEY(thread,id));
+        PRAGMA foreign_keys=ON;")?;
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
@@ -568,6 +579,14 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .route(
+            "/api/sessions/{id}/scratchlist",
+            get(scratch::list).post(scratch::create),
+        )
+        .route(
+            "/api/sessions/{id}/scratchlist/{key}",
+            axum::routing::put(scratch::edit).delete(scratch::remove),
+        )
         .route("/api/activity", get(activity::activity))
         .route("/api/storage/sqlite", get(activity::storage))
         .route(
