@@ -33,16 +33,23 @@ impl File {
     }
 }
 
+pub(super) const MAX_TRANSFER: usize = 50 * 1024 * 1024;
+
 pub(super) fn valid(files: &[File]) -> bool {
+    valid_with_limit(files, 1048576)
+}
+
+pub(super) fn valid_with_limit(files: &[File], limit: usize) -> bool {
     files.len() <= 8
-        && files.iter().map(|f| f.data.len()).sum::<usize>() <= 1_398_104
+        && files.iter().map(|f| f.data.len()).sum::<usize>()
+            <= 4 * (limit.div_ceil(3) + files.len())
         && files
             .iter()
             .try_fold(0usize, |size, f| {
                 let bytes = f.bytes()?;
                 (!bytes.is_empty()).then_some(size + bytes.len())
             })
-            .is_some_and(|n| n <= 1048576)
+            .is_some_and(|n| n <= limit)
 }
 
 use serde_json::{Value, json};
@@ -92,7 +99,7 @@ impl File {
 }
 
 pub(super) fn prepare(task: &mut super::Task) -> io::Result<Vec<ImagePath>> {
-    if !valid(&task.files) {
+    if !valid_with_limit(&task.files, MAX_TRANSFER) {
         return Err(io::Error::other("invalid attachments"));
     }
     if task.prompt.trim().is_empty() {

@@ -391,7 +391,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             .is_some_and(|s| req.thread.is_some() || s.len() > 512 || s.trim().is_empty())
         || (req.prompt.trim().is_empty() && req.files.is_empty())
         || (!req.files.is_empty() && req.scheduled.is_some())
-        || !attachments::valid(&req.files)
+        || !attachments::valid_with_limit(&req.files, uploads::max_bytes())
         || req.prompt.len() > 16384
         || req
             .scheduled
@@ -1314,7 +1314,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/bind", post(telegram::bind))
         .route("/api/sessions/{id}/uploads",post(uploads::start))
-        .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk))
+        .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX+1)))
         .route("/api/sessions/{id}/uploads/{upload}/finalize",post(uploads::finalize))
         .route("/api/sessions/{id}/uploads/{upload}/abort",post(uploads::abort))
         .route("/api/sessions/{id}/upload",post(uploads::upload))

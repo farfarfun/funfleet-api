@@ -16,7 +16,7 @@ pub(super) struct Delete {
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TEMP TABLE uploads(path TEXT PRIMARY KEY,thread TEXT NOT NULL,name TEXT NOT NULL,mime TEXT NOT NULL,
-        size INTEGER NOT NULL,content TEXT NOT NULL,expires INTEGER NOT NULL,next INTEGER);
+        size INTEGER NOT NULL,content TEXT NOT NULL,expires INTEGER NOT NULL,next INTEGER,received INTEGER NOT NULL);
         CREATE TEMP TRIGGER discard_uploads AFTER DELETE ON main.sessions WHEN OLD.thread=OLD.id
           BEGIN DELETE FROM uploads WHERE thread=OLD.id; END;
         CREATE TABLE IF NOT EXISTS message_files(delivery TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,metadata TEXT NOT NULL);")
@@ -49,7 +49,7 @@ pub(super) async fn upload(
         .filter(|b| !b.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?
         .len();
-    if size > 1048576 {
+    if size > max_bytes().min(1048576) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let db = hub.lock()?;
@@ -128,7 +128,7 @@ pub(super) fn take(
             return Err(bad);
         }
         total += size;
-        if total > 1048576 {
+        if total > max_bytes() as i64 {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         metadata.push(
@@ -138,8 +138,16 @@ pub(super) fn take(
     }
     Ok((files, metadata))
 }
-const MAX: i64 = 1048576;
-const CHUNK: usize = 262144;
+pub(super) fn max_bytes() -> usize {
+    env::var("FUNFLEET_MAX_UPLOAD_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(1048576)
+        .min(attachments::MAX_TRANSFER)
+}
+pub(super) const CHUNK_MAX: usize = 8 * 1024 * 1024;
+const CHUNK: usize = 4 * 1024 * 1024;
 type UploadReply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn failure(code: &str) -> (StatusCode, Json<Value>) {
     let status = match code {
@@ -175,7 +183,7 @@ pub(super) async fn start(
     Json(input): Json<Start>,
 ) -> UploadReply {
     hub.authorize(&h).map_err(request_error)?;
-    if input.size > MAX {
+    if input.size > max_bytes() as i64 {
         return Err(failure("upload_too_large"));
     }
     if input.size <= 0
@@ -198,7 +206,7 @@ pub(super) async fn start(
         }
     })?;
     Ok(Json(
-        json!({"success":true,"uploadId":id,"chunkSize":CHUNK,"maxUploadBytes":MAX}),
+        json!({"success":true,"uploadId":id,"chunkSize":CHUNK,"maxUploadBytes":max_bytes()}),
     ))
 }
 
@@ -211,9 +219,9 @@ fn reserve(
 ) -> Result<(), StatusCode> {
     db.execute("DELETE FROM uploads WHERE expires<=unixepoch()", [])
         .map_err(|_| INTERNAL)?;
-    if db.execute("INSERT INTO uploads SELECT ?1,?2,?3,?4,?5,coalesce(?6,X''),unixepoch()+1800,iif(?6 IS NULL,0,NULL)
-        WHERE (SELECT count(*) FROM uploads)<128 AND (SELECT coalesce(sum(size),0) FROM uploads)+?5<=16777216",
-        params![id,thread,input.filename,input.mime_type,input.size,data]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::TOO_MANY_REQUESTS)}
+    if db.execute("INSERT INTO uploads SELECT ?1,?2,?3,?4,?5,coalesce(?6,zeroblob(?5)),unixepoch()+1800,iif(?6 IS NULL,0,NULL),0
+        WHERE (SELECT count(*) FROM uploads)<128 AND (SELECT coalesce(sum(size),0) FROM uploads)+?5<=?7 AND (?6 IS NOT NULL OR (SELECT count(*) FROM uploads WHERE next IS NOT NULL)<16)",
+        params![id,thread,input.filename,input.mime_type,input.size,data,max_bytes().max(16777216) as i64]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::TOO_MANY_REQUESTS)}
     Ok(())
 }
 
@@ -229,7 +237,7 @@ pub(super) async fn chunk(
     body: axum::body::Bytes,
 ) -> UploadReply {
     hub.authorize(&h).map_err(request_error)?;
-    if body.len() > CHUNK {
+    if body.len() > CHUNK_MAX {
         return Err(failure("upload_chunk_too_large"));
     }
     if body.is_empty()
@@ -243,7 +251,7 @@ pub(super) async fn chunk(
         .ok_or_else(|| failure("upload_invalid_chunk"))?;
     let db = hub.lock().map_err(request_error)?;
     check(&db, &thread).map_err(request_error)?;
-    let (next,received,size):(i64,i64,i64)=db.query_row("SELECT next,length(content),size FROM uploads WHERE thread=?1 AND path=?2 AND expires>unixepoch() AND next IS NOT NULL",params![thread,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|request_error(INTERNAL))?.ok_or_else(||failure("upload_not_found"))?;
+    let (next,received,size,rowid):(i64,i64,i64,i64)=db.query_row("SELECT next,received,size,rowid FROM uploads WHERE thread=?1 AND path=?2 AND expires>unixepoch() AND next IS NOT NULL",params![thread,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|request_error(INTERNAL))?.ok_or_else(||failure("upload_not_found"))?;
     if next != index {
         return Err(failure("upload_invalid_chunk"));
     }
@@ -253,7 +261,21 @@ pub(super) async fn chunk(
             .map_err(|_| request_error(INTERNAL))?;
         return Err(failure("upload_size_mismatch"));
     }
-    db.execute("UPDATE uploads SET content=CAST(content || ?1 AS BLOB),next=next+1,expires=unixepoch()+1800 WHERE path=?2",params![&body[..],id]).map_err(|_|request_error(INTERNAL))?;
+    let tx = db
+        .unchecked_transaction()
+        .map_err(|_| request_error(INTERNAL))?;
+    let mut blob = tx
+        .blob_open("temp", "uploads", "content", rowid, false)
+        .map_err(|_| request_error(INTERNAL))?;
+    blob.write_at(&body, received as usize)
+        .map_err(|_| request_error(INTERNAL))?;
+    blob.close().map_err(|_| request_error(INTERNAL))?;
+    tx.execute(
+        "UPDATE uploads SET received=?1,next=next+1,expires=unixepoch()+1800 WHERE path=?2",
+        params![total, id],
+    )
+    .map_err(|_| request_error(INTERNAL))?;
+    tx.commit().map_err(|_| request_error(INTERNAL))?;
     Ok(Json(json!({"success":true,"receivedBytes":total})))
 }
 
@@ -266,7 +288,7 @@ pub(super) async fn finalize(
     hub.authorize(&h).map_err(request_error)?;
     let db = hub.lock().map_err(request_error)?;
     check(&db, &thread).map_err(request_error)?;
-    let (file,size,len)=db.query_row("SELECT name,mime,content,size FROM uploads WHERE thread=?1 AND path=?2 AND expires>unixepoch() AND next IS NOT NULL",params![thread,id],|r|{
+    let (file,size,len)=db.query_row("SELECT name,mime,CASE WHEN received=size THEN content ELSE X'' END,size FROM uploads WHERE thread=?1 AND path=?2 AND expires>unixepoch() AND next IS NOT NULL",params![thread,id],|r|{
         let data:Vec<u8>=r.get(2)?;
         Ok((attachments::File{name:r.get(0)?,mime:r.get(1)?,data:STANDARD.encode(&data)},r.get::<_,i64>(3)?,data.len() as i64))
     }).optional().map_err(|_|request_error(INTERNAL))?.ok_or_else(||failure("upload_not_found"))?;
