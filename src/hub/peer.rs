@@ -37,12 +37,17 @@ pub(super) async fn tool(
     if req["name"] == "link_pr" {
         refs::check(&registry)?;
     }
-    let lock_after_naming = if req["name"] == "change_title" {
-        let owner = registry.values().find(|h| h.owner).ok_or(INTERNAL)?;
-        let db = owner.lock()?;
-        settings::policy(&db)? == "name_once"
+    // Serialize policy changes with naming, always locking the owner first.
+    let owner_db = if req["name"] == "change_title" && !hub.owner {
+        Some(
+            registry
+                .values()
+                .find(|h| h.owner)
+                .ok_or(INTERNAL)?
+                .lock()?,
+        )
     } else {
-        false
+        None
     };
     let mut db = hub.lock()?;
     let (caller,group):(String,String)=db.query_row("SELECT r.id,coalesce(r.leader,r.id) FROM sessions t JOIN sessions r ON r.id=t.thread WHERE t.id=?1 AND t.state='running' AND t.peer_nonce=?2",params![id,parts[3]],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(unauthorized)?;
@@ -219,9 +224,11 @@ pub(super) async fn tool(
                 .as_str()
                 .filter(|s| !s.trim().is_empty() && s.len() <= 512)
                 .ok_or(bad)?;
+            let lock_after_naming =
+                settings::policy(owner_db.as_deref().unwrap_or(&db))? == "name_once";
             if db
                 .execute(
-                    "UPDATE sessions SET title=?1,title_locked=?3 WHERE id=?2 AND title_locked=0",
+                    "UPDATE sessions SET title=?1,title_locked=iif(?3,2,0) WHERE id=?2 AND title_locked=0",
                     params![title, caller, lock_after_naming],
                 )
                 .map_err(|_| INTERNAL)?

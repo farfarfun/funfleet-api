@@ -73,7 +73,20 @@ pub(super) async fn get(
     Ok(Json(settings(&db, hub.owner)?))
 }
 
-pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Patch>) -> Reply {
+// Existing and explicitly requested locks are 1. Only 2 is owned by name_once.
+pub(super) fn clear_auto_locks(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE sessions SET title_locked=0 WHERE title_locked=2",
+        [],
+    )
+}
+
+pub(super) async fn put(
+    Tenant(hub): Tenant,
+    State(registry): State<Registry>,
+    h: HeaderMap,
+    Json(patch): Json<Patch>,
+) -> Reply {
     hub.authorize(&h)?;
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
@@ -105,7 +118,7 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     }
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
-    if let Some(policy) = patch.agent_title_policy {
+    if let Some(policy) = &patch.agent_title_policy {
         tx.execute("UPDATE title_settings SET policy=?1 WHERE id=1", [policy])
             .map_err(|_| INTERNAL)?;
     }
@@ -168,7 +181,22 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
         )
         .map_err(|_| INTERNAL)?;
     }
+    let unlock = patch.agent_title_policy.as_deref() == Some("allow_rename");
+    if unlock {
+        clear_auto_locks(&tx).map_err(|_| INTERNAL)?;
+    }
     tx.commit().map_err(|_| INTERNAL)?;
+    if unlock {
+        hub.notify();
+        for (key, other) in registry.iter() {
+            if !other.owner && key == &other.token {
+                let other_db = other.lock()?;
+                if clear_auto_locks(&other_db).map_err(|_| INTERNAL)? > 0 {
+                    other.notify();
+                }
+            }
+        }
+    }
     Ok(Json(result))
 }
 
