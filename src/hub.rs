@@ -375,6 +375,8 @@ async fn snapshot(
 struct Create {
     #[serde(skip)]
     waiting: bool,
+    #[serde(default, rename = "launchPlan")]
+    launch_plan: bool,
     #[serde(skip)]
     translated: Option<String>,
     #[serde(default, rename = "planMode")]
@@ -411,6 +413,17 @@ pub(super) fn valid_model(model: &str) -> bool {
         && model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+}
+
+fn valid_agent_model(agent: Agent, model: &str) -> bool {
+    if agent.acp().is_some() && model.contains('/') {
+        model.len() <= 100
+            && model
+                .split('/')
+                .all(|part| valid_model(part) && !part.starts_with('.'))
+    } else {
+        valid_model(model)
+    }
 }
 
 async fn create(
@@ -460,6 +473,12 @@ async fn create(
         control::lease(&h)?,
     )?;
     if req.uploads.is_empty() {
+        if req.launch_plan {
+            let tx = db.transaction().map_err(|_| INTERNAL)?;
+            let result = enqueue(&hub, &tx, req)?;
+            tx.commit().map_err(|_| INTERNAL)?;
+            return Ok(result);
+        }
         return enqueue(&hub, &db, req);
     }
     let bad = StatusCode::BAD_REQUEST;
@@ -486,6 +505,15 @@ async fn create(
 }
 
 fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
+    if req.launch_plan {
+        if req.thread.is_some()
+            || req.peer_writes
+            || !matches!(req.agent, Agent::Claude | Agent::Opencode)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND iif(?2,claude_modes,opencode_modes))",params![req.machine,req.agent==Agent::Claude],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {return Err(StatusCode::CONFLICT);}
+    }
     if req.agent == Agent::Codex
         && let Some(thread) = &req.thread
     {
@@ -583,16 +611,10 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         || req.plan && (req.agent != Agent::Codex || req.peer_writes)
         || req.parent.is_some() && req.thread.is_some()
         || uuid::Uuid::parse_str(&req.id).is_err()
-        || req.model.as_deref().is_some_and(|model| {
-            if req.agent.acp().is_some() && model.contains('/') {
-                model.len() > 100
-                    || model
-                        .split('/')
-                        .any(|part| !valid_model(part) || part.starts_with('.'))
-            } else {
-                !valid_model(model)
-            }
-        })
+        || req
+            .model
+            .as_deref()
+            .is_some_and(|model| !valid_agent_model(req.agent, model))
         || req
             .title
             .as_ref()
@@ -643,6 +665,10 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             args,
         )
         .map_err(|_| INTERNAL)?;
+    if req.launch_plan && inserted == 1 {
+        db.execute("INSERT INTO opencode_modes VALUES(?1,'plan')", [&req.id])
+            .map_err(|_| INTERNAL)?;
+    }
     if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND deny_tools=?16 AND plan=?17 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",&args[..17],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }

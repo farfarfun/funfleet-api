@@ -17,6 +17,8 @@ pub(super) struct Patch {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Defaults {
+    #[serde(rename = "permissionMode")]
+    permission_mode: Option<String>,
     agent: Option<Agent>,
     #[serde(default)]
     models: HashMap<String, String>,
@@ -116,10 +118,9 @@ pub(super) async fn put(
             && patch.session_summary_contract.is_none()
             && patch.pi_summary_contract.is_none()
             && patch.translate_input_by_default.is_none()
-            && patch
-                .peer_spawn_defaults
-                .as_ref()
-                .is_none_or(|d| d.agent.is_none() && d.models.is_empty()))
+            && patch.peer_spawn_defaults.as_ref().is_none_or(|d| {
+                d.agent.is_none() && d.permission_mode.is_none() && d.models.is_empty()
+            }))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -166,17 +167,27 @@ pub(super) async fn put(
         if let Some(agent) = patch.agent {
             defaults["agent"] = json!(agent);
         }
-        for (key, model) in patch.models {
-            if serde_json::from_value::<Agent>(json!(key)).is_err() {
+        if let Some(mode) = patch.permission_mode {
+            if !matches!(mode.as_str(), "plan" | "default") {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            defaults["permissionMode"] = json!(mode);
+        }
+        if defaults["permissionMode"] == "plan"
+            && !matches!(defaults["agent"].as_str(), Some("claude" | "opencode"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        for (key, model) in patch.models {
+            let agent =
+                serde_json::from_value::<Agent>(json!(key)).map_err(|_| StatusCode::BAD_REQUEST)?;
             let model = model.trim();
             if model.is_empty() {
                 defaults["models"]
                     .as_object_mut()
                     .ok_or(INTERNAL)?
                     .remove(&key);
-            } else if valid_model(model) {
+            } else if valid_agent_model(agent, model) {
                 defaults["models"][key] = json!(model);
             } else {
                 return Err(StatusCode::BAD_REQUEST);

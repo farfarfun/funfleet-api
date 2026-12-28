@@ -221,16 +221,19 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
         "agy" => Agent::Antigravity,
         value => serde_json::from_value(json!(value)).map_err(|_| bad)?,
     };
+    let mode = input
+        .permission_mode
+        .as_deref()
+        .or_else(|| defaults["permissionMode"].as_str())
+        .unwrap_or("default");
+    let launch_plan = mode == "plan";
     if input.yolo
         || input.directory.trim().is_empty()
         || input
             .starting_mode
             .as_deref()
             .is_some_and(|s| s != "remote")
-        || input
-            .permission_mode
-            .as_deref()
-            .is_some_and(|s| s != "default")
+        || !matches!(mode, "default" | "plan")
         || input.model_reasoning_effort.is_some()
             && (agent != Agent::Codex || input.effort.is_some())
         || input
@@ -259,6 +262,7 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     }))
     .map_err(|_| bad)?;
     request.waiting = true;
+    request.launch_plan = launch_plan;
     let mut guard = hub.lock()?;
     let tx = guard.transaction().map_err(|_| INTERNAL)?;
     if input.service_tier.is_some()

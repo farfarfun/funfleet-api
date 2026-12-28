@@ -31,6 +31,7 @@ pub struct SpawnOptions<'a> {
     pub effort: Option<&'a str>,
     pub worktree: bool,
     pub wait: Option<std::time::Duration>,
+    pub permission_mode: Option<&'a str>,
 }
 
 pub struct Console {
@@ -563,12 +564,21 @@ impl Console {
             .or_else(|| defaults["agent"].as_str())
             .ok_or("no default agent")?;
         let model = options.model.or_else(|| defaults["models"][agent].as_str());
-        let result=self.send(
-            json!({"parentSessionId":options.parent,"model":model,"machine":machine,"agent":agent,
+        let mut input = json!({"parentSessionId":options.parent,"model":model,"machine":machine,"agent":agent,
             "title":title,"prompt":prompt,"effort":options.effort,"workspace":options.workspace,
-            "worktreeName":options.worktree.then_some("peer")}),
-        )
-        .await?;
+            "worktreeName":options.worktree.then_some("peer")});
+        let mode = options
+            .permission_mode
+            .or_else(|| defaults["permissionMode"].as_str());
+        match mode {
+            Some("plan") if matches!(agent, "claude" | "opencode") => {
+                input["launchPlan"] = json!(true)
+            }
+            Some("default") | None => (),
+            Some("plan") if options.agent.is_some() && options.permission_mode.is_none() => (),
+            _ => return Err("unsupported permission mode for this agent".into()),
+        }
+        let result = self.send(input).await?;
         let response: Value = serde_json::from_str(&result)?;
         let id = response["thread"]
             .as_str()
