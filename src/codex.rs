@@ -121,7 +121,7 @@ pub(super) async fn execute(
     let mut usage = None;
     let mut resume = None;
     let run = async {
-        let mut io = initialize(cmd).await?;
+        let mut io = initialize(cmd, task.plan).await?;
         let mut settings =
             json!({"cwd":root,"sandbox":"read-only","approvalPolicy":"never","model":task.model});
         if task.fast {
@@ -361,22 +361,20 @@ pub(super) async fn execute(
     }
 }
 
-async fn initialize(mut cmd: Command) -> io::Result<Lines> {
+async fn initialize(mut cmd: Command, plan: bool) -> io::Result<Lines> {
     cmd.arg("app-server");
     let mut io = Lines::spawn(cmd, 8 * 1024 * 1024)?;
-    call(
-        &mut io,
-        1,
-        "initialize",
-        json!({"clientInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}}),
-    )
-    .await?;
+    let mut params = json!({"clientInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}});
+    if plan {
+        params["capabilities"] = json!({"experimentalApi":true});
+    }
+    call(&mut io, 1, "initialize", params).await?;
     send(&mut io, json!({"method":"initialized","params":{}})).await?;
     Ok(io)
 }
 
 pub(super) async fn models(cmd: Command) -> io::Result<Vec<String>> {
-    let mut io = initialize(cmd).await?;
+    let mut io = initialize(cmd, false).await?;
     let result = call(&mut io, 2, "model/list", json!({"limit":100})).await?;
     Ok(result["data"]
         .as_array()
