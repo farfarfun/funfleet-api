@@ -267,6 +267,7 @@ pub(super) async fn set_model(
     hub.authorize(&h)?;
     let bad = StatusCode::BAD_REQUEST;
     let field = match route.as_str().rsplit('/').next() {
+        Some("service-tier") => "serviceTier",
         Some("model") => "model",
         Some("model-reasoning-effort") => "modelReasoningEffort",
         Some("effort") => "effort",
@@ -305,32 +306,46 @@ pub(super) async fn set_model(
     {
         return Err(bad);
     }
-    for (key, value) in patch {
-        let setting = if value.is_null() {
-            None
-        } else {
-            let s = value.as_str().ok_or(bad)?.trim();
-            if key == "model" {
-                if !valid_model(s) {
+    if field == "serviceTier" {
+        let tier = body[field]
+            .as_str()
+            .filter(|t| agent == "codex" && matches!(*t, "fast" | "standard"))
+            .ok_or(bad)?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines m JOIN sessions s ON s.machine=m.name WHERE s.id=?1 AND m.codex_tiers AND m.seen>=unixepoch()-15)",[&id],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {return Err(StatusCode::CONFLICT);}
+        db.execute(
+            "INSERT OR REPLACE INTO codex_tiers VALUES(?1,?2)",
+            params![id, tier],
+        )
+        .map_err(|_| INTERNAL)?;
+    } else {
+        for (key, value) in patch {
+            let setting = if value.is_null() {
+                None
+            } else {
+                let s = value.as_str().ok_or(bad)?.trim();
+                if key == "model" {
+                    if !valid_model(s) {
+                        return Err(bad);
+                    }
+                } else if !matches!(s, "low" | "medium" | "high")
+                    && !(agent == "codex" && s == "xhigh")
+                {
                     return Err(bad);
                 }
-            } else if !matches!(s, "low" | "medium" | "high") && !(agent == "codex" && s == "xhigh")
-            {
-                return Err(bad);
+                Some(s.to_owned())
+            };
+            if key == "model" {
+                model = setting;
+            } else {
+                effort = setting;
             }
-            Some(s.to_owned())
-        };
-        if key == "model" {
-            model = setting;
-        } else {
-            effort = setting;
         }
+        db.execute(
+            "INSERT OR REPLACE INTO session_config VALUES(?1,?2,?3)",
+            params![id, model, effort],
+        )
+        .map_err(|_| INTERNAL)?;
     }
-    db.execute(
-        "INSERT OR REPLACE INTO session_config VALUES(?1,?2,?3)",
-        params![id, model, effort],
-    )
-    .map_err(|_| INTERNAL)?;
     db.execute(
         "INSERT INTO broadcast(kind,target) VALUES('session-updated',?1)",
         [id],

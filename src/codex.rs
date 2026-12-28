@@ -185,6 +185,9 @@ pub(super) async fn execute(
             json!({"cwd":root,"sandbox":"read-only","approvalPolicy":"never","model":task.model});
         if task.fast {
             settings["serviceTier"] = json!("fast");
+        } else if task.standard_tier {
+            // Explicit null clears a tier inherited from the native thread.
+            settings["serviceTier"] = Value::Null;
         }
         let method = if let Some(id) = &task.resume {
             settings["threadId"] = json!(id);

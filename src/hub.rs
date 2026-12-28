@@ -348,6 +348,14 @@ async fn snapshot(
     } else {
         None
     };
+    let service_tier: Option<String> = db
+        .query_row(
+            "SELECT tier FROM codex_tiers WHERE thread=?1",
+            [&f.thread],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'question',question,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL
         UNION ALL SELECT json_object('task',q.task,'key',q.key,'question',1,'details',q.details,'machine',s.machine,'agent',s.agent,'thread',s.thread,'afterTurn',1)
@@ -355,7 +363,7 @@ async fn snapshot(
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"transcriptionProviders":voice::configured(hub.owner),"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"serviceTier":service_tier,"transcriptionProviders":voice::configured(hub.owner),"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -372,8 +380,7 @@ struct Create {
     peer_writes: bool,
     #[serde(rename = "worktreeName")]
     worktree: Option<String>,
-    #[serde(default)]
-    fast: bool,
+    fast: Option<bool>,
     #[serde(rename = "parentSessionId")]
     parent: Option<String>,
     #[serde(default)]
@@ -477,6 +484,16 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
     if req.agent == Agent::Codex
         && let Some(thread) = &req.thread
     {
+        if req.fast.is_none() {
+            req.fast = Some(
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_tiers WHERE thread=?1 AND tier='fast')",
+                    [thread],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|_| INTERNAL)?,
+            );
+        }
         req.plan |= db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM codex_plans WHERE thread=?1)",
@@ -557,7 +574,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         .as_ref()
         .is_some_and(|name| req.thread.is_some() || name.len() > 48 || !worktree::valid(name))
         || (req.deny_tools && (req.agent.acp().is_none() || req.peer_writes))
-        || (req.fast && req.agent != Agent::Codex)
+        || (req.fast == Some(true) && req.agent != Agent::Codex)
         || req.plan && (req.agent != Agent::Codex || req.peer_writes)
         || req.parent.is_some() && req.thread.is_some()
         || uuid::Uuid::parse_str(&req.id).is_err()
@@ -600,7 +617,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         encoded,
         req.workspace.as_deref().unwrap_or("default"),
         req.parent,
-        req.fast,
+        req.fast.unwrap_or(false),
         req.worktree.as_ref().map(|name| format!(
             "{name}-{}",
             uuid::Uuid::parse_str(&req.id).unwrap().simple()
@@ -1464,13 +1481,13 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15)",
         params![
             name,
             agents,
@@ -1479,7 +1496,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1678,6 +1695,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
         WHERE s.machine=?1 AND s.state='queued' AND (s.plan=0 OR ?6) AND coalesce(s.scheduled,0)<=unixepoch()
         AND s.workspace IN (SELECT value FROM json_each(?4)) AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
+        AND (?10 OR NOT EXISTS(SELECT 1 FROM codex_tiers WHERE thread=s.thread))
         AND (iif(s.agent='claude',?9,?8) OR NOT EXISTS(SELECT 1 FROM opencode_modes WHERE thread=s.thread))
         AND (?7 OR NOT EXISTS(SELECT 1 FROM codex_continuations WHERE thread=s.thread AND native IS NULL))
         AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?3
@@ -1686,7 +1704,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
           (r.worktree IS NOT NULL AND owner.machine=r.machine AND owner.worktree=r.worktree)))
         ORDER BY s.priority DESC,s.rowid LIMIT 1)
         RETURNING id,agent,coalesce(translated,prompt),coalesce((SELECT native FROM codex_continuations WHERE thread=sessions.thread),(SELECT native FROM sessions root WHERE root.id=sessions.thread)),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread),plan,
-        worktree IS NOT NULL AND branch IS NOT NULL AND coalesce(branch->>'$.options.workspace','current')='current'",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan,request.codex_fork,request.opencode_modes,request.claude_modes],|r|Ok(json!({"reuse_worktree":r.get::<_,bool>(11)?,"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
+        worktree IS NOT NULL AND branch IS NOT NULL AND coalesce(branch->>'$.options.workspace','current')='current'",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces,nonce,plan,request.codex_fork,request.opencode_modes,request.claude_modes,request.codex_tiers],|r|Ok(json!({"reuse_worktree":r.get::<_,bool>(11)?,"plan":r.get::<_,bool>(10)?,"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
     if let Some(task) = &mut task {
         if task["agent"] == "opencode" || task["agent"] == "claude" {
             let mode:Option<String>=db.query_row("SELECT mode FROM opencode_modes m JOIN sessions s ON m.thread=s.thread WHERE s.id=?1",[task["id"].as_str().ok_or(INTERNAL)?],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
@@ -1697,6 +1715,12 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                     "opencode_mode"
                 };
                 task[key] = json!(mode);
+            }
+        }
+        if request.codex_tiers && task["agent"] == "codex" && task["fast"] == false {
+            let standard:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_tiers t JOIN sessions s ON t.thread=s.thread WHERE s.id=?1)",[task["id"].as_str().ok_or(INTERNAL)?],|r|r.get(0)).map_err(|_|INTERNAL)?;
+            if standard {
+                task["standard_tier"] = json!(true);
             }
         }
         if request.codex_fork && task["agent"] == "codex" && task["resume"].is_string() {
@@ -1763,7 +1787,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -1970,8 +1994,12 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         CREATE TEMP TRIGGER plan_wakes AFTER INSERT ON sessions
         WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM codex_plans WHERE thread=NEW.thread)
         BEGIN UPDATE sessions SET plan=1 WHERE id=NEW.id; END;")?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS session_config(
+    db.execute_batch("CREATE TABLE IF NOT EXISTS codex_tiers(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,tier TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS session_config(
         thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,model TEXT,effort TEXT);
+        CREATE TEMP TRIGGER fast_wakes AFTER INSERT ON sessions
+        WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM codex_tiers WHERE thread=NEW.thread AND tier='fast')
+        BEGIN UPDATE sessions SET fast=1 WHERE id=NEW.id; END;
         CREATE TEMP TRIGGER configure_wakes AFTER INSERT ON sessions
         WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM session_config WHERE thread=NEW.thread)
         BEGIN UPDATE sessions SET (model,effort)=(SELECT model,effort FROM session_config WHERE thread=NEW.thread) WHERE id=NEW.id; END;")?;
@@ -2155,6 +2183,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/api/sessions/{id}/read-state",
             axum::routing::put(read::acknowledge),
         )
+        .route("/api/sessions/{id}/service-tier",post(settings::set_model))
         .route("/api/sessions/{id}/model",post(settings::set_model))
         .route("/api/sessions/{id}/effort",post(settings::set_model))
         .route("/api/sessions/{id}/model-reasoning-effort",post(settings::set_model))

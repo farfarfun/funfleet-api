@@ -747,7 +747,7 @@ fn summaries(
         'pendingRequestKinds',json(coalesce(p.kinds,'[]')),
         'backgroundTaskCount',(SELECT count(*) FROM session_jobs WHERE thread=r.id AND body->>'status'='running'),
         'attachedJob',json((SELECT body FROM session_jobs WHERE thread=r.id ORDER BY (body->>'status'='running') DESC,rowid DESC LIMIT 1)),
-        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next),json_object('notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
+        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next),json_object('serviceTier',(SELECT tier FROM codex_tiers WHERE thread=r.id),'notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
         'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
         'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
       FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id LEFT JOIN session_notify n ON n.thread=r.id LEFT JOIN scope ON scope.id=r.id
@@ -972,7 +972,7 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id)))),
         'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
         'model',iif(c.thread IS NULL,s.model,c.model),'modelReasoningEffort',iif(c.thread IS NULL,s.effort,iif(r.agent='codex',c.effort,NULL)),
-        'effort',iif(r.agent='claude',iif(c.thread IS NULL,s.effort,c.effort),NULL)),json_object('notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
+        'effort',iif(r.agent='claude',iif(c.thread IS NULL,s.effort,c.effort),NULL)),json_object('serviceTier',(SELECT tier FROM codex_tiers WHERE thread=r.id),'notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
         'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
         'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last LEFT JOIN session_config c ON c.thread=r.id LEFT JOIN session_notify n ON n.thread=r.id
