@@ -255,6 +255,17 @@ fn target<'a>(
     }
 }
 
+pub(super) fn check_rewind(db: &Connection, source: &str) -> Result<(), StatusCode> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE (thread=?1 AND (leader IS NOT NULL OR tools!='[]' OR peer_writes)) OR leader=?1
+            UNION ALL SELECT 1 FROM receipts WHERE parent=?1 OR child=?1
+            UNION ALL SELECT 1 FROM waits WHERE task IN (SELECT id FROM sessions WHERE thread=?1)
+            UNION ALL SELECT 1 FROM session_jobs WHERE thread=?1
+            UNION ALL SELECT 1 FROM optional_questions WHERE task IN (SELECT id FROM sessions WHERE thread=?1))",[&source],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+            return Err(StatusCode::CONFLICT);
+        }
+    Ok(())
+}
+
 pub(super) async fn preview(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -271,6 +282,9 @@ pub(super) async fn preview(
     }
     let db = hub.lock()?;
     let snapshot = fork_source(&db, &source, at)?;
+    if req.intent == "rewind" {
+        check_rewind(&db, &source)?;
+    }
     messages::fork_preview(
         &db,
         &source,
@@ -383,11 +397,8 @@ async fn fork_native(
                 return Err(StatusCode::PRECONDITION_FAILED);
             }
         }
-        if rewind && db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE (thread=?1 AND (leader IS NOT NULL OR tools!='[]' OR peer_writes)) OR leader=?1
-            UNION ALL SELECT 1 FROM receipts WHERE parent=?1 OR child=?1
-            UNION ALL SELECT 1 FROM session_jobs WHERE thread=?1
-            UNION ALL SELECT 1 FROM optional_questions WHERE task IN (SELECT id FROM sessions WHERE thread=?1))",[&source],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
-            return Err(StatusCode::CONFLICT);
+        if rewind {
+            check_rewind(db, &source)?;
         }
         Ok(snapshot)
     };

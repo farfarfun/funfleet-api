@@ -313,6 +313,7 @@ async fn snapshot(
         && branch::fork_source(&db, source, None).is_ok()
     {
         latest["canForkLatest"] = json!(true);
+        let rewind = branch::check_rewind(&db, source).is_ok();
         let previous = query(
             &db,
             "SELECT json_quote(id) FROM (SELECT id,lead(id) OVER(ORDER BY rowid DESC) prior FROM sessions WHERE thread=?1 ORDER BY rowid DESC LIMIT 40) JOIN codex_turns ON task=prior",
@@ -321,6 +322,7 @@ async fn snapshot(
         for row in &mut messages {
             if previous.contains(&row["id"]) {
                 row["canForkBefore"] = json!(true);
+                row["canRewind"] = json!(rewind);
             }
         }
     }
