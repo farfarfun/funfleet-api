@@ -1061,6 +1061,16 @@ impl Console {
     }
 
     pub async fn share_pane_options(&self, id: &str, pane: &str, color: bool) -> Result<(), Error> {
+        self.share_terminal(id, pane, color, false).await
+    }
+
+    pub async fn share_terminal(
+        &self,
+        id: &str,
+        pane: &str,
+        color: bool,
+        interactive: bool,
+    ) -> Result<(), Error> {
         uuid::Uuid::parse_str(id)?;
         if self.peer
             || !pane
@@ -1084,6 +1094,9 @@ impl Console {
                 request = request.header("x-funfleet-size", size);
             }
             let mut frame = json!({"share":share,"text":text});
+            if interactive {
+                frame["interactive"] = json!(true);
+            }
             if let Some(runs) = runs {
                 frame["runs"] = json!(runs);
             }
@@ -1094,9 +1107,23 @@ impl Console {
             eprintln!(
                 "Sharing visible text from {pane} with this Hub namespace. Ctrl+C stops sharing."
             );
+            let identity = if interactive {
+                if std::env::var("TMUX_PANE").as_deref() == Ok(pane) {
+                    return Err("start interactive sharing from a separate terminal".into());
+                }
+                let identity = pane_identity(pane).await?;
+                eprintln!(
+                    "WARNING: remote input permits commands as your OS user for 15 minutes. Never share the code or type secrets."
+                );
+                eprintln!("Input code: {share}");
+                Some(identity)
+            } else {
+                None
+            };
+            let started = std::time::Instant::now();
             loop {
                 tick.tick().await;
-                let mut cmd = tokio::process::Command::new("tmux");
+                let mut cmd = tmux();
                 cmd.args([
                     "display-message",
                     "-p",
@@ -1108,13 +1135,7 @@ impl Console {
                     "-pe",
                     "-t",
                     pane,
-                ])
-                .env_clear();
-                for key in ["PATH", "HOME", "TMUX", "TMUX_TMPDIR", "LANG"] {
-                    if let Some(v) = std::env::var_os(key) {
-                        cmd.env(key, v);
-                    }
-                }
+                ]);
                 let (ok, text) =
                     funfleet_core::capture(cmd, "", 65552, std::time::Duration::from_secs(3))
                         .await?;
@@ -1127,15 +1148,85 @@ impl Console {
                 // Keep SGR until validation even when the recipient only wants plain text.
                 let runs = screen::parse(body)?;
                 let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
-                publish(Some(&plain), Some(size), color.then_some(&runs))
+                if let Some(expected) = &identity {
+                    if plain
+                        .split_whitespace()
+                        .collect::<String>()
+                        .contains(&share)
+                        || started.elapsed().as_secs() >= 900
+                        || pane_identity(pane).await? != *expected
+                    {
+                        return Err("terminal changed or permission expired".into());
+                    }
+                }
+                let reply = publish(Some(&plain), Some(size), color.then_some(&runs))
                     .await?
                     .error_for_status()?;
+                if let Some(expected) = &identity {
+                    let response: Value = reply.json().await?;
+                    if let Some(raw) = response.get("input") {
+                        let input: screen::Input = serde_json::from_value(raw.clone())?;
+                        if !input.valid()
+                            || started.elapsed().as_secs() >= 900
+                            || pane_identity(pane).await? != *expected
+                        {
+                            return Err("terminal input refused".into());
+                        }
+                        let mut cmd = tmux();
+                        cmd.args(["send-keys", "-t", pane]);
+                        match input {
+                            screen::Input::Key(key) => {
+                                cmd.arg(key);
+                            }
+                            screen::Input::Text(text) => {
+                                cmd.arg("-H").args(text.bytes().map(|b| format!("{b:02x}")));
+                            }
+                        }
+                        if !funfleet_core::capture(cmd, "", 1024, std::time::Duration::from_secs(2))
+                            .await?
+                            .0
+                        {
+                            return Err("terminal input failed".into());
+                        }
+                    }
+                }
             }
         };
         let outcome = tokio::select! {result=run=>result,_=tokio::signal::ctrl_c()=>Ok(())};
         let _ = publish(None, None, None).await;
         outcome
     }
+}
+
+#[cfg(unix)]
+fn tmux() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("tmux");
+    cmd.env_clear();
+    for key in ["PATH", "HOME", "TMUX", "TMUX_TMPDIR", "LANG"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd
+}
+
+#[cfg(unix)]
+async fn pane_identity(pane: &str) -> Result<String, Error> {
+    let mut cmd = tmux();
+    cmd.args([
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pid}:#{pane_pid}:#{synchronize-panes}:#{pane_dead}",
+    ]);
+    let (ok, id) = funfleet_core::capture(cmd, "", 128, std::time::Duration::from_secs(2)).await?;
+    if !ok
+        || !matches!(id.trim().split(':').collect::<Vec<_>>().as_slice(),[server,process,"0" | "off","0"] if server.parse::<u32>().is_ok() && process.parse::<u32>().is_ok())
+    {
+        return Err("interactive sharing requires a live pane without synchronized input".into());
+    }
+    Ok(id)
 }
 
 fn now_ms() -> i64 {

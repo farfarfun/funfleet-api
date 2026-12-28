@@ -156,3 +156,24 @@ fn only_sgr_and_visible_text() {
         assert!(parse(bad).is_err());
     }
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Input {
+    Text(String),
+    Key(String),
+}
+
+impl Input {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Text(text) => {
+                !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control)
+            }
+            Self::Key(key) => matches!(
+                key.as_str(),
+                "Enter" | "Escape" | "Tab" | "BSpace" | "Up" | "Down" | "Left" | "Right" | "C-c"
+            ),
+        }
+    }
+}

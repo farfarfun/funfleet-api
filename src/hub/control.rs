@@ -64,6 +64,8 @@ pub(super) async fn release(
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame {
     share: String,
+    #[serde(default)]
+    interactive: bool,
     text: Option<String>,
     runs: Option<Vec<screen::Run>>,
 }
@@ -115,13 +117,28 @@ pub(super) async fn publish(
     if frames.get(&thread).is_some_and(|s| s.share != frame.share) {
         return Err(StatusCode::CONFLICT);
     }
+    let mut reply = json!({"ok":true});
     if let Some(text) = frame.text {
         if frames.len() >= 32 && !frames.contains_key(&thread) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        let mut challenge = None;
+        if frame.interactive {
+            challenge = frames.get_mut(&thread).and_then(|previous| {
+                if let Some(input) = previous.pending.take() {
+                    reply["input"] = json!(input);
+                    None
+                } else {
+                    previous.challenge.take()
+                }
+            });
+            challenge.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        }
         frames.insert(
             thread,
             Screen {
+                challenge,
+                pending: None,
                 share: frame.share,
                 runs: frame.runs,
                 text,
@@ -132,10 +149,12 @@ pub(super) async fn publish(
     } else {
         frames.remove(&thread);
     }
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(reply))
 }
 
 pub(super) struct Screen {
+    challenge: Option<String>,
+    pending: Option<screen::Input>,
     share: String,
     text: String,
     runs: Option<Vec<screen::Run>>,
@@ -163,7 +182,10 @@ pub(super) async fn view(
     let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
     frames.retain(|_, s| s.updated.elapsed().as_secs() < 6);
     let screen = frames.get(&thread).ok_or(StatusCode::NOT_FOUND)?;
-    let mut body = json!({"text":screen.text,"readOnly":true});
+    let mut body = json!({"text":screen.text,"readOnly":screen.challenge.is_none()});
+    if let Some(challenge) = &screen.challenge {
+        body["challenge"] = json!(challenge);
+    }
     if let Some(runs) = &screen.runs {
         body["runs"] = json!(runs);
     }
@@ -179,4 +201,49 @@ fn machine<'a>(hub: &'a Hub, h: &HeaderMap) -> Result<&'a String, StatusCode> {
         .and_then(|v| v.to_str().ok())
         .and_then(|t| hub.runners.get(t))
         .ok_or(StatusCode::FORBIDDEN)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InputRequest {
+    code: String,
+    challenge: String,
+    input: screen::Input,
+}
+
+pub(super) async fn input(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Json(req): Json<InputRequest>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if !req.input.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    control::check(&db, &thread, None)?;
+    if !db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",
+            [&thread],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|_| INTERNAL)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
+    let frame = frames
+        .get_mut(&thread)
+        .filter(|f| f.updated.elapsed().as_secs() < 6)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if frame.challenge.is_none() || req.code != frame.share {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if frame.challenge.as_ref() != Some(&req.challenge) || frame.pending.is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    frame.pending = Some(req.input);
+    Ok(Json(json!({"queued":true})))
 }
