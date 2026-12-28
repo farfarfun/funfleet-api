@@ -148,10 +148,7 @@ pub(super) async fn execute(
                 .iter()
                 .map(|path| json!({"type":"localImage","path":path.0})),
         );
-        let started = std::time::Instant::now();
-        let mut paused = Duration::ZERO;
-        let mut tools_running = std::collections::HashSet::new();
-        let mut paused_at = started;
+        let mut clock = tools::GenerationClock::start();
         let response = call(
             &mut io,
             3,
@@ -254,9 +251,7 @@ pub(super) async fn execute(
                     json!({"id":event["id"],"result":{"answers":answers}}),
                 )
                 .await?;
-                if tools_running.is_empty() {
-                    paused += waiting.elapsed();
-                }
+                clock.waited(waiting.elapsed());
                 continue;
             }
             if p["threadId"] != thread || (p["turnId"].is_string() && p["turnId"] != turn) {
@@ -302,17 +297,7 @@ pub(super) async fn execute(
                         Some("commandExecution" | "mcpToolCall" | "fileChange" | "webSearch")
                     ) =>
                 {
-                    // Count overlapping tool calls as a single pause.
-                    if let Some(id) = item["id"].as_str() {
-                        if event["method"] == "item/started" {
-                            if tools_running.is_empty() {
-                                paused_at = std::time::Instant::now();
-                            }
-                            tools_running.insert(id.to_owned());
-                        } else if tools_running.remove(id) && tools_running.is_empty() {
-                            paused += paused_at.elapsed();
-                        }
-                    }
+                    clock.tool(&item["id"], event["method"] == "item/started");
                     tools::record(
                         &approval.tools,
                         &item["id"],
@@ -347,12 +332,8 @@ pub(super) async fn execute(
                                 .to_owned(),
                         ));
                     }
-                    if let Some(u) = usage.as_mut()
-                        && tools_running.is_empty()
-                    {
-                        u.generation_ms =
-                            u32::try_from(started.elapsed().saturating_sub(paused).as_millis())
-                                .ok();
+                    if let Some(u) = usage.as_mut() {
+                        u.generation_ms = clock.millis();
                     }
                     return Ok(progress.borrow().clone());
                 }

@@ -142,3 +142,51 @@ mod tests {
         assert!(encode(tools).is_err());
     }
 }
+
+// Concurrent tools block generation for the union of their running intervals.
+pub(super) struct GenerationClock {
+    started: std::time::Instant,
+    paused: std::time::Duration,
+    paused_at: std::time::Instant,
+    running: std::collections::HashSet<String>,
+}
+impl GenerationClock {
+    pub fn start() -> Self {
+        let started = std::time::Instant::now();
+        Self {
+            started,
+            paused_at: started,
+            paused: std::time::Duration::ZERO,
+            running: Default::default(),
+        }
+    }
+    pub fn tool(&mut self, id: &Value, starting: bool) {
+        let Some(id) = id.as_str() else {
+            return;
+        };
+        if starting {
+            if self.running.is_empty() {
+                self.paused_at = std::time::Instant::now();
+            }
+            self.running.insert(id.to_owned());
+        } else if self.running.remove(id) && self.running.is_empty() {
+            self.paused += self.paused_at.elapsed();
+        }
+    }
+    pub fn waited(&mut self, duration: std::time::Duration) {
+        if self.running.is_empty() {
+            self.paused += duration;
+        }
+    }
+    pub fn millis(&self) -> Option<u32> {
+        if !self.running.is_empty() {
+            return None;
+        }
+        self.started
+            .elapsed()
+            .saturating_sub(self.paused)
+            .as_millis()
+            .try_into()
+            .ok()
+    }
+}

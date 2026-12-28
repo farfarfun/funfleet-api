@@ -6,6 +6,7 @@ use tokio::{process::Command, sync::watch, time::sleep};
 
 #[derive(Default)]
 struct Transcript {
+    clock: Option<tools::GenerationClock>,
     usage: Option<Usage>,
     resume: Option<String>,
     output: String,
@@ -19,6 +20,10 @@ impl Transcript {
             return;
         };
         let text = match event["type"].as_str() {
+            Some("turn.started") => {
+                self.clock = Some(tools::GenerationClock::start());
+                None
+            }
             Some("thread.started") => {
                 self.resume = event["thread_id"].as_str().map(String::from);
                 None
@@ -33,6 +38,9 @@ impl Transcript {
                 ) =>
             {
                 let item = &event["item"];
+                if let Some(clock) = self.clock.as_mut() {
+                    clock.tool(&item["id"], event["type"] == "item.started");
+                }
                 let status =
                     item["status"]
                         .as_str()
@@ -100,6 +108,9 @@ impl Transcript {
             }
             Some("turn.completed") => {
                 self.usage = Usage::parse(&event["usage"], Agent::Codex);
+                if let Some(u) = self.usage.as_mut() {
+                    u.generation_ms = self.clock.take().and_then(|c| c.millis());
+                }
                 None
             }
             Some("result") => {

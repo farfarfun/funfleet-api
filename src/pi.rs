@@ -28,6 +28,7 @@ async fn run(
             break id.to_string();
         }
     };
+    let mut clock = tools::GenerationClock::start();
     io.send(&serde_json::to_vec(
         &json!({"type":"prompt","id":"prompt","message":task.prompt,"images":task.files.iter().map(attachments::File::image).collect::<Vec<_>>()}),
     )?)
@@ -42,6 +43,9 @@ async fn run(
                         .unwrap_or("Pi rejected prompt")
                         .to_owned(),
                 ));
+            }
+            Some("message_start") if event["message"]["role"] == "assistant" => {
+                clock = tools::GenerationClock::start();
             }
             Some("message_update") => {
                 let update = &event["assistantMessageEvent"];
@@ -64,6 +68,9 @@ async fn run(
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
                 *usage = Usage::parse(&event["message"]["usage"], Agent::Pi);
+                if let Some(u) = usage.as_mut() {
+                    u.generation_ms = clock.millis();
+                }
             }
             Some("agent_settled") => {
                 if event["aborted"] == true || progress.borrow().is_empty() {
