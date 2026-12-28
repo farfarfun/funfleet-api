@@ -85,6 +85,22 @@ pub(super) async fn publish(
     if !allowed {
         return Err(StatusCode::FORBIDDEN);
     }
+    let size = if let Some(raw) = h.get("x-funfleet-size") {
+        let (cols, rows) = raw
+            .to_str()
+            .ok()
+            .and_then(|s| s.split_once('x'))
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let dimension = |v: &str| {
+            v.parse::<u16>()
+                .ok()
+                .filter(|n| (1..=10000).contains(n))
+                .ok_or(StatusCode::BAD_REQUEST)
+        };
+        Some([dimension(cols)?, dimension(rows)?])
+    } else {
+        None
+    };
     let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
     frames.retain(|_, s| s.updated.elapsed().as_secs() < 6);
     if frames.get(&thread).is_some_and(|s| s.share != frame.share) {
@@ -99,6 +115,7 @@ pub(super) async fn publish(
             Screen {
                 share: frame.share,
                 text,
+                size,
                 updated: std::time::Instant::now(),
             },
         );
@@ -111,6 +128,7 @@ pub(super) async fn publish(
 pub(super) struct Screen {
     share: String,
     text: String,
+    size: Option<[u16; 2]>,
     updated: std::time::Instant,
 }
 
@@ -134,10 +152,12 @@ pub(super) async fn view(
     let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
     frames.retain(|_, s| s.updated.elapsed().as_secs() < 6);
     let screen = frames.get(&thread).ok_or(StatusCode::NOT_FOUND)?;
-    Ok((
-        [("cache-control", "no-store")],
-        Json(json!({"text":screen.text,"readOnly":true})),
-    ))
+    let mut body = json!({"text":screen.text,"readOnly":true});
+    if let Some([cols, rows]) = screen.size {
+        body["cols"] = json!(cols);
+        body["rows"] = json!(rows);
+    }
+    Ok(([("cache-control", "no-store")], Json(body)))
 }
 
 fn machine<'a>(hub: &'a Hub, h: &HeaderMap) -> Result<&'a String, StatusCode> {
