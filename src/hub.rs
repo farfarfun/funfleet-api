@@ -675,7 +675,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
     Ok(Json(json!({"id":req.id,"thread":thread})))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
     #[serde(rename = "translateInput")]
@@ -779,6 +779,56 @@ async fn patch_title(
     Ok(Json(json!({"ok":true})))
 }
 
+async fn archive(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let archived: bool = db
+        .query_row(
+            "SELECT archived FROM sessions WHERE thread=id AND id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if archived {
+        return Ok(Json(json!({"ok":true,"alreadyArchived":true})));
+    }
+    update_session(
+        &db,
+        &id,
+        Edit {
+            archived: Some(true),
+            ..Default::default()
+        },
+    )?;
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn resume(
+    tenant: Tenant,
+    h: HeaderMap,
+    path: Path<String>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    tenant.0.authorize(&h)?;
+    // Never silently discard an unsupported permission override.
+    if !body.is_empty()
+        && !matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Object(fields)) if fields.is_empty())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (status, reply) = reopen(tenant, h, path).await?;
+    if status != StatusCode::OK {
+        return Ok((status, reply));
+    }
+    Ok((
+        status,
+        Json(json!({"type":"success","sessionId":reply["sessionId"]})),
+    ))
+}
+
 async fn reopen(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -848,6 +898,15 @@ async fn edit(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
+    update_session(&db, &id, edit)?;
+    hub.notify();
+    Ok(Json(json!({"id":id})))
+}
+
+fn update_session(db: &Connection, id: &str, edit: Edit) -> Result<(), StatusCode> {
+    if edit.archived.is_some() {
+        control::check(db, id, None)?;
+    }
     if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived),title_locked=coalesce(?5,title_locked),translate_input=coalesce(?6,translate_input)
         WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
         params![id,edit.title,edit.pinned,edit.archived,edit.title_locked,edit.translate_input]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
@@ -858,8 +917,7 @@ async fn edit(
         )
         .map_err(|_| INTERNAL)?;
     }
-    hub.notify();
-    Ok(Json(json!({"id":id})))
+    Ok(())
 }
 
 fn model_endpoint(prefix: &str) -> Option<(reqwest::Url, String, String)> {
@@ -2420,6 +2478,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
         .route("/api/sessions/{id}/pin",axum::routing::put(pin_session))
         .route("/api/sessions/{id}/summary",axum::routing::patch(patch_summary))
+        .route("/api/sessions/{id}/archive",post(archive))
+        .route("/api/sessions/{id}/resume",post(resume).layer(axum::extract::DefaultBodyLimit::max(4096)))
         .route("/api/sessions/{id}/reopen",post(reopen))
         .route("/api/sessions/{id}/abort",post(abort_turn))
         .route("/api/sessions/{id}", get(messages::detail).patch(patch_title).delete(remove))
