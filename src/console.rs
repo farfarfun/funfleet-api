@@ -780,7 +780,9 @@ impl Console {
                                 eprintln!("Decision does not match the pending request.");
                                 continue;
                             }
-                            let task=uuid::Uuid::parse_str(pending["task"].as_str().ok_or("invalid task")?)?;
+                            let task=pending["task"].as_str().ok_or("invalid task")?;
+                            let suffix=task.strip_prefix("job-wake:").or_else(||task.strip_prefix("hapi-receipt:")).unwrap_or(task);
+                            uuid::Uuid::parse_str(suffix)?;
                             let response=self.client.post(self.base.join(&format!("/api/v1/sessions/{task}/decision"))?).bearer_auth(&self.token)
                                 .header("x-funfleet-control",ticket)
                                 .json(&json!({"key":key,"allow":action!="/deny","answer":answer}))
