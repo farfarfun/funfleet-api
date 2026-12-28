@@ -5,6 +5,8 @@ use std::{env, io::Read, path::Path};
 #[derive(Serialize, Deserialize)]
 pub(super) struct Turn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<attachments::File>,
     pub prompt: String,
     pub output: String,
@@ -38,29 +40,99 @@ fn content(v: &Value) -> String {
 }
 
 pub async fn import(agent: &str, root: &Path, path: &Path) -> Result<String, Error> {
-    import_at(agent, root, path, None, false).await
+    import_at(agent, root, path, None, false, false).await
 }
 
 pub async fn import_workspace(agent: &str, alias: &str, path: &Path) -> Result<String, Error> {
     let root = runner::workspace_aliases()?
         .remove(alias)
         .ok_or("unknown workspace alias")?;
-    import_at(agent, &root, path, Some(alias.to_owned()), false).await
+    import_at(agent, &root, path, Some(alias.to_owned()), false, false).await
 }
 
-pub async fn import_images(
+pub async fn import_options(
     agent: &str,
     source: &str,
     path: &Path,
     named: bool,
+    flags: &[&str],
 ) -> Result<String, Error> {
+    let images = flags.contains(&"--include-images");
+    let tools = flags.contains(&"--include-tools");
+    if flags.len() != images as usize + tools as usize {
+        return Err("invalid import flags".into());
+    }
     if named {
         let root = runner::workspace_aliases()?
             .remove(source)
             .ok_or("unknown workspace alias")?;
-        import_at(agent, &root, path, Some(source.to_owned()), true).await
+        import_at(agent, &root, path, Some(source.to_owned()), images, tools).await
     } else {
-        import_at(agent, Path::new(source), path, None, true).await
+        import_at(agent, Path::new(source), path, None, images, tools).await
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ToolSummary {
+    id: String,
+    title: String,
+    status: String,
+}
+impl Turn {
+    fn observe(&mut self, event: &Value) -> Result<(), Error> {
+        let (id, name, failed) = match event["type"].as_str() {
+            Some("function_call" | "custom_tool_call") => {
+                (&event["call_id"], Some(&event["name"]), false)
+            }
+            Some("function_call_output" | "custom_tool_call_output") => (
+                &event["call_id"],
+                None,
+                event["output"]
+                    .as_str()
+                    .and_then(|s| {
+                        s.lines()
+                            .next()?
+                            .strip_prefix("Exit code: ")?
+                            .trim()
+                            .parse::<i32>()
+                            .ok()
+                    })
+                    .is_some_and(|code| code != 0),
+            ),
+            Some("tool_use" | "toolCall") => (&event["id"], Some(&event["name"]), false),
+            Some("tool_result") => (&event["tool_use_id"], None, event["is_error"] == true),
+            _ if event["role"] == "toolResult" => {
+                (&event["toolCallId"], None, event["isError"] == true)
+            }
+            _ => return Ok(()),
+        };
+        let id = id.as_str().ok_or("missing tool identity")?;
+        if let Some(name) = name {
+            if self.tools.len() >= 32 || self.tools.iter().any(|t| t.id == id) {
+                return Err("too many or duplicate tool calls".into());
+            }
+            self.tools.push(ToolSummary {
+                id: id.into(),
+                title: name.as_str().ok_or("missing tool name")?.into(),
+                status: "pending".into(),
+            });
+        } else if let Some(tool) = self.tools.iter_mut().find(|t| t.id == id) {
+            tool.status = if failed { "failed" } else { "completed" }.into();
+        }
+        Ok(())
+    }
+    fn valid_tools(&self) -> bool {
+        self.tools.len() <= 32
+            && self.tools.iter().enumerate().all(|(idx, t)| {
+                !t.id.is_empty()
+                    && t.id.len() <= 256
+                    && !t.title.trim().is_empty()
+                    && t.title.len() <= 1024
+                    && !t.id.chars().chain(t.title.chars()).any(char::is_control)
+                    && matches!(t.status.as_str(), "pending" | "completed" | "failed")
+                    && !self.tools[..idx].iter().any(|previous| previous.id == t.id)
+            })
     }
 }
 
@@ -116,6 +188,7 @@ async fn import_at(
     path: &Path,
     workspace: Option<String>,
     images: bool,
+    tools: bool,
 ) -> Result<String, Error> {
     let agent = match agent {
         "codex" => Agent::Codex,
@@ -173,6 +246,14 @@ async fn import_at(
                 return Err("transcript session or workspace mismatch".into());
             }
         }
+        if tools && let Some(turn) = turns.last_mut() {
+            if agent == Agent::Codex && kind == "response_item" {
+                turn.observe(payload)?
+            }
+            if agent == Agent::Pi && kind == "message" && row["message"]["role"] == "toolResult" {
+                turn.observe(&row["message"])?
+            }
+        }
         let (role, body) = match (agent, kind) {
             (Agent::Pi, "message") => (row["message"]["role"].as_str(), &row["message"]["content"]),
             (Agent::Codex, "response_item") if payload["type"] == "message" => {
@@ -183,6 +264,15 @@ async fn import_at(
             }
             _ => continue,
         };
+        if tools
+            && agent != Agent::Codex
+            && matches!(role, Some("assistant" | "user"))
+            && let Some(turn) = turns.last_mut()
+        {
+            for item in body.as_array().into_iter().flatten() {
+                turn.observe(item)?;
+            }
+        }
         let text = content(body);
         let files = if images && role == Some("user") {
             inline_images(body)?
@@ -194,6 +284,7 @@ async fn import_at(
         }
         match role {
             Some("user") => turns.push(Turn {
+                tools: vec![],
                 files,
                 prompt: text,
                 output: String::new(),
@@ -220,7 +311,9 @@ async fn import_at(
     }
     let (client, base) = runner::connection()?;
     let result: Value = client
-        .post(base.join(if images {
+        .post(base.join(if tools {
+            "/api/v1/runner/import-tools"
+        } else if images {
             "/api/v1/runner/import-images"
         } else if body.workspace.is_some() {
             "/api/v1/runner/import-workspace"
@@ -248,6 +341,7 @@ impl History {
                 .is_some_and(|t| !t.output.trim().is_empty())
             && self.turns.iter().all(|t| {
                 (!t.prompt.trim().is_empty() || !t.files.is_empty())
+                    && t.valid_tools()
                     && attachments::valid(&t.files)
                     && t.files
                         .iter()
