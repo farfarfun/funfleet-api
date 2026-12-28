@@ -2,6 +2,7 @@ mod activity;
 mod auth;
 mod branch;
 mod cloudflare;
+mod devices;
 mod github;
 mod graph;
 mod groups;
@@ -758,6 +759,17 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
             return Err("invalid or duplicate runner credential".into());
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // New databases may hold private chat and device registration secrets.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+    }
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER);
@@ -901,6 +913,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 17 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=18; COMMIT;")?;
     }
+    devices::init(&db)?;
     graph::init(&db)?;
     receipts::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
@@ -948,6 +961,19 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         runners: serde_json::from_str(&env::var("FUNFLEET_RUNNERS")?)?,
     };
     let mut hubs = vec![open("funfleet.sqlite", "default", default)?];
+    let hub_id = {
+        let db = hubs[0].db.lock().map_err(|_| "hub locked")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS hub_identity(id INTEGER PRIMARY KEY, public_id TEXT NOT NULL);")?;
+        db.execute(
+            "INSERT OR IGNORE INTO hub_identity VALUES(1,?1)",
+            [uuid::Uuid::new_v4().to_string()],
+        )?;
+        let id: String =
+            db.query_row("SELECT public_id FROM hub_identity WHERE id=1", [], |r| {
+                r.get(0)
+            })?;
+        uuid::Uuid::parse_str(&id)?
+    };
     if let Ok(config) = env::var("FUNFLEET_NAMESPACES") {
         let extra: HashMap<String, Namespace> = serde_json::from_str(&config)?;
         for (name, namespace) in extra {
@@ -991,6 +1017,10 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/peer", post(peer::tool))
+        .route(
+            "/api/devices/register",
+            post(devices::register).delete(devices::unregister),
+        )
         .route("/api/bind", post(telegram::bind))
         .route("/api/auth", post(auth::exchange))
         .route(
@@ -1019,7 +1049,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/storage/sqlite", get(activity::storage))
         .route(
             "/health",
-            get(|| async { Json(json!({"status":"ok","protocolVersion":1,"capabilities":{}})) }),
+            get(move || async move {
+                Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id,"capabilities":{}}))
+            }),
         )
         .route("/api/sessions/{id}", axum::routing::patch(patch_title))
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
@@ -1039,6 +1071,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
         .route("/api/v1/poll", post(poll))
+        .layer(axum::Extension(hub_id))
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7310").await?;
