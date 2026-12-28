@@ -601,12 +601,12 @@ pub(super) async fn export(
     Query(q): Query<Export>,
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
-    const LIMIT: usize = 20_000;
+    const LIMIT: i64 = 20_000;
     const MAX: usize = 100 * 1024 * 1024;
     hub.authorize(&h)?;
     let db = hub.lock()?;
     let session = session(&db, &thread, &hub.namespace)?;
-    let count: usize = db
+    let count: i64 = db
         .query_row(
             "SELECT count(*) FROM timeline WHERE thread=?1",
             [&thread],
