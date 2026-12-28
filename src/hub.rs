@@ -202,8 +202,20 @@ fn next_session(
         params![current,archived,progress],|r|r.get(0)).optional().map_err(|_|INTERNAL)
 }
 
-async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>) -> Reply {
+async fn snapshot(
+    Tenant(hub): Tenant,
+    axum::extract::State(registry): axum::extract::State<Registry>,
+    h: HeaderMap,
+    Query(mut f): Query<Filter>,
+) -> Reply {
     hub.authorize(&h)?;
+    let show_summary = if f.thread.is_some() {
+        let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
+        let db = owner.lock()?;
+        settings::show_summary(&db)?
+    } else {
+        false
+    };
     let db = hub.lock()?;
     let limit = f.limit.unwrap_or(40);
     if !(1..=100).contains(&limit) {
@@ -280,10 +292,13 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
     } else {
         vec![]
     };
-    let messages = query(&db,
+    let mut messages = query(&db,
         "SELECT json_object('id',id,'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
+    for message in &mut messages {
+        graph::chat(message, show_summary);
+    }
     let receipt = if f.before.is_none()
         && let Some(id) = &f.thread
     {
@@ -1646,6 +1661,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO chat_summary VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;

@@ -4,6 +4,7 @@ use axum::extract::State;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Patch {
+    session_summary_in_chat: Option<bool>,
     peer_spawn_defaults: Option<Defaults>,
     agent_title_policy: Option<String>,
     follow_up_default: Option<String>,
@@ -28,6 +29,12 @@ pub(super) fn follow_up(db: &Connection) -> Result<String, StatusCode> {
     db.query_row("SELECT mode FROM follow_up WHERE id=1", [], |r| r.get(0))
         .map_err(|_| INTERNAL)
 }
+pub(super) fn show_summary(db: &Connection) -> Result<bool, StatusCode> {
+    db.query_row("SELECT enabled FROM chat_summary WHERE id=1", [], |r| {
+        r.get(0)
+    })
+    .map_err(|_| INTERNAL)
+}
 fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
     let raw: String = db
         .query_row("SELECT defaults FROM hub_settings WHERE id=1", [], |r| {
@@ -36,7 +43,7 @@ fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
         .map_err(|_| INTERNAL)?;
     let defaults: Value = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
     Ok(
-        json!({"sessionSummaryContract":false,"sessionSummaryInChat":false,
+        json!({"sessionSummaryContract":false,"sessionSummaryInChat":show_summary(db)?,
         "autoBridgeTransientModelErrors":false,"translateInputByDefault":false,
         "followUpDefault":follow_up(db)?,"agentTitlePolicy":policy(db)?,
         "peerSpawnDefaults":defaults,"canEdit":owner}),
@@ -69,6 +76,7 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
             .is_some_and(|m| !matches!(m, "queue" | "steer"))
         || (patch.agent_title_policy.is_none()
             && patch.follow_up_default.is_none()
+            && patch.session_summary_in_chat.is_none()
             && patch
                 .peer_spawn_defaults
                 .as_ref()
@@ -84,6 +92,10 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     }
     if let Some(mode) = patch.follow_up_default {
         tx.execute("UPDATE follow_up SET mode=?1 WHERE id=1", [mode])
+            .map_err(|_| INTERNAL)?;
+    }
+    if let Some(enabled) = patch.session_summary_in_chat {
+        tx.execute("UPDATE chat_summary SET enabled=?1 WHERE id=1", [enabled])
             .map_err(|_| INTERNAL)?;
     }
     let mut result = settings(&tx, true)?;

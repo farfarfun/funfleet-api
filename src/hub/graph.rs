@@ -223,26 +223,49 @@ async fn link(
     Ok((StatusCode::CREATED, Json(json!({"link":row}))))
 }
 
+fn summary_note(output: &str) -> Option<Value> {
+    let raw = output
+        .trim_end()
+        .lines()
+        .next_back()?
+        .trim()
+        .strip_prefix("AGENT_NOTIFY_SUMMARY ")?;
+    let note: Value = serde_json::from_str(raw).ok()?;
+    (note.is_object() && note.get("version").is_none_or(|v| v == 1)).then_some(note)
+}
+
+pub(super) fn chat(message: &mut Value, show: bool) {
+    let Some(output) = message["output"].as_str() else {
+        return;
+    };
+    let Some(note) = summary_note(output) else {
+        return;
+    };
+    let text = output
+        .trim_end()
+        .rsplit_once('\n')
+        .map_or("", |(s, _)| s.trim_end());
+    message["chatOutput"] = json!(text);
+    if show
+        && let Some(summary) = ["summary", "action"]
+            .into_iter()
+            .filter_map(|k| note[k].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    {
+        message["chatSummary"] = json!(summary.chars().take(1024).collect::<String>());
+    }
+}
+
 pub(super) fn ingest(
     hub: &Hub,
     db: &Connection,
     task: &str,
     output: &str,
 ) -> Result<(), StatusCode> {
-    let Some(raw) = output
-        .trim_end()
-        .lines()
-        .next_back()
-        .and_then(|s| s.trim().strip_prefix("AGENT_NOTIFY_SUMMARY "))
-    else {
+    let Some(note) = summary_note(output) else {
         return Ok(());
     };
-    let Ok(note) = serde_json::from_str::<Value>(raw) else {
-        return Ok(());
-    };
-    if !note.is_object() || note.get("version").is_some_and(|v| v != 1) {
-        return Ok(());
-    }
     let field = |k: &str| {
         note[k]
             .as_str()
