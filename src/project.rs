@@ -51,7 +51,7 @@ pub(super) struct GitDiff {
     pub path: Option<String>,
 }
 
-fn valid_path(path: &str) -> bool {
+pub(super) fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
         && !path.contains(['\0', '\n', '\r', '\\', ':'])

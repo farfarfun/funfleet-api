@@ -771,18 +771,12 @@ struct FileSearch {
     limit: Option<usize>,
 }
 
-async fn session_files(
-    Tenant(hub): Tenant,
+async fn session_references(
+    hub: Arc<Hub>,
     h: HeaderMap,
-    Path(id): Path<String>,
-    Query(search): Query<FileSearch>,
-) -> Reply {
-    let (machine, workspace, worktree) = session_checkout(&hub, &h, &id)?;
-    let limit = search.limit.unwrap_or(200);
-    let query = search.query.trim();
-    if !(1..=500).contains(&limit) || query.len() > 1024 || query.chars().any(char::is_control) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    id: &str,
+) -> Result<project::ResultData, StatusCode> {
+    let (machine, workspace, worktree) = session_checkout(&hub, &h, id)?;
     let Json(data) = inspect(
         Tenant(hub),
         h,
@@ -793,6 +787,70 @@ async fn session_files(
         }),
     )
     .await?;
+    Ok(data)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Directory {
+    #[serde(default)]
+    path: String,
+}
+
+async fn session_directory(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<Directory>,
+) -> Reply {
+    let prefix = match query.path.as_str() {
+        "" | "." | "./" => String::new(),
+        path => {
+            let path = path.strip_suffix('/').unwrap_or(path);
+            if !project::valid_path(path) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            format!("{path}/")
+        }
+    };
+    let data = session_references(hub, h, &id).await?;
+    if !data.success {
+        return Ok(Json(json!({"success":false,"error":data.output})));
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    for path in data
+        .output
+        .split_terminator('\0')
+        .filter_map(|s| s.strip_prefix(&prefix))
+    {
+        if let Some((name, _)) = path.split_once('/') {
+            entries.insert(name, "directory");
+        } else {
+            entries.entry(path).or_insert("file");
+        }
+    }
+    if entries.is_empty() && !prefix.is_empty() {
+        return Ok(Json(json!({"success":false,"error":"Directory not found"})));
+    }
+    let entries = entries
+        .into_iter()
+        .map(|(name, kind)| json!({"name":name,"type":kind}))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"success":true,"entries":entries})))
+}
+
+async fn session_files(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(search): Query<FileSearch>,
+) -> Reply {
+    let limit = search.limit.unwrap_or(200);
+    let query = search.query.trim();
+    if !(1..=500).contains(&limit) || query.len() > 1024 || query.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let data = session_references(hub, h, &id).await?;
     if !data.success {
         return Ok(Json(json!({"success":false,"error":data.output})));
     }
@@ -1648,6 +1706,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 .delete(jobs::clear),
         )
         .route("/api/sessions/{id}/skills",get(catalog))
+        .route("/api/sessions/{id}/directory",get(session_directory))
         .route("/api/sessions/{id}/file",get(session_file))
         .route("/api/sessions/{id}/files",get(session_files))
         .route("/api/sessions/{id}/git-status",get(session_git))
