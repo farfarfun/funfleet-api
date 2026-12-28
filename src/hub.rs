@@ -2,6 +2,7 @@ mod activity;
 mod groups;
 mod read;
 mod scratch;
+mod settings;
 use super::*;
 use axum::{
     Json, Router,
@@ -214,18 +215,23 @@ struct Create {
     effort: Option<String>,
 }
 
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 100
+        && !model.starts_with('-')
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+}
+
 async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
     if req.parent.is_some() && req.thread.is_some()
         || uuid::Uuid::parse_str(&req.id).is_err()
-        || req.model.as_ref().is_some_and(|model| {
-            model.is_empty()
-                || model.len() > 100
-                || model.starts_with('-')
-                || !model
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
-        })
+        || req
+            .model
+            .as_deref()
+            .is_some_and(|model| !valid_model(model))
         || req
             .effort
             .as_deref()
@@ -714,6 +720,10 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
           PRAGMA user_version=10; COMMIT;",
         )?;
     }
+    if path == "funfleet.sqlite" {
+        db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
+            INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
+    }
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
@@ -754,6 +764,7 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .route("/api/hub-settings", get(settings::get).put(settings::put))
         .route(
             "/api/sessions/{id}/scratchlist",
             get(scratch::list).post(scratch::create),

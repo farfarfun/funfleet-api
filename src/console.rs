@@ -114,12 +114,25 @@ impl Console {
     pub async fn spawn(
         &self,
         machine: &str,
-        agent: &str,
+        agent: Option<&str>,
         title: &str,
         parent: Option<&str>,
         prompt: &str,
     ) -> Result<String, Error> {
-        self.send(json!({"parentSessionId":parent,"machine":machine,"agent":agent,"title":title,"prompt":prompt}))
+        let settings: Value = self
+            .client
+            .get(self.base.join("/api/hub-settings")?)
+            .bearer_auth(&self.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let defaults = &settings["peerSpawnDefaults"];
+        let agent = agent
+            .or_else(|| defaults["agent"].as_str())
+            .ok_or("no default agent")?;
+        self.send(json!({"parentSessionId":parent,"model":defaults["models"][agent],"machine":machine,"agent":agent,"title":title,"prompt":prompt}))
             .await
     }
 }
