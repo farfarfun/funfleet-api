@@ -195,6 +195,27 @@ async fn execute(
         && env::var("FUNFLEET_PEERS").as_deref() == Ok("1")
     {
         cmd.env("FUNFLEET_PEER_TOKEN", &token);
+        if task.agent == Agent::Claude
+            && env::var("FUNFLEET_CLAUDE_MCP").as_deref() == Ok("1")
+            && let Ok(exe) = env::current_exe()
+            && let Some(path) = exe.to_str()
+        {
+            // Claude expands the environment reference after launch. Keep the token off argv.
+            let config = serde_json::json!({"mcpServers":{"funfleet":{"type":"stdio","command":path,"args":["mcp"],
+                "env":{"FUNFLEET_PEER_TOKEN":"${FUNFLEET_PEER_TOKEN}","FUNFLEET_URL":"${FUNFLEET_URL}"}}}});
+            cmd.env(
+                "FUNFLEET_URL",
+                env::var("FUNFLEET_URL").unwrap_or_else(|_| "http://127.0.0.1:7310".into()),
+            )
+            .env("ENABLE_TOOL_SEARCH", "false")
+            .args([
+                "--strict-mcp-config",
+                "--mcp-config",
+                &config.to_string(),
+                "--allowedTools",
+                "mcp__funfleet__list_peers,mcp__funfleet__search_peers,mcp__funfleet__inspect_peer",
+            ]);
+        }
         if task.agent == Agent::Codex
             && let Ok(exe) = env::current_exe()
             && let Some(path) = exe.to_str()
