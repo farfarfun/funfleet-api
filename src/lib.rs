@@ -39,6 +39,10 @@ enum Agent {
 }
 
 impl Agent {
+    fn supports_quotas(&self) -> bool {
+        matches!(self, Self::Codex | Self::Claude | Self::Antigravity)
+    }
+
     fn binary(self) -> &'static str {
         match self {
             Self::Cursor => "agent",

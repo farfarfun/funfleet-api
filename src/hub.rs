@@ -1312,8 +1312,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let models = request.codex_models.map(|m| json!(m).to_string());
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
-    let quotas = request.quotas
-        && (request.agents.contains(&Agent::Codex) || request.agents.contains(&Agent::Claude));
+    let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;

@@ -44,7 +44,7 @@ async fn fetch(
     };
     let time = now();
     let mut accounts = Vec::new();
-    for agent in ["codex", "claude"] {
+    for agent in ["codex", "claude", "agy"] {
         let raw = if raw[agent].is_object() {
             &raw[agent]
         } else if agent == "codex" && raw.get("codex").is_none() {
@@ -58,7 +58,7 @@ async fn fetch(
             .into_iter()
             .flatten()
             .take(32)
-            .filter(|(id, _)| agent == "codex" && codex::quota_id(id))
+            .filter(|(id, _)| matches!(agent, "codex" | "agy") && codex::quota_id(id))
             .map(|(id, group)| (id.as_str(), group));
         let mut seen = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
