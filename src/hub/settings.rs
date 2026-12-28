@@ -256,3 +256,87 @@ pub(super) async fn set_mode(
     hub.notify();
     Ok(Json(json!({"ok":true})))
 }
+
+pub(super) async fn set_model(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    route: axum::extract::MatchedPath,
+    Json(body): Json<Value>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let bad = StatusCode::BAD_REQUEST;
+    let field = match route.as_str().rsplit('/').next() {
+        Some("model") => "model",
+        Some("model-reasoning-effort") => "modelReasoningEffort",
+        Some("effort") => "effort",
+        _ => return Err(bad),
+    };
+    let patch = body.as_object().ok_or(bad)?;
+    if !patch.contains_key(field)
+        || patch
+            .keys()
+            .any(|k| k != field && !(field == "model" && k == "effort"))
+    {
+        return Err(bad);
+    }
+    let mut guard = hub.lock()?;
+    let db = guard.transaction().map_err(|_| INTERNAL)?;
+    let (agent, mut model, mut effort, idle): (String, Option<String>, Option<String>, bool) = db
+        .query_row(
+            "SELECT s.agent,c.model,c.effort,s.native IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('running','queued'))
+           AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1)
+         FROM sessions s LEFT JOIN session_config c ON c.thread=s.id
+         WHERE s.id=?1 AND s.id=s.thread AND s.archived=0",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !idle {
+        return Err(StatusCode::CONFLICT);
+    }
+    control::check(&db, &id, None)?;
+    if !matches!(agent.as_str(), "claude" | "codex")
+        || patch.contains_key("effort") && agent != "claude"
+        || field == "modelReasoningEffort" && agent != "codex"
+    {
+        return Err(bad);
+    }
+    for (key, value) in patch {
+        let setting = if value.is_null() {
+            None
+        } else {
+            let s = value.as_str().ok_or(bad)?.trim();
+            if key == "model" {
+                if !valid_model(s) {
+                    return Err(bad);
+                }
+            } else if !matches!(s, "low" | "medium" | "high") && !(agent == "codex" && s == "xhigh")
+            {
+                return Err(bad);
+            }
+            Some(s.to_owned())
+        };
+        if key == "model" {
+            model = setting;
+        } else {
+            effort = setting;
+        }
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO session_config VALUES(?1,?2,?3)",
+        params![id, model, effort],
+    )
+    .map_err(|_| INTERNAL)?;
+    db.execute(
+        "INSERT INTO broadcast(kind,target) VALUES('session-updated',?1)",
+        [id],
+    )
+    .map_err(|_| INTERNAL)?;
+    db.commit().map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}

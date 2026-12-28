@@ -522,6 +522,24 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             req.prompt = format!("## Parent\n[Parent]({link})\n\n{}", req.prompt);
         }
     }
+    if let Some(thread) = &req.thread
+        && let Some((model, effort)) = db
+            .query_row(
+                "SELECT model,effort FROM session_config WHERE thread=?1",
+                [thread],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| INTERNAL)?
+    {
+        req.model = req.model.or(model);
+        req.effort = req.effort.or(effort);
+    }
     if let Some(effort) = req.effort.as_deref()
         && !matches!(effort, "low" | "medium" | "high")
         && !(req.agent == Agent::Codex && effort == "xhigh")
@@ -1952,6 +1970,11 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         CREATE TEMP TRIGGER plan_wakes AFTER INSERT ON sessions
         WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM codex_plans WHERE thread=NEW.thread)
         BEGIN UPDATE sessions SET plan=1 WHERE id=NEW.id; END;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS session_config(
+        thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,model TEXT,effort TEXT);
+        CREATE TEMP TRIGGER configure_wakes AFTER INSERT ON sessions
+        WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM session_config WHERE thread=NEW.thread)
+        BEGIN UPDATE sessions SET (model,effort)=(SELECT model,effort FROM session_config WHERE thread=NEW.thread) WHERE id=NEW.id; END;")?;
     // Keep the original table name for existing databases. Both permission modes are per thread.
     db.execute_batch("CREATE TABLE IF NOT EXISTS opencode_modes(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS external_refs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);")?;
@@ -2132,6 +2155,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/api/sessions/{id}/read-state",
             axum::routing::put(read::acknowledge),
         )
+        .route("/api/sessions/{id}/model",post(settings::set_model))
+        .route("/api/sessions/{id}/effort",post(settings::set_model))
+        .route("/api/sessions/{id}/model-reasoning-effort",post(settings::set_model))
         .route("/api/sessions/{id}/blocked-ack",axum::routing::put(graph::acknowledge))
         .route("/api/activity", get(activity::activity))
         .route("/api/voice/transcription/providers",get(voice::providers))
