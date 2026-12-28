@@ -120,7 +120,7 @@ pub(super) fn deliver(
          AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=p.id AND expires>unixepoch())
          AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=p.id AND state IN ('running','queued'))
          AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?2
-         ORDER BY r.rowid LIMIT 1",params![machine,parallel],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|INTERNAL)?;
+         ORDER BY r.rowid LIMIT 1",params![machine,parallel],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?;
     let Some((id, child, parent)) = next else {
         return Ok(false);
     };
