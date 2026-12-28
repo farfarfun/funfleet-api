@@ -279,7 +279,7 @@ pub(super) fn refresh(registry: &Registry, h: &HeaderMap, session: &str) -> auth
     let origin = env::var("FUNFLEET_PASSKEY_ORIGIN").map_err(|_| DENIED)?;
     check_origin(h, &origin)?;
     let db = owner(registry)?.lock()?;
-    let (ns,fp,expires):(String,String,u64)=db.query_row("SELECT p.namespace,p.fingerprint,s.expires FROM passkey_sessions s JOIN passkeys p ON s.credential=p.id
+    let (ns,fp,expires):(String,String,i64)=db.query_row("SELECT p.namespace,p.fingerprint,s.expires FROM passkey_sessions s JOIN passkeys p ON s.credential=p.id
         WHERE s.digest=?1 AND s.origin=?2 AND s.expires>unixepoch()",params![digest(session)?,origin],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(DENIED)?;
     let hub = registry
         .values()
@@ -289,7 +289,7 @@ pub(super) fn refresh(registry: &Registry, h: &HeaderMap, session: &str) -> auth
         hub,
         json!({"id":1,"firstName":"Web User"}),
         None,
-        Some(expires),
+        Some(expires.try_into().map_err(|_| DENIED)?),
     )
 }
 
