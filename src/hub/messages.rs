@@ -255,21 +255,11 @@ pub(super) async fn history(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    let (epoch,revision):(i64,i64)=db.query_row(
-        "SELECT coalesce(e.epoch,0),r.head FROM sessions r LEFT JOIN message_epochs e ON e.thread=r.id
-         WHERE r.id=?1 AND r.thread=r.id AND r.archived=0",[&thread],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let (epoch, revision, head) = metadata(&db, &thread)?;
     let reset = q.epoch.is_some_and(|v| v != epoch);
     if reset {
         after = None;
     }
-    let head: Option<Position> = db
-        .query_row(
-            "SELECT stamp,seq FROM timeline WHERE thread=?1 ORDER BY stamp DESC,seq DESC LIMIT 1",
-            [&thread],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| INTERNAL)?;
     let snapshot = head.map(|p| {
         if after.is_some() {
             p.min(until.unwrap_or(p))
@@ -284,13 +274,59 @@ pub(super) async fn history(
     } else {
         "latest"
     };
-    let (order, condition) = if after.is_some() {
+    let from = after.or(before).unwrap_or((i64::MAX, i64::MAX));
+    let (positions, more) = positions(
+        &db,
+        &thread,
+        from,
+        snapshot.unwrap_or((0, 0)),
+        after.is_some(),
+        limit,
+    )?;
+    let oldest = positions.first().copied();
+    let newest = positions.last().copied().or(after);
+    let rows = envelopes(&db, &thread, &positions, direction == "latest")?;
+    let mut page = json!({"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,
+        "nextBeforeSeq":oldest.map(|p|p.1),"nextBeforeAt":oldest.map(|p|p.0),
+        "nextAfterSeq":newest.map(|p|p.1),"nextAfterAt":newest.map(|p|p.0),
+        "snapshotHeadSeq":snapshot.map(|p|p.1),"snapshotHeadAt":snapshot.map(|p|p.0)});
+    let has_revision = revision == 0 || rows.iter().any(|m| m["contentRevision"] == revision);
+    if (direction == "latest" && has_revision)
+        || (direction == "after" && !more && snapshot == head && newest == head)
+    {
+        page["readThroughRevision"] = json!(revision);
+    }
+    Ok(Json(json!({"messages":rows,"page":page})))
+}
+
+fn metadata(db: &Connection, thread: &str) -> Result<(i64, i64, Option<Position>), StatusCode> {
+    let (epoch,revision):(i64,i64)=db.query_row(
+        "SELECT coalesce(e.epoch,0),r.head FROM sessions r LEFT JOIN message_epochs e ON e.thread=r.id
+         WHERE r.id=?1 AND r.thread=r.id AND r.archived=0",[&thread],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let head: Option<Position> = db
+        .query_row(
+            "SELECT stamp,seq FROM timeline WHERE thread=?1 ORDER BY stamp DESC,seq DESC LIMIT 1",
+            [&thread],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    Ok((epoch, revision, head))
+}
+
+fn positions(
+    db: &Connection,
+    thread: &str,
+    from: Position,
+    end: Position,
+    forward: bool,
+    limit: usize,
+) -> Result<(Vec<Position>, bool), StatusCode> {
+    let (order, condition) = if forward {
         ("ASC", "(stamp,seq)>(?2,?3) AND (stamp,seq)<=(?4,?5)")
     } else {
         ("DESC", "(stamp,seq)<(?2,?3)")
     };
-    let from = after.or(before).unwrap_or((i64::MAX, i64::MAX));
-    let end = snapshot.unwrap_or((0, 0));
     let sql = format!(
         "SELECT stamp,seq FROM timeline WHERE thread=?1 AND {condition} ORDER BY stamp {order},seq {order} LIMIT ?6"
     );
@@ -306,13 +342,20 @@ pub(super) async fn history(
         .map_err(|_| INTERNAL)?;
     let more = positions.len() > limit;
     positions.truncate(limit);
-    if after.is_none() {
+    if !forward {
         positions.reverse();
     }
-    let oldest = positions.first().copied();
-    let newest = positions.last().copied().or(after);
+    Ok((positions, more))
+}
+
+fn envelopes(
+    db: &Connection,
+    thread: &str,
+    positions: &[Position],
+    include_pending: bool,
+) -> Result<Vec<Value>, StatusCode> {
     let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
-    let rows=query(&db,"SELECT json_object('id',iif(t.reply,'reply:'||s.id,s.id),'seq',t.seq,
+    let rows=query(db,"SELECT json_object('id',iif(t.reply,'reply:'||s.id,s.id),'seq',t.seq,
         'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,s.created*1000),
         'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
         'contentRevision',iif(t.reply,s.revision,0),'content',json(iif(t.reply,
@@ -320,16 +363,37 @@ pub(super) async fn history(
           json_object('role','user','content',json_object('type','text','text',s.prompt)))))
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=s.id
         WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state='queued' AND k.local IS NOT NULL AND t.reply=0))
-        ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),direction=="latest"])?;
-    let mut page = json!({"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,
-        "nextBeforeSeq":oldest.map(|p|p.1),"nextBeforeAt":oldest.map(|p|p.0),
-        "nextAfterSeq":newest.map(|p|p.1),"nextAfterAt":newest.map(|p|p.0),
-        "snapshotHeadSeq":snapshot.map(|p|p.1),"snapshotHeadAt":snapshot.map(|p|p.0)});
-    let has_revision = revision == 0 || rows.iter().any(|m| m["contentRevision"] == revision);
-    if (direction == "latest" && has_revision)
-        || (direction == "after" && !more && snapshot == head && newest == head)
-    {
-        page["readThroughRevision"] = json!(revision);
-    }
-    Ok(Json(json!({"messages":rows,"page":page})))
+        ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),include_pending])?;
+    Ok(rows)
+}
+
+pub(super) async fn context(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path((thread, id)): Path<(String, String)>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let (epoch, _, head) = metadata(&db, &thread)?;
+    let target: Option<Position> = db
+        .query_row(
+            "SELECT stamp,seq FROM timeline WHERE thread=?1 AND iif(reply,'reply:'||task,task)=?2",
+            params![thread, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    let Some(target) = target else {
+        return Ok(Json(Value::Null));
+    };
+    let end = head.ok_or(INTERNAL)?;
+    let (mut window, more) = positions(&db, &thread, target, end, false, 20)?;
+    window.push(target);
+    let oldest = window[0];
+    window.extend(positions(&db, &thread, target, end, true, 20)?.0);
+    let rows = envelopes(&db, &thread, &window, true)?;
+    Ok(Json(
+        json!({"messages":rows,"targetMessageId":id,"page":{"epoch":epoch,
+        "nextBeforeSeq":oldest.1,"nextBeforeAt":oldest.0,"snapshotHeadSeq":end.1,"snapshotHeadAt":end.0,"hasMore":more}}),
+    ))
 }
