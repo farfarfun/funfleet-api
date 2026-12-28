@@ -1,0 +1,96 @@
+use super::*;
+use crate::history::History;
+
+pub(super) async fn ingest(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Json(history): Json<History>,
+) -> Reply {
+    let machine = hub
+        .runners
+        .get(credential(&h)?)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !history.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let agent = history.agent.name();
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    let conflict = StatusCode::CONFLICT;
+    let existing: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT id,EXISTS(SELECT 1 FROM imported WHERE thread=sessions.id) FROM sessions
+        WHERE machine=?1 AND agent=?2 AND native=?3 AND id=thread ORDER BY rowid LIMIT 1",
+            params![machine, agent, history.native],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    let mut count = 0;
+    let thread = match existing {
+        Some((_, false)) => return Err(conflict),
+        Some((thread, true)) => {
+            let mut stmt = tx
+                .prepare("SELECT prompt,output,state FROM sessions WHERE thread=?1 ORDER BY rowid")
+                .map_err(|_| INTERNAL)?;
+            let mut rows = stmt.query([&thread]).map_err(|_| INTERNAL)?;
+            while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
+                let state: String = row.get(2).map_err(|_| INTERNAL)?;
+                if matches!(state.as_str(), "queued" | "running") {
+                    return Err(conflict);
+                }
+                let turn = history.turns.get(count).ok_or(conflict)?;
+                if row.get::<_, String>(0).map_err(|_| INTERNAL)? != turn.prompt
+                    || row.get::<_, String>(1).map_err(|_| INTERNAL)? != turn.output
+                {
+                    return Err(conflict);
+                }
+                count += 1;
+            }
+            thread
+        }
+        None => uuid::Uuid::new_v4().to_string(),
+    };
+    for (i, turn) in history.turns.iter().enumerate().skip(count) {
+        let root = i == 0;
+        let id = if root {
+            thread.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        tx.execute(
+            "INSERT INTO sessions(id,thread,machine,agent,native,prompt,output,state,archived)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,'done',?8)",
+            params![
+                id,
+                thread,
+                machine,
+                agent,
+                root.then_some(&history.native),
+                turn.prompt,
+                turn.output,
+                root && history.agent == Agent::Claude
+            ],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
+    if count == 0 {
+        tx.execute("INSERT INTO imported(thread) VALUES(?1)", [&thread])
+            .map_err(|_| INTERNAL)?;
+    }
+    tx.commit().map_err(|_| INTERNAL)?;
+    let added = history.turns.len() - count;
+    if added > 0 {
+        hub.notify();
+    }
+    let status = if count == 0 {
+        "created"
+    } else if added == 0 {
+        "unchanged"
+    } else {
+        "updated"
+    };
+    Ok(Json(
+        json!({"sessionId":thread,"status":status,"added":added}),
+    ))
+}

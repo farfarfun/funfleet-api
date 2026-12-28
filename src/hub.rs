@@ -3,6 +3,7 @@ mod auth;
 mod branch;
 mod graph;
 mod groups;
+mod import;
 mod jobs;
 mod machine;
 mod peer;
@@ -858,6 +859,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     graph::init(&db)?;
     receipts::init(&db)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
@@ -962,6 +964,7 @@ pub async fn hub() -> Result<(), Error> {
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
         .route("/api/v1/machines/{name}/project", post(inspect))
+        .route("/api/v1/runner/import", post(import::ingest))
         .route("/api/v1/runner", get(machine::status))
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
