@@ -89,7 +89,7 @@ pub(super) async fn create(
         let mut stmt=tx.prepare("SELECT prompt,output,files FROM sessions WHERE thread=?1 AND rowid<=?2 AND started IS NOT NULL ORDER BY rowid").map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![source, cutoff]).map_err(|_| INTERNAL)?;
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
-            if row.get::<_, String>(2).map_err(|_| INTERNAL) != "[]" {
+            if row.get::<_, String>(2).map_err(|_| INTERNAL)? != "[]" {
                 return Err(conflict);
             }
             let text: String = row.get(1).map_err(|_| INTERNAL)?;
