@@ -251,31 +251,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
     let (client, base) = connection()?;
     let endpoint = base.join("/api/v1/poll")?;
-    let mut agents = vec![];
-    let mut enabled = vec![Agent::Codex, Agent::Claude, Agent::Pi];
-    if let Ok(config) = env::var("FUNFLEET_ACP") {
-        for agent in serde_json::from_str::<Vec<Agent>>(&config)? {
-            if agent.acp().is_none() || enabled.contains(&agent) {
-                return Err("invalid or duplicate ACP agent".into());
-            }
-            enabled.push(agent);
-        }
-    }
-    for agent in enabled {
-        let mut check = Command::new(agent.binary());
-        check
-            .arg("--version")
-            .env_remove("FUNFLEET_RUNNER_TOKEN")
-            .env_remove("FUNFLEET_TOKEN")
-            .env_remove("FUNFLEET_NAMESPACES")
-            .env_remove("FUNFLEET_RUNNERS");
-        if matches!(
-            funfleet_core::capture(check, "", 4096, Duration::from_secs(5)).await,
-            Ok((true, output)) if !output.contains("kimi-cli is no longer maintained")
-        ) {
-            agents.push(agent)
-        }
-    }
+    let agents = discover().await?;
     if agents.is_empty() {
         return Err("no supported agents found on PATH".into());
     }
@@ -457,4 +433,76 @@ impl Usage {
             cache_creation_tokens,
         })
     }
+}
+
+pub async fn runner_control(stop: Option<&str>, list: bool) -> Result<String, Error> {
+    let (client, base) = connection()?;
+    let request = if let Some(id) = stop {
+        uuid::Uuid::parse_str(id)?;
+        client.post(base.join(&format!("/api/v1/runner/sessions/{id}/stop"))?)
+    } else {
+        client.get(base.join("/api/v1/runner")?)
+    };
+    let result: Value = request
+        .bearer_auth(env::var("FUNFLEET_RUNNER_TOKEN")?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(if list {
+        result["tasks"].to_string()
+    } else {
+        result.to_string()
+    })
+}
+
+pub async fn doctor() -> Result<String, Error> {
+    let (client, base) = connection()?;
+    let healthy = client
+        .get(base.join("/health")?)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success());
+    let configured = env::var("FUNFLEET_RUNNER_TOKEN").is_ok();
+    let status = if configured && healthy {
+        runner_control(None, false)
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+    } else {
+        None
+    };
+    Ok(serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":env::consts::OS,"arch":env::consts::ARCH,
+        "agents":discover().await?,"hubHealthy":healthy,"runnerTokenConfigured":configured,
+        "runnerAuthenticated":status.is_some(),"runner":status.map(|r|r["status"].clone())}).to_string())
+}
+
+async fn discover() -> Result<Vec<Agent>, Error> {
+    let mut agents = vec![];
+    let mut enabled = vec![Agent::Codex, Agent::Claude, Agent::Pi];
+    if let Ok(config) = env::var("FUNFLEET_ACP") {
+        for agent in serde_json::from_str::<Vec<Agent>>(&config)? {
+            if agent.acp().is_none() || enabled.contains(&agent) {
+                return Err("invalid or duplicate ACP agent".into());
+            }
+            enabled.push(agent);
+        }
+    }
+    for agent in enabled {
+        let mut check = Command::new(agent.binary());
+        check
+            .arg("--version")
+            .env_remove("FUNFLEET_RUNNER_TOKEN")
+            .env_remove("FUNFLEET_TOKEN")
+            .env_remove("FUNFLEET_NAMESPACES")
+            .env_remove("FUNFLEET_RUNNERS");
+        if matches!(
+            funfleet_core::capture(check, "", 4096, Duration::from_secs(5)).await,
+            Ok((true, output)) if !output.contains("kimi-cli is no longer maintained")
+        ) {
+            agents.push(agent)
+        }
+    }
+    Ok(agents)
 }

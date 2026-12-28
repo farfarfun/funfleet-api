@@ -1,6 +1,7 @@
 mod activity;
 mod auth;
 mod groups;
+mod machine;
 mod read;
 mod scratch;
 mod settings;
@@ -198,7 +199,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
-        json!({"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"owner":hub.owner,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -818,6 +819,8 @@ pub async fn hub() -> Result<(), Error> {
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
         .route("/api/v1/machines/{name}/project", post(inspect))
+        .route("/api/v1/runner", get(machine::status))
+        .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/poll", post(poll))
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));

@@ -8,7 +8,7 @@ mod pi;
 mod runner;
 mod tools;
 pub use hub::hub;
-pub use runner::runner;
+pub use runner::{doctor, runner, runner_control};
 use serde::{Deserialize, Serialize};
 
 type Error = Box<dyn std::error::Error>;
