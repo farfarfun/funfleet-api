@@ -22,10 +22,20 @@ impl Approval {
         else {
             return denied;
         };
-        let details = params["toolCall"].to_string();
-        if details.len() > 16384 || !params["toolCall"].is_object() {
+        let mut call = params["toolCall"].clone();
+        if !call.is_object() {
             return denied;
         }
+        // OpenCode can request a read without identifying the file.
+        if call["kind"] == "read"
+            && call["locations"].as_array().is_none_or(Vec::is_empty)
+            && call["rawInput"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty)
+        {
+            call["targetUnspecified"] = json!(true);
+        }
+        let details = call.to_string();
         if self.ask(details, false).await.is_some() {
             json!({"outcome":"selected","optionId":option})
         } else {
