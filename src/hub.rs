@@ -285,6 +285,7 @@ async fn snapshot(
         SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
+        'permissionMode',CASE WHEN r.agent='opencode' AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND opencode_modes AND seen>=unixepoch()-15) THEN coalesce((SELECT mode FROM opencode_modes WHERE thread=r.id),'default') END,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
         WHERE ((?7 IS NULL AND r.archived=?1) OR r.id=?7) AND (r.manual OR r.head>r.read_rev)>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.id),lower(?2)) OR instr(lower(r.machine),lower(?2)) OR instr(lower(r.title),lower(?2))
@@ -1313,13 +1314,13 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas
         && (request.agents.contains(&Agent::Codex) || request.agents.contains(&Agent::Claude));
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12)",
         params![
             name,
             agents,
@@ -1328,7 +1329,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog
+            quotas,request.platform,request.version,catalog,request.opencode_modes
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1585,7 +1586,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;

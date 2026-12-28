@@ -182,7 +182,7 @@ pub(super) async fn set_mode(
     if agent != "opencode" || !matches!(input.mode.as_str(), "plan" | "default") {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if busy {
+    if busy || !db.query_row("SELECT EXISTS(SELECT 1 FROM machines m JOIN sessions s ON s.machine=m.name WHERE s.id=?1 AND m.opencode_modes AND m.seen>=unixepoch()-15)",[&id],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
         return Err(StatusCode::CONFLICT);
     }
     db.execute("INSERT INTO opencode_modes VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET mode=excluded.mode",params![id,input.mode]).map_err(|_|INTERNAL)?;
