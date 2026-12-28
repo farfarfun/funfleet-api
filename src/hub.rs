@@ -2423,6 +2423,24 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             .route("/api/passkey/local/login/start", post(passkeys::start))
             .route("/api/passkey/local/login/finish", post(passkeys::finish))
             .route("/api/passkey/local/logout", post(passkeys::logout))
+            .route(
+                "/api/passkey/browser/login/start",
+                post(passkeys::browser::login),
+            )
+            .route(
+                "/api/passkey/browser/register/start",
+                post(passkeys::browser::enroll),
+            )
+            .route(
+                "/api/passkey/browser/complete",
+                post(passkeys::browser::complete),
+            )
+            .route(
+                "/api/passkey/browser/exchange",
+                post(passkeys::browser::exchange),
+            )
+            .route("/passkey/callback", get(passkeys::browser::page))
+            .route("/passkey/prompt", get(passkeys::browser::page))
             .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
             .layer(axum::Extension(service));
     }

@@ -109,6 +109,16 @@ pub(super) fn issue_session(
     deadline: Option<u64>,
 ) -> LoginResult {
     use axum::response::IntoResponse;
+    let reply = session_body(hub, user, session, deadline)?;
+    Ok(([("cache-control", "no-store")], Json(reply)).into_response())
+}
+
+pub(super) fn session_body(
+    hub: &Hub,
+    user: Value,
+    session: Option<&str>,
+    deadline: Option<u64>,
+) -> Result<Value, StatusCode> {
     let iat = now().ok_or(INTERNAL)?;
     let exp = deadline.unwrap_or(u64::MAX).min(iat + LIFE);
     if exp <= iat {
@@ -127,7 +137,7 @@ pub(super) fn issue_session(
     if let Some(value) = session {
         reply["passkeySession"] = json!(value);
     }
-    Ok(([("cache-control", "no-store")], Json(reply)).into_response())
+    Ok(reply)
 }
 
 fn claims(token: &str) -> Option<Claims> {

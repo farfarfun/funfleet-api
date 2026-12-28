@@ -6,7 +6,10 @@ use webauthn_rs::prelude::{
     Passkey, PasskeyAuthentication, PasskeyRegistration, Url, Uuid, Webauthn, WebauthnBuilder,
 };
 
+pub(super) mod browser;
+
 enum Ceremony {
+    Browser(browser::Binding, Box<Ceremony>),
     Enroll {
         ns: String,
         name: String,
@@ -33,7 +36,8 @@ pub(super) fn init(db: &Connection, raw: &str) -> Result<Arc<Service>, Error> {
     let web = WebauthnBuilder::new(rp, &url)?
         .rp_name("FunFleet")
         .build()?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS passkeys(
+    db.execute_batch("CREATE TEMP TABLE browser_codes(digest BLOB PRIMARY KEY,pkce TEXT NOT NULL,namespace TEXT NOT NULL,credential TEXT NOT NULL,login INTEGER NOT NULL,expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS passkeys(
       id TEXT PRIMARY KEY,namespace TEXT NOT NULL,rp TEXT NOT NULL,fingerprint TEXT NOT NULL,
       name TEXT NOT NULL,credential TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()*1000),used INTEGER);
       CREATE TABLE IF NOT EXISTS passkey_sessions(digest BLOB PRIMARY KEY, credential TEXT NOT NULL REFERENCES passkeys(id) ON DELETE CASCADE,
@@ -157,19 +161,29 @@ pub(super) async fn save(
     if ns != hub.namespace {
         return Err(DENIED);
     }
+    let id = register(&registry, &s, &hub, name, state, data.response)?;
+    Ok(Json(json!({"ok":true,"id":id})))
+}
+
+fn register(
+    registry: &Registry,
+    s: &Service,
+    hub: &Hub,
+    name: String,
+    state: PasskeyRegistration,
+    response: Value,
+) -> Result<String, StatusCode> {
+    let ns = &hub.namespace;
     let pass = s
         .web
-        .finish_passkey_registration(
-            &serde_json::from_value(data.response).map_err(|_| BAD)?,
-            &state,
-        )
+        .finish_passkey_registration(&serde_json::from_value(response).map_err(|_| BAD)?, &state)
         .map_err(|_| DENIED)?;
     let db = owner(&registry)?.lock()?;
     let id = B64.encode(pass.cred_id());
     if db.execute("INSERT OR IGNORE INTO passkeys(id,namespace,rp,fingerprint,name,credential) SELECT ?1,?2,?3,?4,?5,?6
       WHERE (SELECT count(*) FROM passkeys WHERE namespace=?2 AND rp=?3)<20",
       params![id,ns,s.rp,fingerprint(&hub),name,serde_json::to_string(&pass).map_err(|_|INTERNAL)?]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
-    Ok(Json(json!({"ok":true,"id":id})))
+    Ok(id)
 }
 
 pub(super) async fn start(
@@ -215,12 +229,23 @@ pub(super) async fn finish(
     let Ceremony::Login(state) = s.take(&h, &data.transaction)? else {
         return Err(DENIED);
     };
+    let (ns, id) = authenticate(&registry, &s, state, data.response)?;
+    let db = owner(&registry)?.lock()?;
+    let hub = active_key(&registry, &db, &s, &ns, &id)?;
+    Ok(axum::response::IntoResponse::into_response(Json(
+        new_session(&db, hub, &s, &id)?,
+    )))
+}
+
+fn authenticate(
+    registry: &Registry,
+    s: &Service,
+    state: PasskeyAuthentication,
+    response: Value,
+) -> Result<(String, String), StatusCode> {
     let result = s
         .web
-        .finish_passkey_authentication(
-            &serde_json::from_value(data.response).map_err(|_| BAD)?,
-            &state,
-        )
+        .finish_passkey_authentication(&serde_json::from_value(response).map_err(|_| BAD)?, &state)
         .map_err(|_| DENIED)?;
     let id = B64.encode(result.cred_id());
     let db = owner(&registry)?.lock()?;
@@ -244,19 +269,42 @@ pub(super) async fn finish(
         params![serde_json::to_string(&pass).map_err(|_| INTERNAL)?, id],
     )
     .map_err(|_| INTERNAL)?;
+    Ok((hub.namespace.clone(), id))
+}
+
+fn active_key<'a>(
+    registry: &'a Registry,
+    db: &Connection,
+    s: &Service,
+    ns: &str,
+    id: &str,
+) -> Result<&'a Hub, StatusCode> {
+    let hub = registry
+        .values()
+        .find(|hub| hub.namespace == ns)
+        .ok_or(DENIED)?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=?1 AND namespace=?2 AND rp=?3 AND fingerprint=?4)",params![id,ns,s.rp,fingerprint(hub)],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {return Err(DENIED)}
+    Ok(hub)
+}
+
+fn random_token() -> Result<String, StatusCode> {
     use ring::rand::SecureRandom;
     let mut bytes = [0u8; 32];
     ring::rand::SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| INTERNAL)?;
-    let session = B64.encode(bytes);
+    Ok(B64.encode(bytes))
+}
+
+fn new_session(db: &Connection, hub: &Hub, s: &Service, id: &str) -> Result<Value, StatusCode> {
+    let session = random_token()?;
     db.execute(
         "DELETE FROM passkey_sessions WHERE expires<=unixepoch()",
         [],
     )
     .map_err(|_| INTERNAL)?;
     db.execute("INSERT INTO passkey_sessions(digest,credential,origin,expires) VALUES(?1,?2,?3,unixepoch()+2592000)",params![digest(&session)?,id,s.origin]).map_err(|_|INTERNAL)?;
-    auth::issue_session(
+    auth::session_body(
         hub,
         json!({"id":1,"firstName":"Web User"}),
         Some(&session),
