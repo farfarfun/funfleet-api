@@ -24,20 +24,21 @@ pub(super) async fn create(
     Path(source): Path<String>,
     Json(req): Json<Branch>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    launch(&hub,&h,source,req).map_err(|status| {
-        let message=match status {
-            StatusCode::CONFLICT=>"Branch request conflicts with prior options, pending work, attachments or machine availability",
-            StatusCode::PAYLOAD_TOO_LARGE=>"Branch reference exceeds 256 KiB",
-            _=>status.canonical_reason().unwrap_or("Branch failed"),
-        };
-        (status,Json(json!({"error":message})))
-    })
+    launch(&hub, &h, source, req)
+        .map_err(|Rejection(status, message)| (status, Json(json!({"error":message}))))
 }
 
-fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
+struct Rejection(StatusCode, &'static str);
+impl From<StatusCode> for Rejection {
+    fn from(status: StatusCode) -> Self {
+        Self(status, status.canonical_reason().unwrap_or("Branch failed"))
+    }
+}
+
+fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<Value>, Rejection> {
     hub.authorize(h)?;
     let bad = StatusCode::BAD_REQUEST;
-    let conflict = StatusCode::CONFLICT;
+    let conflict = |message| Rejection(StatusCode::CONFLICT, message);
     let isolated = req.workspace.as_deref() == Some("worktree");
     let request = uuid::Uuid::parse_str(&req.request_id).map_err(|_| bad)?;
     if !matches!(req.agent, Agent::Claude | Agent::Codex)
@@ -55,7 +56,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
         || req.instruction.trim().is_empty()
         || req.instruction.len() > 16384
     {
-        return Err(bad);
+        return Err(bad.into());
     }
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
@@ -70,7 +71,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
         .map_err(|_| INTERNAL)?;
     if let Some((id, prior)) = existing {
         if prior != signature {
-            return Err(conflict);
+            return Err(conflict("Request ID already used with different options"));
         }
         return Ok(Json(json!({"sessionId":id})));
     }
@@ -78,7 +79,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
         "SELECT machine,workspace,worktree FROM sessions WHERE id=?1 AND id=thread AND agent IN ('pi','codex','claude')",[&source],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
     if req.target_machine.is_some() != req.target_workspace.is_some() {
-        return Err(bad);
+        return Err(bad.into());
     }
     if !tx
         .query_row(
@@ -88,16 +89,16 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
         )
         .map_err(|_| INTERNAL)?
     {
-        return Err(conflict);
+        return Err(conflict("Source machine offline"));
     }
     let machine = req.target_machine.as_ref().unwrap_or(&machine);
     let workspace = req.target_workspace.as_ref().unwrap_or(&workspace);
     if original.is_some() && !isolated {
-        return Err(conflict);
+        return Err(conflict("Source checkout requires a separate worktree"));
     }
     let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('running','queued'))",[&source],|r|r.get(0)).map_err(|_|INTERNAL)?;
     if busy {
-        return Err(conflict);
+        return Err(conflict("Source has pending or running tasks"));
     }
     // Imported turns have no runner start time. Never include uninvoked queued input.
     let invoked = "thread=?1 AND id NOT GLOB 'job-wake:*' AND id NOT GLOB 'hapi-receipt:*' AND (started IS NOT NULL OR
@@ -127,11 +128,11 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
         let mut rows = stmt.query(params![source, cutoff]).map_err(|_| INTERNAL)?;
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
             if row.get::<_, String>(2).map_err(|_| INTERNAL)? != "[]" {
-                return Err(conflict);
+                return Err(conflict("Reference contains attachments"));
             }
             let text: String = row.get(1).map_err(|_| INTERNAL)?;
             if text.contains("data:image/") {
-                return Err(conflict);
+                return Err(conflict("Reference contains an inline image"));
             }
             let message: String = row.get(0).map_err(|_| INTERNAL)?;
             let mut turn = json!({"user":message,"assistant":text});
@@ -142,14 +143,20 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
             prompt.push_str(&turn.to_string());
             prompt.push('\n');
             if prompt.len() > 262144 {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                return Err(Rejection(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Branch reference exceeds 256 KiB",
+                ));
             }
         }
     }
     prompt.push_str("\nCurrent instruction:\n");
     prompt.push_str(&req.instruction);
     if prompt.len() > 262144 {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        return Err(Rejection(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Branch reference exceeds 256 KiB",
+        ));
     }
     let id = uuid::Uuid::new_v4().to_string();
     let tree = isolated.then(|| {
@@ -163,7 +170,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Reply {
         SELECT ?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS(SELECT 1 FROM machines WHERE name=?2 AND seen>=unixepoch()-15
         AND (?6 IS NULL OR worktrees=1) AND ?3 IN (SELECT value FROM json_each(agents)) AND ?4 IN (SELECT value FROM json_each(workspaces)))",
         params![id,machine,req.agent.name(),workspace,req.model,tree,prompt,req.instruction.chars().take(100).collect::<String>(),request.to_string(),signature]).map_err(|_|INTERNAL)?!=1{
-        return Err(conflict);
+        return Err(conflict("Target machine, workspace or agent unavailable"));
     }
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
