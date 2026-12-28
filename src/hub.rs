@@ -310,7 +310,7 @@ async fn snapshot(
     if f.before.is_none()
         && let Some(source) = &f.thread
         && let Some(latest) = messages.first_mut()
-        && branch::fork_source(&db, source).is_ok()
+        && branch::fork_source(&db, source, None).is_ok()
     {
         latest["canForkLatest"] = json!(true);
     }

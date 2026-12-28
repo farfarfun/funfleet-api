@@ -228,13 +228,16 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Fork {
+    #[serde(default)]
     latest_completed: bool,
+    message_local_id: Option<String>,
     boundary: Option<Value>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Preview {
+    message_local_id: Option<String>,
     intent: String,
 }
 
@@ -245,29 +248,56 @@ pub(super) async fn preview(
     Json(req): Json<Preview>,
 ) -> Reply {
     hub.authorize(&h)?;
-    if req.intent != "current" {
+    if !matches!(
+        (req.intent.as_str(), req.message_local_id.as_deref()),
+        ("current", None) | ("message", Some(_))
+    ) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    let (_, _, _, turn) = fork_source(&db, &source)?;
-    messages::fork_preview(&db, &source, &turn)
+    let snapshot = fork_source(&db, &source, req.message_local_id.as_deref())?;
+    messages::fork_preview(
+        &db,
+        &source,
+        &snapshot.turn,
+        snapshot.cut,
+        req.message_local_id.as_deref(),
+    )
+}
+
+#[derive(PartialEq)]
+pub(super) struct Snapshot {
+    machine: String,
+    workspace: String,
+    native: String,
+    turn: String,
+    cut: i64,
 }
 
 pub(super) fn fork_source(
     db: &Connection,
     source: &str,
-) -> Result<(String, String, String, String), StatusCode> {
+    local: Option<&str>,
+) -> Result<Snapshot, StatusCode> {
     control::check(db, source, None)?;
+    let cut = if let Some(local) = local {
+        if local.trim().is_empty() || local.len() > 256 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        db.query_row("SELECT s.rowid FROM message_keys k JOIN sessions s ON s.id=k.delivery AND s.thread=k.thread WHERE k.thread=?1 AND k.local=?2",params![source,local],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)?
+    } else {
+        i64::MAX
+    };
     db.query_row("SELECT r.machine,r.workspace,r.native,c.turn
         FROM sessions r JOIN machines m ON m.name=r.machine
-        JOIN codex_turns c ON c.task=(SELECT id FROM sessions WHERE thread=r.id ORDER BY rowid DESC LIMIT 1)
+        JOIN codex_turns c ON c.task=(SELECT id FROM sessions WHERE thread=r.id AND rowid<?2 ORDER BY rowid DESC LIMIT 1)
         WHERE r.id=?1 AND r.thread=r.id AND r.agent='codex' AND r.archived=0
         AND r.worktree IS NULL AND r.native IS NOT NULL AND m.project AND m.fork_snapshot AND m.seen>=unixepoch()-15
         AND r.workspace IN (SELECT value FROM json_each(m.workspaces))
         AND NOT EXISTS(SELECT 1 FROM imported WHERE thread=r.id)
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND
             (state!='done' OR files!='[]' OR translated IS NOT NULL OR id IN (SELECT task FROM steering)))",
-        [source], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+        params![source,cut], |r|Ok(Snapshot{machine:r.get(0)?,workspace:r.get(1)?,native:r.get(2)?,turn:r.get(3)?,cut}))
         .optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)
 }
 
@@ -277,7 +307,7 @@ pub(super) async fn fork(
     Path(source): Path<String>,
     Json(options): Json<Fork>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    fork_latest(hub, h, source, options)
+    fork_native(hub, h, source, options)
         .await
         .map_err(|status| {
             if status == StatusCode::PRECONDITION_FAILED {
@@ -294,13 +324,14 @@ pub(super) async fn fork(
         })
 }
 
-async fn fork_latest(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork) -> Reply {
+async fn fork_native(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork) -> Reply {
     hub.authorize(&h)?;
-    if !options.latest_completed {
+    let local = options.message_local_id.as_deref();
+    if options.latest_completed == local.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let validated = |db: &Connection| {
-        let snapshot = fork_source(db, &source).map_err(|status| {
+        let snapshot = fork_source(db, &source, local).map_err(|status| {
             if status == StatusCode::CONFLICT && options.boundary.is_some() {
                 StatusCode::PRECONDITION_FAILED
             } else {
@@ -308,7 +339,7 @@ async fn fork_latest(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
             }
         })?;
         if let Some(boundary) = &options.boundary {
-            if *boundary != messages::fork_boundary(db, &source, &snapshot.3)? {
+            if *boundary != messages::fork_boundary(db, &source, &snapshot.turn, local)? {
                 return Err(StatusCode::PRECONDITION_FAILED);
             }
         }
@@ -318,7 +349,13 @@ async fn fork_latest(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
         let db = hub.lock()?;
         validated(&db)?
     };
-    let (machine, workspace, native, turn) = &snapshot;
+    let Snapshot {
+        machine,
+        workspace,
+        native,
+        turn,
+        cut,
+    } = &snapshot;
     let Json(result) = request_inspection(
         &hub,
         machine.clone(),
@@ -345,8 +382,8 @@ async fn fork_latest(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork)
     let thread = uuid::Uuid::new_v4().to_string();
     let ids = query(
         &tx,
-        "SELECT json_quote(id) FROM sessions WHERE thread=?1 ORDER BY rowid",
-        [&source],
+        "SELECT json_quote(id) FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid",
+        params![source, cut],
     )?;
     for id in ids {
         let root = id.as_str() == Some(source.as_str());
