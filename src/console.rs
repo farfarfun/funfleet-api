@@ -339,6 +339,17 @@ impl Console {
         options: &[&str],
         args: &[&str],
     ) -> Result<(), Error> {
+        self.supervise_job(thread, key, options, args, false).await
+    }
+
+    pub async fn supervise_job(
+        &self,
+        thread: &str,
+        key: &str,
+        options: &[&str],
+        args: &[&str],
+        detached: bool,
+    ) -> Result<(), Error> {
         let (program, args) = args.split_first().ok_or("missing job command")?;
         let mut inferred = options.to_vec();
         let deadline;
@@ -396,7 +407,16 @@ impl Console {
                 .send()
         };
         let result=async {
-            let mut child=tokio::process::Command::new(*program).args(args).env_remove("FUNFLEET_PEER_TOKEN").env_remove("FUNFLEET_TOKEN").env_remove("FUNFLEET_GITHUB_KEY").env_remove("TELEGRAM_BOT_TOKEN")
+            let mut command=tokio::process::Command::new(*program);
+            if detached {
+                use std::io::{Write,stderr,stdout};
+                // Only the supervisor may write to the registration pipe.
+                command.stdout(std::process::Stdio::from(stderr()));
+                eprintln!("[funfleet job run] registered {run}");
+                stdout().write_all(b"registered\n")?;
+                stdout().flush()?;
+            }
+            let mut child=command.args(args).env_remove("FUNFLEET_PEER_TOKEN").env_remove("FUNFLEET_TOKEN").env_remove("FUNFLEET_GITHUB_KEY").env_remove("TELEGRAM_BOT_TOKEN")
                 .env_remove("FUNFLEET_RUNNER_TOKEN").env_remove("FUNFLEET_RUNNERS").env_remove("FUNFLEET_NAMESPACES").kill_on_drop(true).spawn()?;
             loop{
                 tokio::select!{
@@ -458,13 +478,19 @@ impl Console {
             }
             _ => return Err("invalid job action or option".into()),
         };
-        Ok(request
+        let reply: Value = request
             .bearer_auth(&self.token)
             .send()
             .await?
             .error_for_status()?
-            .text()
-            .await?)
+            .json()
+            .await?;
+        if action == "set" && reply["job"]["status"] == "running" {
+            eprintln!(
+                "A running meter needs regular heartbeats. Use job run or send fenced job updates."
+            );
+        }
+        Ok(reply.to_string())
     }
 }
 
