@@ -203,6 +203,8 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
         return Err("no supported agents found on PATH".into());
     }
     let mut pending = Poll {
+        project: env::var("FUNFLEET_PROJECT").as_deref() == Ok("1") && root.join(".git").exists(),
+        result: None,
         agents,
         busy: false,
         report: None,
@@ -247,6 +249,13 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
                         decide.send_replace(Some((key.to_string(), allow)));
                     }
                     pending.report = None;
+                    pending.result = None;
+                    if pending.project
+                        && let Ok(job) =
+                            serde_json::from_value::<project::Request>(next["project"].clone())
+                    {
+                        pending.result = Some(project::read(&root, job).await);
+                    }
                     if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()
                     {
@@ -271,6 +280,8 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
             Ok(r) if r.status() == 401 => return Err("runner unauthorized".into()),
             _ => eprintln!("Hub unavailable, retrying"),
         }
-        sleep(Duration::from_secs(2)).await;
+        if pending.result.is_none() {
+            sleep(Duration::from_secs(2)).await;
+        }
     }
 }

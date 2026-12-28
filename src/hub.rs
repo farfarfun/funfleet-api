@@ -15,7 +15,13 @@ use std::{
 };
 use tower_http::services::ServeDir;
 
+struct Inspection {
+    job: project::Request,
+    reply: tokio::sync::oneshot::Sender<project::ResultData>,
+}
+
 struct Hub {
+    inspections: Mutex<HashMap<String, Inspection>>,
     db: Mutex<Connection>,
     changes: tokio::sync::watch::Sender<u64>,
     token: String,
@@ -112,7 +118,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let db = hub.lock()?;
     let machines = query(
         &db,
-        "SELECT json_object('name',name,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     let sessions = query(&db,
@@ -294,17 +300,73 @@ async fn decide(
     Ok(Json(json!({"id":id})))
 }
 
-async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(request): Json<Poll>) -> Reply {
-    let token = credential(&h)?;
-    let name = hub.runners.get(token).ok_or(StatusCode::UNAUTHORIZED)?;
+async fn inspect(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(view): Json<project::View>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if !view.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND project AND seen>=unixepoch()-15)",[&name],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
+        if queue.get(&name).is_some_and(|item| !item.reply.is_closed()) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let job = project::Request {
+            id: uuid::Uuid::new_v4().to_string(),
+            view,
+        };
+        queue.insert(name, Inspection { job, reply });
+    }
+    let data = tokio::time::timeout(std::time::Duration::from_secs(12), rx)
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| INTERNAL)?;
+    Ok(Json(json!(data)))
+}
+
+async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) -> Reply {
+    let name = hub
+        .runners
+        .get(credential(&h)?)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let job = if request.project {
+        let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
+        if let Some(result) = request.result.take()
+            && result.output.len() <= 196608
+            && queue.get(name).is_some_and(|item| item.job.id == result.id)
+            && let Some(item) = queue.remove(name)
+        {
+            let _ = item.reply.send(result);
+        }
+        queue
+            .get(name)
+            .filter(|item| !item.reply.is_closed())
+            .map(|item| item.job.clone())
+    } else {
+        None
+    };
+    let Json(mut response) = dispatch(&hub, name, request)?;
+    if let Some(job) = job {
+        response["project"] = json!(job);
+    }
+    Ok(Json(response))
+}
+
+fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let mut db = hub.lock()?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND seen>=unixepoch()-15)",params![name,agents],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch())",
-        params![name, agents],
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3)",
+        params![name, agents, request.project],
     )
     .map_err(|_| INTERNAL)?;
     if let Some(report) = request.report {
@@ -412,7 +474,7 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
     }
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 0 {
@@ -442,6 +504,7 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
         )?;
     }
     Ok(Arc::new(Hub {
+        inspections: Mutex::new(HashMap::new()),
         db: Mutex::new(db),
         changes: tokio::sync::watch::channel(0).0,
         token,
@@ -488,6 +551,7 @@ pub async fn hub() -> Result<(), Error> {
         .route("/api/v1/events", get(events))
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
+        .route("/api/v1/machines/{name}/project", post(inspect))
         .route("/api/v1/poll", post(poll))
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));

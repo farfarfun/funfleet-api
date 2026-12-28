@@ -1,4 +1,5 @@
 mod console;
+mod project;
 pub use console::Console;
 mod acp;
 mod hub;
@@ -78,6 +79,9 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    project: bool,
+    result: Option<project::ResultData>,
     progress: Option<Progress>,
     agents: Vec<Agent>,
     busy: bool,
