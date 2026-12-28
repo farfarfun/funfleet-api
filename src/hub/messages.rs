@@ -732,20 +732,21 @@ fn summaries(
           'tool',iif(question,'request_user_input','tool'),'since',since,'nonBlocking',json(iif(optional,'true','false')))) FILTER (WHERE n<=5) items,
           json_group_array(DISTINCT iif(question,'input','permission')) kinds
         FROM (SELECT *,row_number() OVER(PARTITION BY thread ORDER BY since,key) n FROM requests) GROUP BY thread)
-      SELECT json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
+      SELECT json_patch(json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
         'createdAt',r.created*1000,'lastUserMessageAt',t.last_input,'updatedAt',t.updated,'activeAt',t.updated,
-        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
+        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
           'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
-          CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
-            'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
-        'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'metadataVersion',r.head,'contentRevision',r.head,
+          json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),
+            'forkedFrom',r.branch->>'source',
+            'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id)))),
+        'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),'metadataVersion',r.head,'contentRevision',r.head,
         'agentStateVersion',0,'todoProgress',NULL,'todosUpdatedAt',0,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),
         'pendingRequestsCount',coalesce(p.total,0),'pendingRequests',json(coalesce(p.items,'[]')),
         'pendingRequestKinds',json(coalesce(p.kinds,'[]')),
         'backgroundTaskCount',(SELECT count(*) FROM session_jobs WHERE thread=r.id AND body->>'status'='running'),
         'attachedJob',json((SELECT body FROM session_jobs WHERE thread=r.id ORDER BY (body->>'status'='running') DESC,rowid DESC LIMIT 1)),
-        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next)
+        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next),json_object('permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id)))
       FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id LEFT JOIN scope ON scope.id=r.id
       WHERE r.archived=0 AND t.active>=?2
       ORDER BY scope.score DESC,iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
@@ -956,16 +957,17 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
       SELECT max(rowid) last,max(coalesce(ended,started,created))*1000 updated,
         max(state IN ('queued','running')) active,max(state='running') thinking
       FROM sessions WHERE thread=?1)
-      SELECT json_object('id',r.id,'namespace',?2,'seq',coalesce((SELECT max(seq) FROM timeline WHERE thread=?1),0),
+      SELECT json_patch(json_object('id',r.id,'namespace',?2,'seq',coalesce((SELECT max(seq) FROM timeline WHERE thread=?1),0),
         'createdAt',r.created*1000,'updatedAt',stats.updated,'activeAt',stats.updated,
         'active',json(iif(stats.active,'true','false')),'thinking',json(iif(stats.thinking,'true','false')),
         'thinkingAt',stats.updated,'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),
-        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'path',r.workspace,'host',r.machine,'machineId',r.machine,
+        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'path',r.workspace,'host',r.machine,'machineId',r.machine,
           'flavor',r.agent,'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100))),
-          CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
-            'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
-        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
-        'model',s.model,'modelReasoningEffort',s.effort)
+          json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),
+            'forkedFrom',r.branch->>'source',
+            'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id)))),
+        'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
+        'model',s.model,'modelReasoningEffort',s.effort),json_object('permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id)))
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last
       WHERE r.id=?1 AND r.thread=r.id AND r.archived=0", params![thread,namespace])?
         .pop().ok_or(StatusCode::NOT_FOUND)
