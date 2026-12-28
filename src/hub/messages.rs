@@ -577,7 +577,7 @@ fn envelopes(
           CASE t.state WHEN 'dispatching' THEN json_object('deliveryPending',json('true'))
           WHEN 'indeterminate' THEN json_object('deliveryState','indeterminate') ELSE '{}' END)
         ELSE json_object('id',t.mid,'seq',t.seq,
-        'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,coalesce(k.received,s.created*1000)),'receivedAt',k.received,
+        'localId',iif(t.reply,NULL,iif(s.id GLOB 'hapi-receipt:*',s.id,k.local)),'createdAt',iif(t.reply,t.stamp,coalesce(k.received,s.created*1000)),'receivedAt',k.received,
         'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
         'contentRevision',iif(t.reply=1,s.revision,0),'content',json(iif(t.reply,
           json_object('role','agent','content',json_object('type','codex','data',json(CASE t.reply
@@ -588,7 +588,7 @@ fn envelopes(
               'is_error',json(iif(t.tool->>'status'='failed','true','false'))) END))),
           json_patch(json_object('role','user','content',json_patch(json_object('type','text','text',s.prompt),
             iif(f.metadata IS NULL,'{}',json_object('attachments',json(f.metadata))))),
-            iif(k.local IS NULL,'{}',json_object('meta',json_object('sentFrom','webapp','deliveryMode','queue'))))))) END
+            CASE WHEN s.id GLOB 'hapi-receipt:*' THEN json_object('meta',json_object('sentFrom','hapi-system')) WHEN k.local IS NULL THEN '{}' ELSE json_object('meta',json_object('sentFrom','webapp','deliveryMode','queue')) END)))) END
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=t.mid AND k.thread=t.thread
         LEFT JOIN message_files f ON f.delivery=t.mid AND t.reply=0
         LEFT JOIN steering a ON t.reply=4 AND a.task=t.task AND a.id=t.mid
