@@ -564,6 +564,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         .map_err(|_| INTERNAL)?;
         if updated == 1 {
             steer::settle(&tx, &report.id, request.steer_ack.as_ref())?;
+            graph::ingest(hub, &tx, &report.id, &report.output)?;
         }
         if updated == 1
             && let Some(usage) = usage

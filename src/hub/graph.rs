@@ -7,6 +7,7 @@ const MISSING: StatusCode = StatusCode::NOT_FOUND;
 pub(super) fn routes() -> Router<Registry> {
     Router::new()
         .route("/events", get(list).post(create))
+        .route("/open-loops", get(open_loops))
         .route("/events/{id}", get(event))
         .route("/events/{id}/links", get(links))
         .route("/event-links", post(link))
@@ -58,6 +59,18 @@ async fn create(
     Json(v): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
     hub.authorize(&h)?;
+    if v["provenance"] == "AGENT_NOTIFY_SUMMARY"
+        || v["idempotency_key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("session:") && k.ends_with(":notify"))
+    {
+        return Err(BAD);
+    }
+    let db = hub.lock()?;
+    insert(&hub, &db, v)
+}
+
+fn insert(hub: &Hub, db: &Connection, v: Value) -> Result<(StatusCode, Json<Value>), StatusCode> {
     let p = &v["principal"];
     let owner = match p["kind"].as_str() {
         Some("human") => &p["id"],
@@ -115,13 +128,12 @@ async fn create(
             row[field] = items.clone();
         }
     }
-    if v["provenance"] == "AGENT_NOTIFY_SUMMARY" || v["payload_json"].to_string().len() > 32768 {
+    if v["payload_json"].to_string().len() > 32768 {
         return Err(BAD);
     }
-    let db = hub.lock()?;
     if let Some(key) = v["idempotency_key"].as_str()
         && let Some(prior) = query(
-            &db,
+            db,
             "SELECT body FROM work_events WHERE json_extract(body,'$.idempotencyKey')=?1",
             [key],
         )?
@@ -209,4 +221,131 @@ async fn link(
     )
     .map_err(|_| INTERNAL)?;
     Ok((StatusCode::CREATED, Json(json!({"link":row}))))
+}
+
+pub(super) fn ingest(
+    hub: &Hub,
+    db: &Connection,
+    task: &str,
+    output: &str,
+) -> Result<(), StatusCode> {
+    let Some(raw) = output
+        .trim_end()
+        .lines()
+        .next_back()
+        .and_then(|s| s.trim().strip_prefix("AGENT_NOTIFY_SUMMARY "))
+    else {
+        return Ok(());
+    };
+    let Ok(note) = serde_json::from_str::<Value>(raw) else {
+        return Ok(());
+    };
+    if !note.is_object() || note.get("version").is_some_and(|v| v != 1) {
+        return Ok(());
+    }
+    let field = |k: &str| {
+        note[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(1024).collect::<String>())
+    };
+    let status = match note["status"].as_str() {
+        Some(s @ ("done" | "failed" | "in_progress")) => s,
+        Some("blocked" | "stalled") => "blocked",
+        Some("needs_decision" | "needs_review") => "needs_decision",
+        _ => "unknown",
+    };
+    let action = field("action");
+    let summary = field("summary")
+        .or_else(|| action.clone())
+        .unwrap_or_else(|| format!("Agent status: {status}"));
+    let thread: String = db
+        .query_row("SELECT thread FROM sessions WHERE id=?1", [task], |r| {
+            r.get(0)
+        })
+        .map_err(|_| INTERNAL)?;
+    let _ = insert(
+        hub,
+        db,
+        json!({"source_kind":"session","source_ref":thread,"related_session_id":thread,
+       "event_type":"work_ad","summary":summary,"provenance":"AGENT_NOTIFY_SUMMARY",
+       "principal":{"kind":"agent","id":format!("session:{thread}"),"on_behalf_of":"1"},
+       "payload_json":{"status":status,"action":action,"project":field("project"),"agent":field("agent"),"messageId":task},
+       "idempotency_key":format!("session:{thread}:message:{task}:notify"),"expires_at":now()?+86400000}),
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Loops {
+    min_age_ms: Option<u64>,
+    limit: Option<u32>,
+    bucket: Option<String>,
+    project: Option<String>,
+}
+
+async fn open_loops(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Loops>) -> Reply {
+    hub.authorize(&h)?;
+    let limit = f.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit)
+        || !matches!(
+            f.bucket.as_deref(),
+            None | Some("waiting_on_you" | "half_finished")
+        )
+    {
+        return Err(BAD);
+    }
+    let db = hub.lock()?;
+    let mut rows=query(&db,"WITH latest AS (
+        SELECT s.id, e.id eid, e.body->>'ts' ts, e.body->>'summary' summary,e.body->'payloadJson' p
+        FROM sessions s JOIN work_events e ON e.rowid=(
+            SELECT rowid FROM work_events WHERE json_extract(body,'$.relatedSessionId')=s.id
+            AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' AND body->>'eventType'='work_ad'
+            ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1) WHERE s.thread=s.id
+        ), pending AS (SELECT *, max(0,?1-ts) age, CASE WHEN p->>'status'='needs_decision' THEN 'waiting_on_you' ELSE 'half_finished' END bucket
+            FROM latest WHERE p->>'status'!='done' AND (?2 IS NULL OR p->>'project'=?2))
+        SELECT json_object('sessionId',id,'eventId',eid,'lastTs',ts,'summary',summary,'status',p->>'status',
+            'action',p->>'action','project',p->>'project','ageMs',age,'ageDays',round(age/86400000.0,1),'bucket',bucket)
+        FROM pending WHERE age>=?3 AND (?4 IS NULL OR bucket=?4)
+        ORDER BY bucket DESC,age DESC,id",params![now()? as i64,f.project.filter(|s|!s.is_empty()),f.min_age_ms.unwrap_or(0).min(i64::MAX as u64),f.bucket])?;
+    let total = rows.len();
+    let waiting = rows
+        .iter()
+        .filter(|r| r["bucket"] == "waiting_on_you")
+        .count();
+    rows.truncate(limit as usize);
+    for row in &mut rows {
+        if let Some(action) = row["action"].as_str()
+            && matches!(
+                action
+                    .trim_end_matches(['.', '-', '!', ' ', '–', '—'])
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "" | "none"
+                    | "n/a"
+                    | "na"
+                    | "nil"
+                    | "nothing"
+                    | "no action"
+                    | "no further action"
+                    | "no followup"
+                    | "no follow-up"
+                    | "no follow up"
+                    | "no-op"
+                    | "noop"
+                    | "complete"
+                    | "completed"
+                    | "done"
+                    | "finished"
+                    | "optional"
+                    | "tbd"
+            )
+        {
+            row["action"] = Value::Null;
+        }
+    }
+    Ok(Json(
+        json!({"openLoops":rows,"counts":{"total":total,"waitingOnYou":waiting,"halfFinished":total-waiting}}),
+    ))
 }
