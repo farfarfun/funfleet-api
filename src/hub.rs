@@ -56,7 +56,7 @@ struct Hub {
     signer: ring::hmac::Key,
     owner: bool,
     inspections: Mutex<HashMap<String, Inspection>>,
-    screens: Mutex<HashMap<String, control::Screen>>,
+    screens: Mutex<HashMap<control::ScreenKey, control::Screen>>,
     subscriptions: Mutex<HashMap<String, bool>>,
     db: Mutex<Connection>,
     generation: uuid::Uuid,
@@ -956,7 +956,10 @@ fn update_session(hub: &Hub, db: &Connection, id: &str, edit: Edit) -> Result<()
         WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
         params![id,edit.title,edit.pinned,edit.archived,edit.title_locked,edit.translate_input]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
     if edit.archived == Some(true) {
-        hub.screens.lock().map_err(|_| INTERNAL)?.remove(id);
+        hub.screens
+            .lock()
+            .map_err(|_| INTERNAL)?
+            .retain(|key, _| key.id != id);
     }
     if let Some(unread) = edit.unread {
         db.execute(
@@ -2469,7 +2472,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/v1/sessions/{id}/screens/{slot}",get(control::view).put(control::publish).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/v1/sessions/{id}/screen/input",post(control::input).layer(axum::extract::DefaultBodyLimit::max(8192)).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/v1/sessions/{id}/screens/{slot}/input",post(control::input).layer(axum::extract::DefaultBodyLimit::max(8192)).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/sessions/{id}/switch",post(control::release))
         .route("/api/v1/sessions/{id}/terminal",post(control::claim))
         .route("/api/v1/peer", post(peer::tool))

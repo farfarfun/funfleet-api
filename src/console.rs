@@ -1134,7 +1134,17 @@ impl Console {
             );
         }
         let runner = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
-        let uri = self.base.join(&format!("/api/v1/sessions/{id}/screen"))?;
+        let slot = match std::env::var("FUNFLEET_TERMINAL_SLOT") {
+            Err(std::env::VarError::NotPresent) => 1,
+            Ok(raw) if matches!(raw.as_str(), "1" | "2" | "3" | "4") => raw.parse::<u8>()?,
+            _ => return Err("FUNFLEET_TERMINAL_SLOT must be 1 through 4".into()),
+        };
+        let path = if slot == 1 {
+            "screen".to_owned()
+        } else {
+            format!("screens/{slot}")
+        };
+        let uri = self.base.join(&format!("/api/v1/sessions/{id}/{path}"))?;
         let share = uuid::Uuid::new_v4().to_string();
         let publish = |text: Option<&str>, size: Option<&str>, runs: Option<&[screen::Run]>| {
             let mut request = self
@@ -1157,7 +1167,7 @@ impl Console {
         let run = async {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             eprintln!(
-                "Sharing visible text from {pane} with this Hub namespace. Ctrl+C stops sharing."
+                "Sharing visible text from {pane} in terminal {slot} with this Hub namespace. Ctrl+C stops sharing."
             );
             let identity = if interactive {
                 if server.is_none() && std::env::var("TMUX_PANE").as_deref() == Ok(pane) {
