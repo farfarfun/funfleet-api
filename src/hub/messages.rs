@@ -176,7 +176,7 @@ pub(super) async fn cancel(
 ) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
-    let message=query(&db,"SELECT json_object('id',s.id,'localId',m.local,'seq',s.rowid,'createdAt',s.created*1000,'invokedAt',s.started*1000,
+    let message=query(&db,"SELECT json_object('id',s.id,'localId',m.local,'seq',s.rowid*2,'createdAt',s.created*1000,'invokedAt',s.started*1000,
         'scheduledAt',s.scheduled*1000,'content',json_object('role','user','content',json_object('type','text','text',s.prompt)))
         FROM sessions s LEFT JOIN message_keys m ON m.thread=s.thread AND m.delivery=s.id
         WHERE s.thread=?1 AND s.id=?2 AND s.thread!=s.id
@@ -190,5 +190,139 @@ pub(super) async fn cancel(
     hub.notify();
     Ok(Json(
         json!({"status":"cancelled","localId":message["localId"]}),
+    ))
+}
+
+pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS message_epochs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,epoch INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS message_changed AFTER UPDATE OF state,output,prompt ON sessions
+        WHEN (OLD.state='queued' AND NEW.state!='queued') OR NEW.output!=OLD.output OR NEW.prompt!=OLD.prompt
+        BEGIN
+          INSERT INTO message_epochs VALUES(NEW.thread,1) ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS message_removed AFTER DELETE ON sessions WHEN OLD.thread!=OLD.id
+        BEGIN
+          INSERT INTO message_epochs SELECT OLD.thread,1 WHERE EXISTS(SELECT 1 FROM sessions WHERE id=OLD.thread)
+          ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS message_backfilled AFTER INSERT ON sessions
+        WHEN NEW.id!=NEW.thread AND EXISTS(SELECT 1 FROM sessions s WHERE s.thread=NEW.thread AND s.created>NEW.created)
+        BEGIN
+          INSERT INTO message_epochs VALUES(NEW.thread,1) ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+        END;
+        CREATE TEMP VIEW timeline AS
+        SELECT thread,rowid*2 seq,coalesce(started,created)*1000 stamp,id task,0 reply,state FROM sessions
+        WHERE state!='cancelled' OR started IS NOT NULL
+        UNION ALL SELECT thread,rowid*2+1,coalesce(ended,started,created)*1000,id,1,state FROM sessions WHERE output!='';")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Page {
+    limit: Option<usize>,
+    before_seq: Option<i64>,
+    before_at: Option<i64>,
+    after_seq: Option<i64>,
+    after_at: Option<i64>,
+    until_seq: Option<i64>,
+    until_at: Option<i64>,
+    epoch: Option<i64>,
+}
+type Position = (i64, i64);
+fn pair(at: Option<i64>, seq: Option<i64>) -> Result<Option<Position>, StatusCode> {
+    if at.is_some() != seq.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(at.zip(seq))
+}
+
+pub(super) async fn history(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Query(q): Query<Page>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let limit = q.limit.unwrap_or(50);
+    let before = pair(q.before_at, q.before_seq)?;
+    let mut after = pair(q.after_at, q.after_seq)?;
+    let until = pair(q.until_at, q.until_seq)?;
+    if !(1..=200).contains(&limit)
+        || before.is_some() && after.is_some()
+        || after.is_none() && (until.is_some() || q.epoch.is_some())
+        || q.epoch.is_some_and(|v| v < 0)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    let epoch:i64=db.query_row("SELECT coalesce(e.epoch,0) FROM sessions r LEFT JOIN message_epochs e ON e.thread=r.id WHERE r.id=?1 AND r.thread=r.id AND r.archived=0",[&thread],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let reset = q.epoch.is_some_and(|v| v != epoch);
+    if reset {
+        after = None;
+    }
+    let head: Option<Position> = db
+        .query_row(
+            "SELECT stamp,seq FROM timeline WHERE thread=?1 ORDER BY stamp DESC,seq DESC LIMIT 1",
+            [&thread],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    let snapshot = head.map(|p| {
+        if after.is_some() {
+            p.min(until.unwrap_or(p))
+        } else {
+            p
+        }
+    });
+    let direction = if after.is_some() {
+        "after"
+    } else if before.is_some() {
+        "before"
+    } else {
+        "latest"
+    };
+    let (order, condition) = if after.is_some() {
+        ("ASC", "(stamp,seq)>(?2,?3) AND (stamp,seq)<=(?4,?5)")
+    } else {
+        ("DESC", "(stamp,seq)<(?2,?3)")
+    };
+    let from = after.or(before).unwrap_or((i64::MAX, i64::MAX));
+    let end = snapshot.unwrap_or((0, 0));
+    let sql = format!(
+        "SELECT stamp,seq FROM timeline WHERE thread=?1 AND {condition} ORDER BY stamp {order},seq {order} LIMIT ?6"
+    );
+    let mut positions = db
+        .prepare(&sql)
+        .map_err(|_| INTERNAL)?
+        .query_map(
+            params![thread, from.0, from.1, end.0, end.1, limit + 1],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .map_err(|_| INTERNAL)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| INTERNAL)?;
+    let more = positions.len() > limit;
+    positions.truncate(limit);
+    if after.is_none() {
+        positions.reverse();
+    }
+    let oldest = positions.first().copied();
+    let newest = positions.last().copied().or(after);
+    let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
+    let rows=query(&db,"SELECT json_object('id',iif(t.reply,'reply:'||s.id,s.id),'seq',t.seq,
+        'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,s.created*1000),
+        'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
+        'contentRevision',s.revision,'content',json(iif(t.reply,
+          json_object('role','agent','content',json_object('type','codex','data',json_object('type','message','message',s.output))),
+          json_object('role','user','content',json_object('type','text','text',s.prompt)))))
+        FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=s.id
+        WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state='queued' AND k.local IS NOT NULL AND t.reply=0))
+        ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),direction=="latest"])?;
+    Ok(Json(
+        json!({"messages":rows,"page":{"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,
+        "nextBeforeSeq":oldest.map(|p|p.1),"nextBeforeAt":oldest.map(|p|p.0),
+        "nextAfterSeq":newest.map(|p|p.1),"nextAfterAt":newest.map(|p|p.0),
+        "snapshotHeadSeq":snapshot.map(|p|p.1),"snapshotHeadAt":snapshot.map(|p|p.0)}}),
     ))
 }

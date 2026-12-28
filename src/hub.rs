@@ -1050,6 +1050,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     db.execute_batch("CREATE TEMP TABLE pairing(id INTEGER PRIMARY KEY,digest BLOB NOT NULL,expires INTEGER NOT NULL);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS message_keys(thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,local TEXT NOT NULL,delivery TEXT UNIQUE NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(thread,local));")?;
+    messages::init(&db)?;
     devices::init(&db)?;
     graph::init(&db)?;
     receipts::init(&db)?;
@@ -1184,7 +1185,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             post(devices::register).delete(devices::unregister),
         )
         .route("/api/bind", post(telegram::bind))
-        .route("/api/sessions/{id}/messages",post(messages::send))
+        .route("/api/sessions/{id}/messages",get(messages::history).post(messages::send))
         .route("/api/sessions/{id}/messages/queued-state",post(messages::queued_state))
         .route("/api/sessions/{id}/messages/{message}",axum::routing::delete(messages::cancel))
         .route("/api/auth", post(auth::exchange))
