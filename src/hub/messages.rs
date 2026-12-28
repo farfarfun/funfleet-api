@@ -255,7 +255,9 @@ pub(super) async fn history(
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    let epoch:i64=db.query_row("SELECT coalesce(e.epoch,0) FROM sessions r LEFT JOIN message_epochs e ON e.thread=r.id WHERE r.id=?1 AND r.thread=r.id AND r.archived=0",[&thread],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let (epoch,revision):(i64,i64)=db.query_row(
+        "SELECT coalesce(e.epoch,0),r.head FROM sessions r LEFT JOIN message_epochs e ON e.thread=r.id
+         WHERE r.id=?1 AND r.thread=r.id AND r.archived=0",[&thread],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
     let reset = q.epoch.is_some_and(|v| v != epoch);
     if reset {
         after = None;
@@ -313,16 +315,21 @@ pub(super) async fn history(
     let rows=query(&db,"SELECT json_object('id',iif(t.reply,'reply:'||s.id,s.id),'seq',t.seq,
         'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,s.created*1000),
         'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
-        'contentRevision',s.revision,'content',json(iif(t.reply,
+        'contentRevision',iif(t.reply,s.revision,0),'content',json(iif(t.reply,
           json_object('role','agent','content',json_object('type','codex','data',json_object('type','message','message',s.output))),
           json_object('role','user','content',json_object('type','text','text',s.prompt)))))
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=s.id
         WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state='queued' AND k.local IS NOT NULL AND t.reply=0))
         ORDER BY t.stamp,t.seq",params![thread,json!(ids).to_string(),direction=="latest"])?;
-    Ok(Json(
-        json!({"messages":rows,"page":{"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,
+    let mut page = json!({"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,
         "nextBeforeSeq":oldest.map(|p|p.1),"nextBeforeAt":oldest.map(|p|p.0),
         "nextAfterSeq":newest.map(|p|p.1),"nextAfterAt":newest.map(|p|p.0),
-        "snapshotHeadSeq":snapshot.map(|p|p.1),"snapshotHeadAt":snapshot.map(|p|p.0)}}),
-    ))
+        "snapshotHeadSeq":snapshot.map(|p|p.1),"snapshotHeadAt":snapshot.map(|p|p.0)});
+    let has_revision = revision == 0 || rows.iter().any(|m| m["contentRevision"] == revision);
+    if (direction == "latest" && has_revision)
+        || (direction == "after" && !more && snapshot == head && newest == head)
+    {
+        page["readThroughRevision"] = json!(revision);
+    }
+    Ok(Json(json!({"messages":rows,"page":page})))
 }
