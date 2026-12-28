@@ -698,6 +698,92 @@ async fn decide(
     Ok(Json(json!({"id":id})))
 }
 
+fn session_checkout(
+    hub: &Hub,
+    h: &HeaderMap,
+    id: &str,
+) -> Result<(String, String, Option<String>), StatusCode> {
+    hub.authorize(h)?;
+    hub.lock()?.query_row(
+        "SELECT machine,workspace,worktree FROM sessions WHERE thread=id AND id=?1 AND archived=0",
+        [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional().map_err(|_| INTERNAL)?.ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSearch {
+    #[serde(default)]
+    query: String,
+    limit: Option<usize>,
+}
+
+async fn session_files(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(search): Query<FileSearch>,
+) -> Reply {
+    let (machine, workspace, worktree) = session_checkout(&hub, &h, &id)?;
+    let limit = search.limit.unwrap_or(200);
+    let query = search.query.trim();
+    if !(1..=500).contains(&limit) || query.len() > 1024 || query.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Json(data) = inspect(
+        Tenant(hub),
+        h,
+        Path(machine),
+        Json(project::View::References {
+            workspace,
+            worktree,
+        }),
+    )
+    .await?;
+    if !data.success {
+        return Ok(Json(json!({"success":false,"error":data.output})));
+    }
+    let path_search = query.contains('/');
+    let relative = query.strip_prefix("./").unwrap_or(query);
+    let needle = query.to_lowercase();
+    let mut matches = Vec::new();
+    for path in data.output.split_terminator('\0') {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let rank = if path_search {
+            if path != relative
+                && query != "./"
+                && !(relative.ends_with('/') && path.starts_with(relative))
+            {
+                continue;
+            }
+            0
+        } else {
+            let lower = name.to_lowercase();
+            if lower == needle {
+                0
+            } else if lower.starts_with(&needle) {
+                1
+            } else if lower.contains(&needle) {
+                2
+            } else {
+                let mut chars = lower.chars();
+                if !needle.chars().all(|c| chars.any(|x| x == c)) {
+                    continue;
+                }
+                3
+            }
+        };
+        matches.push((rank, path, dir, name));
+    }
+    matches.sort_unstable();
+    let files=matches.into_iter().take(limit).map(|(_,path,dir,name)|json!({"fileName":name,"filePath":dir,"fullPath":path,"fileType":"file"})).collect::<Vec<_>>();
+    let mut result = json!({"success":true,"files":files});
+    if path_search {
+        result["pathSearch"] = json!(true);
+    }
+    Ok(Json(result))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GitQuery {
@@ -713,11 +799,7 @@ async fn session_git(
     uri: axum::http::Uri,
     Query(query): Query<GitQuery>,
 ) -> Reply {
-    hub.authorize(&h)?;
-    let (machine,workspace,worktree): (String,String,Option<String>) = hub.lock()?.query_row(
-        "SELECT machine,workspace,worktree FROM sessions WHERE thread=id AND id=?1 AND archived=0",
-        [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-    ).optional().map_err(|_| INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let (machine, workspace, worktree) = session_checkout(&hub, &h, &id)?;
     if uri.path().ends_with("/git-diff-file") != query.path.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -1513,6 +1595,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 .delete(jobs::clear),
         )
         .route("/api/sessions/{id}/skills",get(catalog))
+        .route("/api/sessions/{id}/files",get(session_files))
         .route("/api/sessions/{id}/git-status",get(session_git))
         .route("/api/sessions/{id}/git-diff-numstat",get(session_git))
         .route("/api/sessions/{id}/git-diff-file",get(session_git))
