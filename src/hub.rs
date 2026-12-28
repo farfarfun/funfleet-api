@@ -478,6 +478,10 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"status":"ok","protocolVersion":1,"capabilities":{}})) }),
+        )
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
