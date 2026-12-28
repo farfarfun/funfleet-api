@@ -299,7 +299,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -320,6 +320,8 @@ struct Create {
     parent: Option<String>,
     #[serde(default)]
     files: Vec<attachments::File>,
+    #[serde(default)]
+    uploads: Vec<Value>,
     id: String,
     thread: Option<String>,
     title: Option<String>,
@@ -341,7 +343,7 @@ pub(super) fn valid_model(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
 }
 
-async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
+async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(mut req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
     if req
         .files
@@ -352,13 +354,36 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
     {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let db = hub.lock()?;
+    let mut db = hub.lock()?;
     control::check(
         &db,
         req.thread.as_deref().unwrap_or(&req.id),
         control::lease(&h)?,
     )?;
-    enqueue(&hub, &db, req)
+    if req.uploads.is_empty() {
+        return enqueue(&hub, &db, req);
+    }
+    let bad = StatusCode::BAD_REQUEST;
+    let thread = req
+        .thread
+        .as_deref()
+        .filter(|id| *id != req.id)
+        .ok_or(bad)?;
+    if !req.files.is_empty() || req.uploads.len() > 8 || req.scheduled.is_some() {
+        return Err(bad);
+    }
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    let (files, metadata) = uploads::take(&tx, thread, &req.uploads)?;
+    req.files = files;
+    let id = req.id.clone();
+    let result = enqueue(&hub, &tx, req)?;
+    tx.execute(
+        "INSERT INTO message_files VALUES(?1,?2) ON CONFLICT(delivery) DO NOTHING",
+        params![id, json!(metadata).to_string()],
+    )
+    .map_err(|_| INTERNAL)?;
+    tx.commit().map_err(|_| INTERNAL)?;
+    Ok(result)
 }
 
 fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
