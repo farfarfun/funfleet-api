@@ -1,3 +1,4 @@
+mod activity;
 use super::*;
 use axum::{
     Json, Router,
@@ -21,6 +22,7 @@ struct Inspection {
 }
 
 struct Hub {
+    owner: bool,
     inspections: Mutex<HashMap<String, Inspection>>,
     db: Mutex<Connection>,
     changes: tokio::sync::watch::Sender<u64>,
@@ -296,6 +298,11 @@ async fn decide(
     {
         return Err(StatusCode::CONFLICT);
     }
+    db.execute(
+        "UPDATE waits SET finish=unixepoch()*1000 WHERE task=?1 AND key=?2",
+        params![id, req.key],
+    )
+    .map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"id":id})))
 }
@@ -419,6 +426,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                 params![progress.id, ask.key, ask.details],
             )
             .map_err(|_| INTERNAL)?;
+            db.execute("INSERT OR IGNORE INTO waits(task,key,start,tool)
+                VALUES(?1,?2,unixepoch()*1000,CASE WHEN json_valid(?3) THEN substr(json_extract(?3,'$.title'),1,200) END)",
+                params![progress.id,ask.key,ask.details]).map_err(|_|INTERNAL)?;
             let allow: Option<bool> = db
                 .query_row(
                     "SELECT allow FROM approvals WHERE task=?1 AND key=?2 AND details=?3",
@@ -503,7 +513,24 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
           COMMIT;",
         )?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 2 {
+        db.execute_batch("BEGIN IMMEDIATE;
+        ALTER TABLE sessions ADD COLUMN ended INTEGER;
+        CREATE TABLE waits(task TEXT,key TEXT,start INTEGER,finish INTEGER,tool TEXT,PRIMARY KEY(task,key));
+        CREATE TRIGGER task_ended AFTER UPDATE OF state ON sessions
+        WHEN OLD.state='running' AND NEW.state!='running' BEGIN
+            UPDATE sessions SET ended=unixepoch() WHERE id=NEW.id;
+            UPDATE waits SET finish=unixepoch()*1000 WHERE task=NEW.id AND finish IS NULL;
+        END;
+        CREATE TRIGGER task_removed AFTER DELETE ON sessions BEGIN
+            DELETE FROM waits WHERE task=OLD.id;
+        END;
+        PRAGMA user_version=3;
+        COMMIT;")?;
+    }
+    db.execute_batch("UPDATE waits SET finish=unixepoch()*1000 WHERE finish IS NULL;")?;
     Ok(Arc::new(Hub {
+        owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
         db: Mutex::new(db),
         changes: tokio::sync::watch::channel(0).0,
@@ -541,6 +568,8 @@ pub async fn hub() -> Result<(), Error> {
         }
     }
     let app = Router::new()
+        .route("/api/activity", get(activity::activity))
+        .route("/api/storage/sqlite", get(activity::storage))
         .route(
             "/health",
             get(|| async { Json(json!({"status":"ok","protocolVersion":1,"capabilities":{}})) }),
