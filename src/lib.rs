@@ -16,6 +16,7 @@ pub use mcp::mcp;
 mod pi;
 mod relay;
 mod runner;
+mod screen;
 mod tools;
 mod worktree;
 pub use hub::{github_pr, hub, hub_with_relay};

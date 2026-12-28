@@ -65,6 +65,7 @@ pub(super) async fn release(
 pub(super) struct Frame {
     share: String,
     text: Option<String>,
+    runs: Option<Vec<screen::Run>>,
 }
 
 pub(super) async fn publish(
@@ -76,6 +77,14 @@ pub(super) async fn publish(
     hub.authorize(&h)?;
     let runner = machine(&hub, &h)?;
     if uuid::Uuid::parse_str(&frame.share).is_err()
+        || frame.runs.as_ref().is_some_and(|runs| {
+            runs.len() > 1024
+                || runs.iter().any(|r| !r.valid())
+                || !frame
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| runs.iter().flat_map(|r| r.text.bytes()).eq(text.bytes()))
+        })
         || frame.text.as_ref().is_some_and(|s| s.len() > 65536)
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -114,6 +123,7 @@ pub(super) async fn publish(
             thread,
             Screen {
                 share: frame.share,
+                runs: frame.runs,
                 text,
                 size,
                 updated: std::time::Instant::now(),
@@ -128,6 +138,7 @@ pub(super) async fn publish(
 pub(super) struct Screen {
     share: String,
     text: String,
+    runs: Option<Vec<screen::Run>>,
     size: Option<[u16; 2]>,
     updated: std::time::Instant,
 }
@@ -153,6 +164,9 @@ pub(super) async fn view(
     frames.retain(|_, s| s.updated.elapsed().as_secs() < 6);
     let screen = frames.get(&thread).ok_or(StatusCode::NOT_FOUND)?;
     let mut body = json!({"text":screen.text,"readOnly":true});
+    if let Some(runs) = &screen.runs {
+        body["runs"] = json!(runs);
+    }
     if let Some([cols, rows]) = screen.size {
         body["cols"] = json!(cols);
         body["rows"] = json!(rows);

@@ -979,6 +979,10 @@ impl Console {
 #[cfg(unix)]
 impl Console {
     pub async fn share_pane(&self, id: &str, pane: &str) -> Result<(), Error> {
+        self.share_pane_options(id, pane, false).await
+    }
+
+    pub async fn share_pane_options(&self, id: &str, pane: &str, color: bool) -> Result<(), Error> {
         uuid::Uuid::parse_str(id)?;
         if self.peer
             || !pane
@@ -992,7 +996,7 @@ impl Console {
         let runner = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
         let uri = self.base.join(&format!("/api/v1/sessions/{id}/screen"))?;
         let share = uuid::Uuid::new_v4().to_string();
-        let publish = |text: Option<&str>, size: Option<&str>| {
+        let publish = |text: Option<&str>, size: Option<&str>, runs: Option<&[screen::Run]>| {
             let mut request = self
                 .client
                 .put(uri.clone())
@@ -1001,7 +1005,11 @@ impl Console {
             if let Some(size) = size {
                 request = request.header("x-funfleet-size", size);
             }
-            request.json(&json!({"share":share,"text":text})).send()
+            let mut frame = json!({"share":share,"text":text});
+            if let Some(runs) = runs {
+                frame["runs"] = json!(runs);
+            }
+            request.json(&frame).send()
         };
         let run = async {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1019,7 +1027,7 @@ impl Console {
                     "#{pane_width}x#{pane_height}",
                     ";",
                     "capture-pane",
-                    "-p",
+                    if color { "-pe" } else { "-p" },
                     "-t",
                     pane,
                 ])
@@ -1038,11 +1046,21 @@ impl Console {
                 let (size, body) = text
                     .split_once('\n')
                     .ok_or("missing tmux pane dimensions")?;
-                publish(Some(body), Some(size)).await?.error_for_status()?;
+                if color {
+                    let runs = screen::parse(body)?;
+                    let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
+                    publish(Some(&plain), Some(size), Some(&runs))
+                        .await?
+                        .error_for_status()?;
+                } else {
+                    publish(Some(body), Some(size), None)
+                        .await?
+                        .error_for_status()?;
+                }
             }
         };
         let outcome = tokio::select! {result=run=>result,_=tokio::signal::ctrl_c()=>Ok(())};
-        let _ = publish(None, None).await;
+        let _ = publish(None, None, None).await;
         outcome
     }
 }
