@@ -148,6 +148,65 @@ impl Session {
         }
     }
 
+    async fn configure(
+        &mut self,
+        session: &str,
+        config: &mut Value,
+        category: &str,
+        value: &str,
+        id: u32,
+    ) -> io::Result<()> {
+        let option = config["configOptions"]
+            .as_array()
+            .and_then(|options| options.iter().find(|entry| entry["category"] == category));
+        let Some(option) = option else {
+            if category == "model" {
+                self.call(
+                    id,
+                    "session/set_model",
+                    json!({"sessionId":session,"modelId":value}),
+                )
+                .await?;
+                return Ok(());
+            }
+            return Err(io::Error::other("agent did not advertise reasoning effort"));
+        };
+        let available = option["options"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["value"] == value
+                    || item["options"]
+                        .as_array()
+                        .is_some_and(|group| group.iter().any(|member| member["value"] == value))
+            })
+        });
+        if option["type"] != "select" || !available {
+            return Err(io::Error::other("unsupported ACP configuration choice"));
+        }
+        if option["currentValue"] == value {
+            return Ok(());
+        }
+        let key = option["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| io::Error::other("invalid ACP config ID"))?;
+        let updated = self
+            .call(
+                id,
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":key,"value":value}),
+            )
+            .await?;
+        if !updated["configOptions"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|i| i["id"] == key && i["category"] == category && i["currentValue"] == value)
+        }) {
+            return Err(io::Error::other("agent did not confirm configuration"));
+        }
+        *config = updated;
+        Ok(())
+    }
+
     async fn run(&mut self, root: PathBuf, task: &Task) -> io::Result<Option<String>> {
         let init = self
             .call(
@@ -161,28 +220,28 @@ impl Session {
         }
         let load = init["agentCapabilities"]["loadSession"] == true;
         let mut options = json!({"cwd":root,"mcpServers":[]});
-        let session = if let Some(id) = &task.resume {
+        let (session, mut config) = if let Some(id) = &task.resume {
             if !load {
                 return Err(io::Error::other("agent cannot load sessions"));
             }
             options["sessionId"] = json!(id);
-            self.call(2, "session/load", options).await?;
-            id.clone()
+            (id.clone(), self.call(2, "session/load", options).await?)
         } else {
             let created = self.call(2, "session/new", options).await?;
-            created["sessionId"]
+            let id = created["sessionId"]
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 512)
                 .ok_or_else(|| io::Error::other("missing ACP session ID"))?
-                .to_owned()
+                .to_owned();
+            (id, created)
         };
         if let Some(model) = &task.model {
-            self.call(
-                3,
-                "session/set_model",
-                json!({"sessionId":session,"modelId":model}),
-            )
-            .await?;
+            self.configure(&session, &mut config, "model", model, 3)
+                .await?;
+        }
+        if let Some(effort) = &task.effort {
+            self.configure(&session, &mut config, "thought_level", effort, 5)
+                .await?;
         }
         let mut prompt = vec![json!({"type":"text","text":task.prompt})];
         prompt.extend(task.files.iter().map(attachments::File::image));

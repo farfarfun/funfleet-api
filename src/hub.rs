@@ -292,7 +292,6 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             .effort
             .as_deref()
             .is_some_and(|e| !matches!(e, "low" | "medium" | "high"))
-        || (req.agent.acp().is_some() && req.effort.is_some())
         || req
             .title
             .as_ref()
