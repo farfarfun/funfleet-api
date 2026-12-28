@@ -724,15 +724,64 @@ async fn edit(
     Ok(Json(json!({"id":id})))
 }
 
-async fn remove(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
+async fn abort_turn(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
+    if !db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|_| INTERNAL)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    control::check(&db, &id, None)?;
+    if db
+        .execute(
+            "UPDATE sessions SET state='cancelled' WHERE thread=?1 AND state='running'",
+            [&id],
+        )
+        .map_err(|_| INTERNAL)?
+        == 0
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn remove(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    route: axum::extract::MatchedPath,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let legacy = route.as_str().starts_with("/api/v1/");
+    if !legacy
+        && !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     if db.execute("DELETE FROM sessions WHERE thread=?1 AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=1) AND NOT EXISTS(SELECT 1 FROM session_jobs WHERE thread=?1 AND body->>'status'='running')
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running'))",[&id]).map_err(|_| INTERNAL)?==0 {
         return Err(StatusCode::CONFLICT);
     }
     hub.notify();
-    Ok(Json(json!({"id":id})))
+    Ok(Json(if legacy {
+        json!({"id":id})
+    } else {
+        json!({"ok":true})
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2060,7 +2109,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
         .route("/api/sessions/{id}/pin",axum::routing::put(pin_session))
         .route("/api/sessions/{id}/summary",axum::routing::patch(patch_summary))
-        .route("/api/sessions/{id}", get(messages::detail).patch(patch_title))
+        .route("/api/sessions/{id}/abort",post(abort_turn))
+        .route("/api/sessions/{id}", get(messages::detail).patch(patch_title).delete(remove))
         .route("/api/sessions/{id}/export", get(messages::export))
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
