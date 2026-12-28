@@ -20,6 +20,8 @@ pub(super) struct Branch {
     copy_scratch: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     send_attachments: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omit_attachments: Option<bool>,
 }
 
 pub(super) async fn create(
@@ -107,7 +109,10 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             .as_ref()
             .is_none_or(|w| w == &workspace);
     let send_files = req.send_attachments == Some(true);
-    if send_files && (same_checkout || (req.message_id.is_none() && req.message_local_id.is_none()))
+    let omit_files = req.omit_attachments == Some(true);
+    if send_files && omit_files
+        || (send_files || omit_files)
+            && (same_checkout || (req.message_id.is_none() && req.message_local_id.is_none()))
     {
         return Err(bad.into());
     }
@@ -164,7 +169,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
                 .map_err(|_| INTERNAL)?
                 .as_str()
                 .map_err(|_| INTERNAL)?;
-            if stored != "[]" {
+            if stored != "[]" && !omit_files {
                 if !send_files {
                     return Err(conflict("Reference contains attachments"));
                 }
@@ -185,7 +190,9 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             let message: String = row.get(0).map_err(|_| INTERNAL)?;
             count += 1 + usize::from(!text.is_empty());
             let mut turn = json!({"user":message,"assistant":text});
-            if files.len() > start {
+            if omit_files && stored != "[]" {
+                turn["attachmentsOmitted"] = json!(true);
+            } else if files.len() > start {
                 turn["attachments"] =
                     json!(files[start..].iter().map(|f| &f.name).collect::<Vec<_>>());
             }
