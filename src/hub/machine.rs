@@ -27,3 +27,92 @@ pub(super) async fn stop(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<S
     hub.notify();
     Ok(Json(json!({"thread":thread,"state":"cancelled"})))
 }
+
+pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let machines=query(&db,"SELECT json_object('id',m.name,'namespace',?1,'seq',m.seen,'active',json('true'),
+      'createdAt',m.first_seen*1000,'updatedAt',m.seen*1000,'activeAt',m.seen*1000,
+      'metadata',json_patch(json_object('host',m.name,'platform',coalesce(m.platform,'unknown'),
+        'happyCliVersion',coalesce(m.version,'unknown'),'workspaceRoots',json(m.workspaces)),
+        json_object('displayName',n.label)),
+      'metadataVersion',coalesce(n.version,0),'runnerState',NULL,'runnerStateVersion',0)
+      FROM machines m LEFT JOIN machine_labels n ON m.name=n.machine WHERE m.seen>=unixepoch()-15 ORDER BY m.name",
+      [&hub.namespace])?;
+    Ok(Json(json!({"machines":machines})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Label {
+    display_name: String,
+}
+
+pub(super) async fn rename(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Label>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let label = body.display_name.trim();
+    if label.chars().count() > 64 || label.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    if db
+        .execute(
+            "INSERT INTO machine_labels SELECT name,nullif(?2,''),1 FROM machines WHERE name=?1
+      ON CONFLICT(machine) DO UPDATE SET label=excluded.label,version=version+1",
+            params![id, label],
+        )
+        .map_err(|_| INTERNAL)?
+        == 0
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}
+
+pub(super) async fn availability(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let installed = query(
+        &db,
+        "SELECT agents FROM machines WHERE name=?1 AND seen>=unixepoch()-15",
+        [id],
+    )?
+    .pop()
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let installed = installed.as_array().ok_or(INTERNAL)?;
+    let agents = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Pi,
+        Agent::Cursor,
+        Agent::Grok,
+        Agent::Copilot,
+        Agent::Kimi,
+        Agent::Opencode,
+        Agent::Dsh,
+        Agent::Antigravity,
+    ]
+    .map(|agent| {
+        let name = if agent == Agent::Antigravity {
+            "agy"
+        } else {
+            agent.name()
+        };
+        if installed.iter().any(|value| value == agent.name()) {
+            json!({"agent":name,"available":true})
+        } else {
+            json!({"agent":name,"available":false,"reason":"not_found"})
+        }
+    });
+    Ok(Json(json!({"agents":agents})))
+}

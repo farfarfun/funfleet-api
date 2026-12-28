@@ -244,7 +244,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>
         .map_err(|_| INTERNAL)?;
     let mut machines = query(
         &db,
-        "SELECT json_object('name',name,'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     for machine in &mut machines {
@@ -876,6 +876,13 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if [request.platform.as_deref(), request.version.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| !valid_model(s))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let plan = request.codex_plan
         && request.codex_models.is_some()
         && request.agents.contains(&Agent::Codex);
@@ -889,7 +896,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()))",
         params![
             name,
             agents,
@@ -898,7 +905,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            quotas
+            quotas,request.platform,request.version
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1128,7 +1135,8 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER);
+        CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 0 {
@@ -1460,6 +1468,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/activity", get(activity::activity))
         .route("/api/usage/quotas",get(quotas::all))
+        .route("/api/machines",get(machine::list))
+        .route("/api/machines/{id}",axum::routing::patch(machine::rename))
+        .route("/api/machines/{id}/agent-availability",get(machine::availability))
         .route("/api/machines/{id}/agent-quotas",get(quotas::one))
         .route("/api/usage/summary", get(activity::usage))
         .route("/api/storage/sqlite", get(activity::storage))

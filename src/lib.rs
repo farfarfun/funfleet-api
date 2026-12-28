@@ -122,6 +122,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    platform: Option<String>,
+    version: Option<String>,
     #[serde(default)]
     quotas: bool,
     #[serde(default)]

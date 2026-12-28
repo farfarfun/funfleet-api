@@ -437,6 +437,8 @@ async fn run_slot(
     ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        platform: Some(std::env::consts::OS.to_owned()),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         quotas: (agents.contains(&Agent::Codex) || agents.contains(&Agent::Claude))
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         codex_plan: codex_models.is_some(),
