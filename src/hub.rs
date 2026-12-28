@@ -1,7 +1,7 @@
 use super::*;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{FromRequestParts, Path, Query},
     http::{HeaderMap, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
@@ -21,7 +21,21 @@ struct Hub {
     token: String,
     runners: HashMap<String, String>,
 }
-type Shared = Arc<Hub>;
+type Registry = Arc<HashMap<String, Arc<Hub>>>;
+struct Tenant(Arc<Hub>);
+impl FromRequestParts<Registry> for Tenant {
+    type Rejection = StatusCode;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Registry,
+    ) -> Result<Self, StatusCode> {
+        state
+            .get(credential(&parts.headers)?)
+            .cloned()
+            .map(Tenant)
+            .ok_or(StatusCode::UNAUTHORIZED)
+    }
+}
 type Reply = Result<Json<Value>, StatusCode>;
 const INTERNAL: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
 
@@ -33,7 +47,7 @@ fn credential(headers: &HeaderMap) -> Result<&str, StatusCode> {
         .ok_or(StatusCode::UNAUTHORIZED)
 }
 async fn events(
-    State(hub): State<Shared>,
+    Tenant(hub): Tenant,
     h: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     hub.authorize(&h)?;
@@ -93,7 +107,7 @@ struct Filter {
     archived: Option<bool>,
 }
 
-async fn snapshot(State(hub): State<Shared>, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
+async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
     let machines = query(
@@ -137,7 +151,7 @@ struct Create {
     effort: Option<String>,
 }
 
-async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>) -> Reply {
+async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
     if uuid::Uuid::parse_str(&req.id).is_err()
         || req.model.as_ref().is_some_and(|model| {
@@ -205,7 +219,7 @@ struct Edit {
 }
 
 async fn edit(
-    State(hub): State<Shared>,
+    Tenant(hub): Tenant,
     h: HeaderMap,
     Path(id): Path<String>,
     Json(edit): Json<Edit>,
@@ -233,7 +247,7 @@ async fn edit(
     Ok(Json(json!({"id":id})))
 }
 
-async fn remove(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+async fn remove(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
     if db.execute("DELETE FROM sessions WHERE thread=?1 AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=1)
@@ -244,7 +258,7 @@ async fn remove(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>)
     Ok(Json(json!({"id":id})))
 }
 
-async fn cancel(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+async fn cancel(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
     if db.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND state IN ('queued','running','cancelled')",[&id]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
@@ -259,7 +273,7 @@ struct Decision {
 }
 
 async fn decide(
-    State(hub): State<Shared>,
+    Tenant(hub): Tenant,
     h: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<Decision>,
@@ -280,7 +294,7 @@ async fn decide(
     Ok(Json(json!({"id":id})))
 }
 
-async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>) -> Reply {
+async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(request): Json<Poll>) -> Reply {
     let token = credential(&h)?;
     let name = hub.runners.get(token).ok_or(StatusCode::UNAUTHORIZED)?;
     let mut db = hub.lock()?;
@@ -371,9 +385,18 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
     Ok(Json(task.unwrap_or(Value::Null)))
 }
 
-pub async fn hub() -> Result<(), Error> {
-    let token = env::var("FUNFLEET_TOKEN")?;
-    let config: HashMap<String, String> = serde_json::from_str(&env::var("FUNFLEET_RUNNERS")?)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Namespace {
+    token: String,
+    runners: HashMap<String, String>,
+}
+
+fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
+    let Namespace {
+        token,
+        runners: config,
+    } = namespace;
     let mut runners = HashMap::new();
     if token.len() < 32 || config.is_empty() {
         return Err("provide console and runner tokens of at least 32 characters".into());
@@ -387,7 +410,7 @@ pub async fn hub() -> Result<(), Error> {
             return Err("invalid or duplicate runner credential".into());
         }
     }
-    let db = Connection::open("funfleet.sqlite")?;
+    let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
@@ -418,6 +441,42 @@ pub async fn hub() -> Result<(), Error> {
           COMMIT;",
         )?;
     }
+    Ok(Arc::new(Hub {
+        db: Mutex::new(db),
+        changes: tokio::sync::watch::channel(0).0,
+        token,
+        runners,
+    }))
+}
+
+pub async fn hub() -> Result<(), Error> {
+    let default = Namespace {
+        token: env::var("FUNFLEET_TOKEN")?,
+        runners: serde_json::from_str(&env::var("FUNFLEET_RUNNERS")?)?,
+    };
+    let mut hubs = vec![open("funfleet.sqlite", default)?];
+    if let Ok(config) = env::var("FUNFLEET_NAMESPACES") {
+        let extra: HashMap<String, Namespace> = serde_json::from_str(&config)?;
+        for (name, namespace) in extra {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            {
+                return Err("invalid namespace name".into());
+            }
+            hubs.push(open(&format!("funfleet-{name}.sqlite"), namespace)?);
+        }
+    }
+    let mut registry = HashMap::new();
+    for hub in hubs {
+        for key in std::iter::once(&hub.token).chain(hub.runners.keys()) {
+            if registry.insert(key.clone(), hub.clone()).is_some() {
+                return Err("duplicate namespace credential".into());
+            }
+        }
+    }
     let app = Router::new()
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
@@ -426,12 +485,7 @@ pub async fn hub() -> Result<(), Error> {
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
         .route("/api/v1/poll", post(poll))
-        .with_state(Arc::new(Hub {
-            db: Mutex::new(db),
-            changes: tokio::sync::watch::channel(0).0,
-            token,
-            runners,
-        }))
+        .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7310").await?;
     println!("FunFleet http://127.0.0.1:7310");

@@ -66,6 +66,7 @@ async fn execute(
     for key in [
         "FUNFLEET_TOKEN",
         "FUNFLEET_RUNNERS",
+        "FUNFLEET_NAMESPACES",
         "FUNFLEET_RUNNER_TOKEN",
     ] {
         cmd.env_remove(key);
@@ -189,6 +190,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
             .arg("--version")
             .env_remove("FUNFLEET_RUNNER_TOKEN")
             .env_remove("FUNFLEET_TOKEN")
+            .env_remove("FUNFLEET_NAMESPACES")
             .env_remove("FUNFLEET_RUNNERS");
         if matches!(
             funfleet_core::capture(check, "", 4096, Duration::from_secs(5)).await,
