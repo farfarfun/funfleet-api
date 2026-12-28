@@ -430,10 +430,9 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
                 !valid_model(model)
             }
         })
-        || req
-            .effort
-            .as_deref()
-            .is_some_and(|e| !matches!(e, "low" | "medium" | "high"))
+        || req.effort.as_deref().is_some_and(|e| {
+            !matches!(e, "low" | "medium" | "high") && !(req.agent == Agent::Codex && e == "xhigh")
+        })
         || req
             .title
             .as_ref()
