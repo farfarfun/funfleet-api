@@ -227,7 +227,48 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
     if agents.is_empty() {
         return Err("no supported agents found on PATH".into());
     }
+    let mut roots: std::collections::BTreeMap<String, PathBuf> =
+        serde_json::from_str(&env::var("FUNFLEET_WORKSPACES").unwrap_or_else(|_| "{}".into()))?;
+    for (alias, path) in &mut roots {
+        if alias.len() > 64
+            || alias.trim().is_empty()
+            || alias.chars().any(char::is_control)
+            || !path.is_absolute()
+            || !path.is_dir()
+        {
+            return Err("invalid workspace alias or directory".into());
+        }
+        *path = path.canonicalize()?;
+    }
+    if roots.insert("default".into(), root).is_some() || roots.len() > 64 {
+        return Err("reserved or excessive workspace aliases".into());
+    }
+    let parallel = env::var("FUNFLEET_PARALLEL")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<u8>()?;
+    if !(1..=4).contains(&parallel) {
+        return Err("FUNFLEET_PARALLEL must be 1 to 4".into());
+    }
+    futures_util::future::try_join_all(
+        (0..parallel)
+            .map(|_| run_slot(&roots, &client, &endpoint, &token, agents.clone(), parallel)),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn run_slot(
+    roots: &std::collections::BTreeMap<String, PathBuf>,
+    client: &Client,
+    endpoint: &Url,
+    token: &str,
+    agents: Vec<Agent>,
+    parallel: u8,
+) -> Result<(), Error> {
+    let root = &roots["default"];
     let mut pending = Poll {
+        workspaces: Some(roots.keys().cloned().collect()),
+        parallel: Some(parallel),
         project: env::var("FUNFLEET_PROJECT").as_deref() == Ok("1") && root.join(".git").exists(),
         result: None,
         agents,
@@ -250,7 +291,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
         }
         let response = client
             .post(endpoint.clone())
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .json(&pending)
             .send()
             .await;
@@ -279,11 +320,20 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
                         && let Ok(job) =
                             serde_json::from_value::<project::Request>(next["project"].clone())
                     {
-                        pending.result = Some(project::read(&root, job).await);
+                        pending.result = Some(project::read(root, job).await);
                     }
                     if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()
                     {
+                        let Some(root) = roots.get(&task.workspace) else {
+                            pending.report = Some(Report {
+                                id: task.id,
+                                success: false,
+                                output: "workspace unavailable".into(),
+                                resume: None,
+                            });
+                            continue;
+                        };
                         pending.busy = true;
                         pending.progress = Some(Progress {
                             ask: None,
@@ -298,7 +348,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
                             asks: asks.clone(),
                             decisions: decisions.clone(),
                         };
-                        worker = Some(tokio::spawn(execute(root.clone(), task, tx, approval)));
+                        worker = Some(tokio::spawn(execute(root.to_owned(), task, tx, approval)));
                     }
                 }
             }

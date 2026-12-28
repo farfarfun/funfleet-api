@@ -108,7 +108,7 @@ impl Console {
         if !wake && target["active"] != 1 {
             return Err("inactive session, use --wake to resume".into());
         }
-        self.send(json!({"thread":id,"machine":target["machine"],"agent":target["agent"],"prompt":prompt})).await
+        self.send(json!({"thread":id,"machine":target["machine"],"workspace":target["workspace"],"agent":target["agent"],"prompt":prompt})).await
     }
 
     pub async fn spawn(

@@ -62,6 +62,7 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    workspace: String,
     #[serde(default)]
     files: Vec<attachments::File>,
     model: Option<String>,
@@ -82,6 +83,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    workspaces: Option<Vec<String>>,
+    parallel: Option<u8>,
     #[serde(default)]
     project: bool,
     result: Option<project::ResultData>,
