@@ -14,6 +14,7 @@ mod receipts;
 mod scratch;
 mod settings;
 mod steer;
+mod telegram;
 use super::*;
 use axum::{
     Json, Router,
@@ -906,6 +907,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         github::init(&db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS title_settings(id INTEGER PRIMARY KEY, policy TEXT NOT NULL);
             INSERT OR IGNORE INTO title_settings VALUES(1,'allow_rename');")?;
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
@@ -989,6 +991,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/peer", post(peer::tool))
+        .route("/api/bind", post(telegram::bind))
         .route("/api/auth", post(auth::exchange))
         .route(
             "/api/settings/github-credential",

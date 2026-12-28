@@ -653,6 +653,7 @@ fn agent_command(agent: Agent) -> Command {
     for key in [
         "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_GITHUB_KEY",
+        "TELEGRAM_BOT_TOKEN",
         "FUNFLEET_TOKEN",
         "FUNFLEET_RUNNERS",
         "FUNFLEET_NAMESPACES",

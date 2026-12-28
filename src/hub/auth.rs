@@ -20,6 +20,8 @@ struct Claims {
 pub(super) struct Login {
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
+    #[serde(rename = "initData")]
+    init_data: Option<String>,
     #[serde(rename = "cloudflareAccess")]
     cloudflare: Option<bool>,
 }
@@ -32,7 +34,13 @@ pub(super) async fn exchange(
     State(registry): State<Registry>,
     h: HeaderMap,
     Json(login): Json<Login>,
-) -> Result<impl axum::response::IntoResponse, StatusCode> {
+) -> telegram::LoginResult {
+    if let Some(raw) = login.init_data {
+        if login.access_token.is_some() || login.cloudflare.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return telegram::login(&registry, &raw, None);
+    }
     let hub = match (login.access_token, login.cloudflare) {
         (Some(token), None) => registry
             .get(&token)
@@ -44,6 +52,11 @@ pub(super) async fn exchange(
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    issue(hub, json!({"id":1,"firstName":"Web User"}))
+}
+
+pub(super) fn issue(hub: &Hub, user: Value) -> telegram::LoginResult {
+    use axum::response::IntoResponse;
     let iat = now().ok_or(INTERNAL)?;
     let claims = Claims {
         uid: 1,
@@ -56,10 +69,9 @@ pub(super) async fn exchange(
     let signature = B64.encode(hmac::sign(&hub.signer, input.as_bytes()).as_ref());
     Ok((
         [("cache-control", "no-store")],
-        Json(
-            json!({"token":format!("{input}.{signature}"),"user":{"id":1,"firstName":"Web User"}}),
-        ),
-    ))
+        Json(json!({"token":format!("{input}.{signature}"),"user":user})),
+    )
+        .into_response())
 }
 
 fn claims(token: &str) -> Option<Claims> {

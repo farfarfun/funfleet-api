@@ -349,7 +349,7 @@ impl Console {
                 .send()
         };
         let result=async {
-            let mut child=tokio::process::Command::new(*program).args(args).env_remove("FUNFLEET_PEER_TOKEN").env_remove("FUNFLEET_TOKEN").env_remove("FUNFLEET_GITHUB_KEY")
+            let mut child=tokio::process::Command::new(*program).args(args).env_remove("FUNFLEET_PEER_TOKEN").env_remove("FUNFLEET_TOKEN").env_remove("FUNFLEET_GITHUB_KEY").env_remove("TELEGRAM_BOT_TOKEN")
                 .env_remove("FUNFLEET_RUNNER_TOKEN").env_remove("FUNFLEET_RUNNERS").env_remove("FUNFLEET_NAMESPACES").kill_on_drop(true).spawn()?;
             loop{
                 tokio::select!{
