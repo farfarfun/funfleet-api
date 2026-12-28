@@ -646,7 +646,9 @@ impl Console {
             let sessions = page["sessions"].as_array().ok_or("missing sessions")?;
             let mut choices = Vec::new();
             for row in sessions {
-                if row["machine"] != machine["machine"] || row["resumable"] != 1 {
+                if row["machine"] != machine["machine"]
+                    || (row["resumable"] != 1 && row["state"] != "running")
+                {
                     continue;
                 }
                 if interactive {

@@ -31,7 +31,7 @@ pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if db.execute("INSERT OR REPLACE INTO terminal_control(thread,ticket,expires)
-       SELECT id,?1,unixepoch()+30 FROM sessions WHERE thread=id AND id=?2 AND archived=0 AND machine=?3 AND native IS NOT NULL",
+       SELECT id,?1,unixepoch()+30 FROM sessions WHERE thread=id AND id=?2 AND archived=0 AND machine=?3 AND (native IS NOT NULL OR state='running')",
         params![id,thread,runner]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
     if existing.is_none() {
         hub.notify();
