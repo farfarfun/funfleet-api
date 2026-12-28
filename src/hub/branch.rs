@@ -106,27 +106,38 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     let invoked = "thread=?1 AND id NOT GLOB 'job-wake:*' AND id NOT GLOB 'hapi-receipt:*' AND (started IS NOT NULL OR
         (state='done' AND EXISTS(SELECT 1 FROM imported WHERE thread=?1)))";
     let cutoff = if req.message_id.is_some() || req.message_local_id.is_some() {
-        let n: i64 = tx
+        // Use the same ordering as the message API. A turn's final reply follows all its steers.
+        let (seq, next): (i64, Option<i64>) = tx
             .query_row(
                 &format!(
-                    "SELECT rowid FROM sessions WHERE {invoked} AND id=coalesce(?2,
-                    (SELECT delivery FROM message_keys WHERE thread=?1 AND local=?3))"
+                    "WITH inputs AS (
+                SELECT rowid*128 AS seq,id FROM sessions WHERE {invoked}
+                UNION ALL SELECT seq,id FROM rest_steers WHERE thread=?1 AND state='invoked'
+                    AND task IN (SELECT id FROM sessions WHERE {invoked})
+              ), ordered AS (SELECT seq,id,lead(seq) OVER(ORDER BY seq) AS following FROM inputs)
+              SELECT seq,following FROM ordered WHERE id=coalesce(?2,
+                (SELECT delivery FROM message_keys WHERE thread=?1 AND local=?3))"
                 ),
                 params![source, req.message_id, req.message_local_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|_| INTERNAL)?
             .ok_or(bad)?;
-        n - i64::from(req.boundary.as_deref() == Some("before"))
+        if req.boundary.as_deref() == Some("before") {
+            seq
+        } else {
+            next.unwrap_or(i64::MAX)
+        }
     } else {
         i64::MAX
     };
     let mut prompt = String::from("Previous conversation for reference (JSON lines):\n");
     {
-        let mut stmt=tx.prepare(&format!("SELECT prompt,output,files,
-            (SELECT json_group_array(json_object('title',value->>'title','status',value->>'status')) FROM json_each(tools))
-            FROM sessions WHERE {invoked} AND rowid<=?2 ORDER BY rowid")).map_err(|_|INTERNAL)?;
+        let mut stmt=tx.prepare(&format!("SELECT prompt,CASE WHEN rowid*128+127<?2 THEN output ELSE '' END,files,
+            (SELECT json_group_array(json_object('title',value->>'title','status',value->>'status')) FROM json_each(tools)),
+            (SELECT json_group_array(body ORDER BY seq) FROM rest_steers WHERE thread=?1 AND task=sessions.id AND state='invoked' AND seq<?2)
+            FROM sessions WHERE {invoked} AND rowid*128<?2 ORDER BY rowid")).map_err(|_|INTERNAL)?;
         let mut rows = stmt.query(params![source, cutoff]).map_err(|_| INTERNAL)?;
         while let Some(row) = rows.next().map_err(|_| INTERNAL)? {
             if row.get::<_, String>(2).map_err(|_| INTERNAL)? != "[]" {
@@ -141,6 +152,10 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
             let tools: String = row.get(3).map_err(|_| INTERNAL)?;
             if tools != "[]" {
                 turn["tools"] = serde_json::from_str(&tools).map_err(|_| INTERNAL)?;
+            }
+            let steering: String = row.get(4).map_err(|_| INTERNAL)?;
+            if steering != "[]" {
+                turn["steering"] = serde_json::from_str(&steering).map_err(|_| INTERNAL)?;
             }
             prompt.push_str(&turn.to_string());
             prompt.push('\n');
