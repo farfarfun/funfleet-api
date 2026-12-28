@@ -2105,6 +2105,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/api/sessions/{id}/read-state",
             axum::routing::put(read::acknowledge),
         )
+        .route("/api/sessions/{id}/blocked-ack",axum::routing::put(graph::acknowledge))
         .route("/api/activity", get(activity::activity))
         .route("/api/voice/transcription/providers",get(voice::providers))
         .route("/api/voice/transcription",post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26*1024*1024)))

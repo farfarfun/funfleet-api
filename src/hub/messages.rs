@@ -747,8 +747,10 @@ fn summaries(
         'pendingRequestKinds',json(coalesce(p.kinds,'[]')),
         'backgroundTaskCount',(SELECT count(*) FROM session_jobs WHERE thread=r.id AND body->>'status'='running'),
         'attachedJob',json((SELECT body FROM session_jobs WHERE thread=r.id ORDER BY (body->>'status'='running') DESC,rowid DESC LIMIT 1)),
-        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next),json_object('permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
-      FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id LEFT JOIN scope ON scope.id=r.id
+        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next),json_object('notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
+        'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
+        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
+      FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id LEFT JOIN session_notify n ON n.thread=r.id LEFT JOIN scope ON scope.id=r.id
       WHERE r.archived=0 AND t.active>=?2
       ORDER BY scope.score DESC,iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
       params![now,active,updated,limit,scope])
@@ -969,8 +971,10 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
             'forkedFrom',r.branch->>'source',
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id)))),
         'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
-        'model',s.model,'modelReasoningEffort',s.effort),json_object('permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
-      FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last
+        'model',s.model,'modelReasoningEffort',s.effort),json_object('notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
+        'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
+        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
+      FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last LEFT JOIN session_notify n ON n.thread=r.id
       WHERE r.id=?1 AND r.thread=r.id AND r.archived=0", params![thread,namespace])?
         .pop().ok_or(StatusCode::NOT_FOUND)
 }

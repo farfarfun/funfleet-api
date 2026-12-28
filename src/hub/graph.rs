@@ -24,7 +24,10 @@ pub(super) fn routes() -> Router<Registry> {
 }
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS work_events(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+    db.execute_batch("CREATE TABLE IF NOT EXISTS session_notify(
+        thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        status TEXT NOT NULL, note TEXT, stamp INTEGER NOT NULL, updated INTEGER NOT NULL, ack TEXT);
+        CREATE TABLE IF NOT EXISTS work_events(id TEXT PRIMARY KEY,body TEXT NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS work_retry ON work_events(json_extract(body,'$.idempotencyKey'));
         CREATE INDEX IF NOT EXISTS work_session ON work_events(json_extract(body,'$.relatedSessionId'));
         CREATE TABLE IF NOT EXISTS work_links(id TEXT PRIMARY KEY,src TEXT REFERENCES work_events(id),dst TEXT REFERENCES work_events(id),body TEXT NOT NULL);
@@ -288,6 +291,31 @@ pub(super) fn ingest(
             r.get(0)
         })
         .map_err(|_| INTERNAL)?;
+    if let Some(raw) = field("status") {
+        let brief = action.clone().or_else(|| field("summary")).map(|v| {
+            if v.encode_utf16().count() <= 160 {
+                return v;
+            }
+            let mut short = String::new();
+            let mut size = 0;
+            for c in v.chars() {
+                size += c.len_utf16();
+                if size >= 160 {
+                    break;
+                }
+                short.push(c);
+            }
+            short.push('…');
+            short
+        });
+        db.execute(
+            "INSERT INTO session_notify(thread,status,note,stamp,updated) VALUES(?1,?2,?3,?4,?4)
+          ON CONFLICT(thread) DO UPDATE SET status=excluded.status,note=excluded.note,
+          stamp=max(updated+1,excluded.stamp),updated=max(updated+1,excluded.stamp),ack=NULL",
+            params![thread, raw.to_lowercase(), brief, now()? as i64],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
     let _ = insert(
         hub,
         db,
@@ -298,6 +326,69 @@ pub(super) fn ingest(
        "idempotency_key":format!("session:{thread}:message:{task}:notify"),"expires_at":now()?+86400000}),
     )?;
     Ok(())
+}
+
+// Only dismiss a displayed footer. An approval still requires its own decision.
+pub(super) async fn acknowledge(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    Json(body): Json<Value>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let reason = body["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| (1..=500).contains(&s.encode_utf16().count()))
+        .ok_or(BAD)?;
+    let key = body["observedKey"]
+        .as_str()
+        .filter(|s| s.len() <= 256)
+        .ok_or(BAD)?;
+    let mut guard = hub.lock()?;
+    let db = guard.transaction().map_err(|_| INTERNAL)?;
+    let (stamp,status):(Option<i64>,Option<String>)=db.query_row(
+        "SELECT n.stamp,n.status FROM sessions s LEFT JOIN session_notify n ON n.thread=s.id WHERE s.id=?1 AND s.id=s.thread AND s.archived=0",
+        [&thread],|r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(MISSING)?;
+    let conflict = StatusCode::CONFLICT;
+    let stamp = stamp.ok_or(conflict)?;
+    if key != format!("notify:{stamp}")
+        || body
+            .get("observedAt")
+            .is_some_and(|at| at.as_i64() != Some(stamp))
+        || !matches!(
+            status.as_deref(),
+            Some(
+                "blocked"
+                    | "stalled"
+                    | "needs_decision"
+                    | "needs_review"
+                    | "awaiting_review"
+                    | "failed"
+                    | "error"
+                    | "pending"
+                    | "waiting"
+                    | "needs_input"
+                    | "blocked_on_operator"
+            )
+        )
+    {
+        return Err(conflict);
+    }
+    let ack = json!({"at":stamp,"reason":reason,"keys":[key]});
+    db.execute(
+        "UPDATE session_notify SET ack=?2,updated=max(updated+1,?3) WHERE thread=?1",
+        params![thread, ack.to_string(), now()? as i64],
+    )
+    .map_err(|_| INTERNAL)?;
+    db.execute(
+        "INSERT INTO broadcast(kind,target) VALUES('session-updated',?1)",
+        [thread],
+    )
+    .map_err(|_| INTERNAL)?;
+    db.commit().map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(json!({"ok":true,"blockedAck":ack})))
 }
 
 #[derive(Deserialize)]
