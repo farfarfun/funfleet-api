@@ -12,6 +12,10 @@ pub(super) struct Branch {
     workspace: Option<String>,
     worktree_name: Option<String>,
     instruction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_machine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_workspace: Option<String>,
 }
 
 pub(super) async fn create(
@@ -62,6 +66,11 @@ pub(super) async fn create(
     let (machine,workspace,original):(String,String,Option<String>)=tx.query_row(
         "SELECT machine,workspace,worktree FROM sessions WHERE id=?1 AND id=thread AND agent IN ('pi','codex','claude')",[&source],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    if req.target_machine.is_some() != req.target_workspace.is_some() {
+        return Err(bad);
+    }
+    let machine = req.target_machine.as_ref().unwrap_or(&machine);
+    let workspace = req.target_workspace.as_ref().unwrap_or(&workspace);
     if original.is_some() && !isolated {
         return Err(conflict);
     }
