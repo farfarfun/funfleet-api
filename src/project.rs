@@ -194,6 +194,7 @@ pub(super) async fn read(
             ".claude/commands",
             ".codex/skills",
             ".github/prompts",
+            ".opencode/command",
         ]),
         View::References { .. } => cmd.args([
             "ls-files",
@@ -255,7 +256,13 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
                 ("$", Some(*name))
             }
             [".claude", "skills", name, "SKILL.md"] if agent == Agent::Claude => ("/", Some(*name)),
-            [".claude", "commands", folders @ .., file] if agent == Agent::Claude => {
+            [config, commands, folders @ .., file]
+                if matches!(
+                    (agent, *config, *commands),
+                    (Agent::Claude, ".claude", "commands")
+                        | (Agent::Opencode, ".opencode", "command")
+                ) =>
+            {
                 if let Some(name) = file.strip_suffix(".md") {
                     let segments = folders.iter().copied().chain(std::iter::once(name));
                     if segments
@@ -302,6 +309,16 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
                     .unwrap_or_else(|| home.join(".claude")),
                 "/",
             ),
+            Agent::Opencode => {
+                let base = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"));
+                let dir = base.join("opencode");
+                if base.is_absolute() && !base.is_symlink() && !dir.is_symlink() {
+                    scan_user(&dir.join("command"), "/", false, &mut choices, &mut 512);
+                }
+                return choices;
+            }
             _ => return choices,
         };
         let mut remaining = 512;
