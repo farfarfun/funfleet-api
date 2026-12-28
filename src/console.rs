@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod watch;
 use super::*;
 use serde_json::{Value, json};
 
@@ -404,7 +406,7 @@ impl Console {
         .await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub async fn attach_job(
         &self,
         thread: &str,
@@ -415,30 +417,12 @@ impl Console {
         if pid == 0 || pid == std::process::id() {
             return Err("invalid target pid".into());
         }
-        // Field 22 is the kernel start tick. The command name can contain spaces and ')'.
-        let identity = || -> Result<Option<String>, Error> {
-            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                value => value?,
-            };
-            let mut fields = stat
-                .rsplit_once(')')
-                .ok_or("invalid process stat")?
-                .1
-                .split_whitespace();
-            if matches!(fields.next(), Some("Z" | "X")) {
-                return Ok(None);
-            }
-            Ok(Some(
-                fields
-                    .nth(18)
-                    .ok_or("missing process start time")?
-                    .to_owned(),
-            ))
-        };
-        let start = identity()?.ok_or("target process is not running")?;
+        let running = watch::process(pid)?;
+        if !running()? {
+            return Err("target process is not running".into());
+        }
         self.monitor_job(thread, key, options, async {
-            while identity()?.as_ref() == Some(&start) {
+            while running()? {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             eprintln!("Attached process exited, exit code unknown");
