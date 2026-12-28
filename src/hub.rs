@@ -766,6 +766,8 @@ async fn catalog(
         let commands = [
             ("help", "列出可用命令"),
             ("status", "查看当前会话设置"),
+            ("permissions", "查看 Codex 沙箱或关闭本轮协作写入"),
+            ("permission", "查看 Codex 沙箱或关闭本轮协作写入"),
             ("model", "查看或选择模型"),
             ("effort", "查看或设置推理强度"),
             ("reasoning", "查看或设置推理强度"),
