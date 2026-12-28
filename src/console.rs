@@ -374,7 +374,87 @@ impl Console {
                 inferred.extend(["--progress", "until", "--until", &deadline]);
             }
         }
-        let (mut body, end, wake) = job_options("run", &inferred)?;
+        self.monitor_job(thread, key, &inferred, async {
+            let mut command = tokio::process::Command::new(*program);
+            if detached {
+                use std::io::{Write, stderr, stdout};
+                // Only the supervisor may write to the registration pipe.
+                command.stdout(std::process::Stdio::from(stderr()));
+                eprintln!("[funfleet job run] registered");
+                stdout().write_all(b"registered\n")?;
+                stdout().flush()?;
+            }
+            let mut child = command
+                .args(args)
+                .env_remove("FUNFLEET_PEER_TOKEN")
+                .env_remove("FUNFLEET_TOKEN")
+                .env_remove("FUNFLEET_GITHUB_KEY")
+                .env_remove("TELEGRAM_BOT_TOKEN")
+                .env_remove("FUNFLEET_RUNNER_TOKEN")
+                .env_remove("FUNFLEET_RUNNERS")
+                .env_remove("FUNFLEET_NAMESPACES")
+                .kill_on_drop(true)
+                .spawn()?;
+            let status = child.wait().await?;
+            if !status.success() {
+                return Err(format!("job exited with {status}").into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn attach_job(
+        &self,
+        thread: &str,
+        key: &str,
+        pid: u32,
+        options: &[&str],
+    ) -> Result<(), Error> {
+        if pid == 0 || pid == std::process::id() {
+            return Err("invalid target pid".into());
+        }
+        // Field 22 is the kernel start tick. The command name can contain spaces and ')'.
+        let identity = || -> Result<Option<String>, Error> {
+            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                value => value?,
+            };
+            let mut fields = stat
+                .rsplit_once(')')
+                .ok_or("invalid process stat")?
+                .1
+                .split_whitespace();
+            if matches!(fields.next(), Some("Z" | "X")) {
+                return Ok(None);
+            }
+            Ok(Some(
+                fields
+                    .nth(18)
+                    .ok_or("missing process start time")?
+                    .to_owned(),
+            ))
+        };
+        let start = identity()?.ok_or("target process is not running")?;
+        self.monitor_job(thread, key, options, async {
+            while identity()?.as_ref() == Some(&start) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            eprintln!("Attached process exited, exit code unknown");
+            Ok(())
+        })
+        .await
+    }
+
+    async fn monitor_job(
+        &self,
+        thread: &str,
+        key: &str,
+        options: &[&str],
+        work: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let (mut body, end, wake) = job_options("run", options)?;
         if body.get("status").is_some() || body.get("runId").is_some() {
             return Err("run controls its own status and id".into());
         }
@@ -406,32 +486,20 @@ impl Console {
                 .json(&body)
                 .send()
         };
-        let result=async {
-            let mut command=tokio::process::Command::new(*program);
-            if detached {
-                use std::io::{Write,stderr,stdout};
-                // Only the supervisor may write to the registration pipe.
-                command.stdout(std::process::Stdio::from(stderr()));
-                eprintln!("[funfleet job run] registered {run}");
-                stdout().write_all(b"registered\n")?;
-                stdout().flush()?;
-            }
-            let mut child=command.args(args).env_remove("FUNFLEET_PEER_TOKEN").env_remove("FUNFLEET_TOKEN").env_remove("FUNFLEET_GITHUB_KEY").env_remove("TELEGRAM_BOT_TOKEN")
-                .env_remove("FUNFLEET_RUNNER_TOKEN").env_remove("FUNFLEET_RUNNERS").env_remove("FUNFLEET_NAMESPACES").kill_on_drop(true).spawn()?;
-            loop{
-                tokio::select!{
-                    result=child.wait()=>return result,
-                    _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
-                        let mut heartbeat=json!({"expectedRunId":run});
-                        if let Some(end)=end{heartbeat["remaining"]=json!((end-now_ms()).max(0) as f64/1000.0);}
-                        if !patch(heartbeat).await.is_ok_and(|r|r.status().is_success()){
-                            eprintln!("Job heartbeat not acknowledged");
-                        }
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                result=&mut work=>break result,
+                _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
+                    let mut heartbeat=json!({"expectedRunId":run});
+                    if let Some(end)=end{heartbeat["remaining"]=json!((end-now_ms()).max(0) as f64/1000.0);}
+                    if !patch(heartbeat).await.is_ok_and(|r|r.status().is_success()){
+                        eprintln!("Job heartbeat not acknowledged");
                     }
                 }
             }
-        }.await;
-        let success = result.as_ref().is_ok_and(|s| s.success());
+        };
+        let success = result.is_ok();
         let terminal = json!({"expectedRunId":run,"status":if success{"completed"}else{"failed"}});
         let started = std::time::Instant::now();
         loop {
@@ -446,11 +514,7 @@ impl Console {
             }
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
-        let status = result?;
-        if !success {
-            return Err(format!("job exited with {status}").into());
-        }
-        Ok(())
+        result
     }
 }
 
