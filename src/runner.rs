@@ -273,11 +273,11 @@ async fn run_slot(
     agents: Vec<Agent>,
     parallel: u8,
 ) -> Result<(), Error> {
-    let root = &roots["default"];
     let mut pending = Poll {
         workspaces: Some(roots.keys().cloned().collect()),
         parallel: Some(parallel),
-        project: env::var("FUNFLEET_PROJECT").as_deref() == Ok("1") && root.join(".git").exists(),
+        project: env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && roots.values().any(|root| root.join(".git").exists()),
         result: None,
         agents,
         busy: false,
@@ -328,7 +328,7 @@ async fn run_slot(
                         && let Ok(job) =
                             serde_json::from_value::<project::Request>(next["project"].clone())
                     {
-                        pending.result = Some(project::read(root, job).await);
+                        pending.result = Some(project::read(roots, job).await);
                     }
                     if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()

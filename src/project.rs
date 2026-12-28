@@ -1,5 +1,5 @@
 use super::*;
-use std::{path::Path, time::Duration};
+use std::{path::PathBuf, time::Duration};
 use tokio::process::Command;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -8,6 +8,7 @@ pub(super) enum View {
     Status,
     Diff,
     Files,
+    References { workspace: String },
     Show { path: String },
     Search { query: String },
 }
@@ -15,6 +16,7 @@ pub(super) enum View {
 impl View {
     pub fn valid(&self) -> bool {
         match self {
+            View::References { workspace } => !workspace.is_empty() && workspace.len() <= 64,
             View::Show { path } => {
                 !path.is_empty()
                     && path.len() <= 1024
@@ -44,13 +46,26 @@ pub(super) struct ResultData {
     pub output: String,
 }
 
-pub(super) async fn read(root: &Path, request: Request) -> ResultData {
+pub(super) async fn read(
+    roots: &std::collections::BTreeMap<String, PathBuf>,
+    request: Request,
+) -> ResultData {
     let mut result = ResultData {
         id: request.id,
         success: false,
         output: "Project inspection disabled or invalid".into(),
     };
-    if std::env::var("FUNFLEET_PROJECT").as_deref() != Ok("1") || !request.view.valid() {
+    let alias = match &request.view {
+        View::References { workspace } => workspace.as_str(),
+        _ => "default",
+    };
+    let Some(root) = roots.get(alias) else {
+        return result;
+    };
+    if !root.join(".git").exists()
+        || std::env::var("FUNFLEET_PROJECT").as_deref() != Ok("1")
+        || !request.view.valid()
+    {
         return result;
     }
     let mut cmd = Command::new("git");
@@ -76,6 +91,13 @@ pub(super) async fn read(root: &Path, request: Request) -> ResultData {
             "--ignore-submodules=all",
             "HEAD",
             "--",
+        ]),
+        View::References { .. } => cmd.args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
         ]),
         View::Files => cmd.args(["ls-tree", "-r", "--name-only", "HEAD"]),
         View::Show { path } => cmd.args(["cat-file", "blob", &format!("HEAD:{path}")]),

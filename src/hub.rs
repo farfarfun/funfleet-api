@@ -411,6 +411,9 @@ async fn inspect(
         return Err(StatusCode::BAD_REQUEST);
     }
     if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND project AND seen>=unixepoch()-15)",[&name],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
+    if let project::View::References{workspace}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let (reply, rx) = tokio::sync::oneshot::channel();
     {
         let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
