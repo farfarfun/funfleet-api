@@ -361,6 +361,11 @@ impl Session {
         if task.agent == Agent::Opencode && self.usage.as_ref().is_some_and(|u| u.turns.is_none()) {
             self.usage = opencode_usage(&result["usage"]);
         }
+        // Let persistent servers flush the turn before the per-task process exits.
+        if capabilities["sessionCapabilities"]["close"].is_object() {
+            self.call(6, "session/close", json!({"sessionId":session}))
+                .await?;
+        }
         Ok(restore.map(|_| session))
     }
 }
