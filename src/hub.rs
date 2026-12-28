@@ -36,6 +36,7 @@ struct Inspection {
 }
 
 struct Hub {
+    read_scope: String,
     namespace: String,
     signer: ring::hmac::Key,
     owner: bool,
@@ -207,7 +208,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'question',question,'details',details,'machine',machine,'agent',agent,'thread',thread)
         FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
     Ok(Json(
-        json!({"owner":hub.owner,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -866,7 +867,16 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
             INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
     }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS read_scope(id INTEGER PRIMARY KEY, scope TEXT NOT NULL);",
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO read_scope VALUES(1,?1)",
+        [uuid::Uuid::new_v4().to_string()],
+    )?;
+    let read_scope = db.query_row("SELECT scope FROM read_scope WHERE id=1", [], |r| r.get(0))?;
     Ok(Arc::new(Hub {
+        read_scope,
         namespace: name.to_owned(),
         signer: ring::hmac::Key::generate(
             ring::hmac::HMAC_SHA256,
