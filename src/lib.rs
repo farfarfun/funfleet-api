@@ -132,6 +132,8 @@ struct Report {
 #[derive(Serialize, Deserialize)]
 struct Poll {
     #[serde(default)]
+    fork_snapshot: bool,
+    #[serde(default)]
     opencode_modes: bool,
     #[serde(default)]
     codex_fork: bool,

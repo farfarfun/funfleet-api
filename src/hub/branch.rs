@@ -105,7 +105,7 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     }
     // Imported turns have no runner start time. Never include uninvoked queued input.
     let invoked = "thread=?1 AND id NOT GLOB 'job-wake:*' AND id NOT GLOB 'hapi-receipt:*' AND (started IS NOT NULL OR
-        (state='done' AND EXISTS(SELECT 1 FROM imported WHERE thread=?1)))";
+        (state='done' AND (EXISTS(SELECT 1 FROM imported WHERE thread=?1) OR EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND branch->>'nativeFork'=1))))";
     let cutoff = if req.message_id.is_some() || req.message_local_id.is_some() {
         // Use the same ordering as the message API. A turn's final reply follows all its steers.
         let (seq, next): (i64, Option<i64>) = tx
@@ -223,4 +223,83 @@ fn launch(hub: &Hub, h: &HeaderMap, source: String, req: Branch) -> Result<Json<
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"sessionId":id})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Fork {
+    latest_completed: bool,
+}
+
+fn fork_source(db: &Connection, source: &str) -> Result<(String, String, String, i64), StatusCode> {
+    control::check(db, source, None)?;
+    db.query_row("SELECT r.machine,r.workspace,r.native,(SELECT max(rowid) FROM sessions WHERE thread=r.id)
+        FROM sessions r JOIN machines m ON m.name=r.machine
+        WHERE r.id=?1 AND r.thread=r.id AND r.agent='codex' AND r.archived=0
+        AND r.worktree IS NULL AND r.native IS NOT NULL AND m.project AND m.seen>=unixepoch()-15
+        AND r.workspace IN (SELECT value FROM json_each(m.workspaces))
+        AND NOT EXISTS(SELECT 1 FROM imported WHERE thread=r.id)
+        AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND
+            (state!='done' OR files!='[]' OR translated IS NOT NULL OR id IN (SELECT task FROM steering)))",
+        [source], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+        .optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)
+}
+
+pub(super) async fn fork(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(source): Path<String>,
+    Json(options): Json<Fork>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if !options.latest_completed {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let snapshot = {
+        let db = hub.lock()?;
+        fork_source(&db, &source)?
+    };
+    let (machine, workspace, native, _) = &snapshot;
+    let Json(result) = request_inspection(
+        &hub,
+        machine.clone(),
+        project::View::ForkSnapshot {
+            workspace: workspace.clone(),
+            native: native.clone(),
+        },
+    )
+    .await?;
+    let child = result.output;
+    if !result.success
+        || &child == native
+        || !uuid::Uuid::parse_str(&child).is_ok_and(|id| id.to_string() == child)
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    // The source may have advanced while the runner was creating the snapshot.
+    if fork_source(&tx,&source)? != snapshot || tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND agent='codex' AND native=?2 UNION ALL SELECT 1 FROM codex_continuations WHERE machine=?1 AND native=?2)",params![machine,child], |r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        return Err(StatusCode::CONFLICT);
+    }
+    let thread = uuid::Uuid::new_v4().to_string();
+    let ids = query(
+        &tx,
+        "SELECT json_quote(id) FROM sessions WHERE thread=?1 ORDER BY rowid",
+        [&source],
+    )?;
+    for id in ids {
+        let root = id.as_str() == Some(source.as_str());
+        let key = if root {
+            thread.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort)
+          SELECT ?1,?2,machine,workspace,agent,prompt,output,'done',?3,?4,model,effort FROM sessions WHERE id=?5",
+          params![key,thread,root.then_some(&child),root.then(||json!({"source":source,"nativeFork":true}).to_string()),id.as_str().ok_or(INTERNAL)?]).map_err(|_|INTERNAL)?;
+    }
+    tx.commit().map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(json!({"sessionId":thread})))
 }

@@ -467,6 +467,36 @@ async fn initialize(mut cmd: Command, plan: bool) -> io::Result<Lines> {
     Ok(io)
 }
 
+pub(super) async fn fork_snapshot(root: &std::path::Path, native: &str) -> io::Result<String> {
+    let mut cmd = runner::agent_command(Agent::Codex);
+    cmd.current_dir(root);
+    let mut io = initialize(cmd, false).await?;
+    let prior = call(
+        &mut io,
+        2,
+        "thread/read",
+        json!({"threadId":native,"includeTurns":false}),
+    )
+    .await?;
+    if prior["thread"]["id"] != native
+        || prior["thread"]["cwd"].as_str().map(std::path::Path::new) != Some(root)
+    {
+        return Err(io::Error::other("source workspace mismatch"));
+    }
+    let result = call(
+        &mut io,
+        3,
+        "thread/fork",
+        json!({"threadId":native,"cwd":root,"sandbox":"read-only","approvalPolicy":"never"}),
+    )
+    .await?;
+    result["thread"]["id"]
+        .as_str()
+        .filter(|id| *id != native && uuid::Uuid::parse_str(id).is_ok())
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("invalid fork id"))
+}
+
 pub(super) fn quota_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64

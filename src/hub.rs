@@ -1169,6 +1169,9 @@ async fn inspect(
     Json(view): Json<project::View>,
 ) -> Result<Json<project::ResultData>, StatusCode> {
     hub.authorize(&h)?;
+    if matches!(view, project::View::ForkSnapshot { .. }) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if matches!(view, project::View::Quotas) && !hub.owner {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1182,6 +1185,14 @@ async fn inspect(
     if let project::View::File{workspace,worktree,..}|project::View::Git{workspace,worktree,..}|project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
+    request_inspection(&hub, name, view).await
+}
+
+async fn request_inspection(
+    hub: &Hub,
+    name: String,
+    view: project::View,
+) -> Result<Json<project::ResultData>, StatusCode> {
     let (reply, rx) = tokio::sync::oneshot::channel();
     {
         let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
@@ -1240,6 +1251,8 @@ async fn poll(
             .filter(|item| {
                 if matches!(item.job.view, project::View::Quotas) {
                     request.quotas
+                } else if matches!(item.job.view, project::View::ForkSnapshot { .. }) {
+                    request.project && request.fork_snapshot
                 } else {
                     request.project
                 }
@@ -1910,6 +1923,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
         .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
         .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))
+        .route("/api/sessions/{id}/fork", post(branch::fork))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish))

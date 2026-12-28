@@ -476,6 +476,7 @@ async fn run_slot(
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         opencode_modes: agents.contains(&Agent::Opencode),
         codex_fork: catalog.is_some(),
+        fork_snapshot: catalog.is_some(),
         codex_plan: catalog.is_some(),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
@@ -730,7 +731,7 @@ async fn discover() -> Result<Vec<Agent>, Error> {
     Ok(agents)
 }
 
-fn agent_command(agent: Agent) -> Command {
+pub(super) fn agent_command(agent: Agent) -> Command {
     let mut cmd = Command::new(agent.binary());
 
     for key in [

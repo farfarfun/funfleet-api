@@ -6,6 +6,10 @@ use tokio::process::Command;
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
     Quotas,
+    ForkSnapshot {
+        workspace: String,
+        native: String,
+    },
     LocalHistory {
         agent: Agent,
         workspace: String,
@@ -160,7 +164,8 @@ pub(super) async fn read(
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
-        View::LocalHistory { workspace, .. }
+        View::ForkSnapshot { workspace, .. }
+        | View::LocalHistory { workspace, .. }
         | View::File { workspace, .. }
         | View::Git { workspace, .. }
         | View::References { workspace, .. }
@@ -170,6 +175,20 @@ pub(super) async fn read(
     let Some(root) = roots.get(alias) else {
         return result;
     };
+    if let View::ForkSnapshot { native, .. } = &request.view {
+        if agents.contains(&Agent::Codex)
+            && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && std::env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1")
+            && uuid::Uuid::parse_str(native).is_ok()
+            && let Ok(Ok(child)) =
+                tokio::time::timeout(Duration::from_secs(8), codex::fork_snapshot(root, native))
+                    .await
+        {
+            result.success = true;
+            result.output = child;
+        }
+        return result;
+    }
     if matches!(request.view, View::Quotas) {
         result.output.clear();
         if std::env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1") {
@@ -228,7 +247,7 @@ pub(super) async fn read(
     };
     let mut cmd = git(root);
     match &request.view {
-        View::Quotas | View::LocalHistory { .. } => unreachable!(),
+        View::ForkSnapshot { .. } | View::Quotas | View::LocalHistory { .. } => unreachable!(),
         View::File { path, limit, .. } => {
             result.output = if std::env::var("FUNFLEET_PROJECT_FILES").as_deref() != Ok("1") {
                 "access-denied".into()
