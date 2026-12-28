@@ -256,7 +256,12 @@ pub(super) async fn finish(
     )
     .map_err(|_| INTERNAL)?;
     db.execute("INSERT INTO passkey_sessions(digest,credential,origin,expires) VALUES(?1,?2,?3,unixepoch()+2592000)",params![digest(&session)?,id,s.origin]).map_err(|_|INTERNAL)?;
-    auth::issue_session(hub, json!({"id":1,"firstName":"Web User"}), Some(&session))
+    auth::issue_session(
+        hub,
+        json!({"id":1,"firstName":"Web User"}),
+        Some(&session),
+        None,
+    )
 }
 
 fn digest(session: &str) -> Result<Vec<u8>, StatusCode> {
@@ -274,13 +279,18 @@ pub(super) fn refresh(registry: &Registry, h: &HeaderMap, session: &str) -> auth
     let origin = env::var("FUNFLEET_PASSKEY_ORIGIN").map_err(|_| DENIED)?;
     check_origin(h, &origin)?;
     let db = owner(registry)?.lock()?;
-    let (ns,fp):(String,String)=db.query_row("SELECT p.namespace,p.fingerprint FROM passkey_sessions s JOIN passkeys p ON s.credential=p.id
-        WHERE s.digest=?1 AND s.origin=?2 AND s.expires>unixepoch()",params![digest(session)?,origin],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(DENIED)?;
+    let (ns,fp,expires):(String,String,u64)=db.query_row("SELECT p.namespace,p.fingerprint,s.expires FROM passkey_sessions s JOIN passkeys p ON s.credential=p.id
+        WHERE s.digest=?1 AND s.origin=?2 AND s.expires>unixepoch()",params![digest(session)?,origin],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(DENIED)?;
     let hub = registry
         .values()
         .find(|h| h.namespace == ns && fingerprint(h) == fp)
         .ok_or(DENIED)?;
-    auth::issue(hub, json!({"id":1,"firstName":"Web User"}))
+    auth::issue_session(
+        hub,
+        json!({"id":1,"firstName":"Web User"}),
+        None,
+        Some(expires),
+    )
 }
 
 #[derive(Deserialize)]

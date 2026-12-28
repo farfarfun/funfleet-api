@@ -83,32 +83,42 @@ pub(super) async fn exchange(
         }
         return telegram::login(&registry, &raw, None);
     }
+    let mut deadline = None;
     let hub = match (login.access_token, login.cloudflare) {
         (Some(token), None) => registry
             .get(&token)
             .filter(|hub| hub.token == token)
             .ok_or(StatusCode::UNAUTHORIZED)?,
         (None, Some(true)) => {
-            cloudflare::verify(&h).await?;
+            deadline = Some(cloudflare::verify(&h).await?);
             registry.values().find(|hub| hub.owner).ok_or(INTERNAL)?
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    issue(hub, json!({"id":1,"firstName":"Web User"}))
+    issue_session(hub, json!({"id":1,"firstName":"Web User"}), None, deadline)
 }
 
 pub(super) fn issue(hub: &Hub, user: Value) -> LoginResult {
-    issue_session(hub, user, None)
+    issue_session(hub, user, None, None)
 }
 
-pub(super) fn issue_session(hub: &Hub, user: Value, session: Option<&str>) -> LoginResult {
+pub(super) fn issue_session(
+    hub: &Hub,
+    user: Value,
+    session: Option<&str>,
+    deadline: Option<u64>,
+) -> LoginResult {
     use axum::response::IntoResponse;
     let iat = now().ok_or(INTERNAL)?;
+    let exp = deadline.unwrap_or(u64::MAX).min(iat + LIFE);
+    if exp <= iat {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let claims = Claims {
         uid: 1,
         ns: hub.namespace.clone(),
         iat,
-        exp: iat + LIFE,
+        exp,
     };
     let payload = B64.encode(serde_json::to_vec(&claims).map_err(|_| INTERNAL)?);
     let input = format!("{HEADER}.{payload}");
@@ -152,11 +162,7 @@ pub(super) fn verify(hub: &Hub, token: &str) -> bool {
     let (Some(c), Some(now)) = (claims(token), now()) else {
         return false;
     };
-    c.uid == 1
-        && c.ns == hub.namespace
-        && c.iat <= now
-        && now < c.exp
-        && c.exp.checked_sub(c.iat) == Some(LIFE)
+    c.uid == 1 && c.ns == hub.namespace && c.iat <= now && now < c.exp && c.exp - c.iat <= LIFE
 }
 
 pub(super) fn stream_expiry(

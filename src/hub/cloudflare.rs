@@ -100,7 +100,7 @@ async fn fetch(issuer: &str) -> Result<Value, StatusCode> {
     serde_json::from_slice(&data).map_err(|_| UNAVAILABLE)
 }
 
-pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
+pub(super) async fn verify(h: &HeaderMap) -> Result<u64, StatusCode> {
     let config = |key| {
         env::var(key)
             .ok()
@@ -122,8 +122,10 @@ pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
     let issuer = format!("https://{host}");
     let aud = config("CF_ACCESS_AUD")?;
     let allow = config("CF_ACCESS_ALLOWED_EMAILS")?;
-    let jwt = h
-        .get("cf-access-jwt-assertion")
+    let mut assertions = h.get_all("cf-access-jwt-assertion").into_iter();
+    let jwt = assertions
+        .next()
+        .filter(|_| assertions.next().is_none())
         .and_then(|v| v.to_str().ok())
         .filter(|s| s.len() <= 16384)
         .ok_or(DENY)?;
@@ -150,8 +152,8 @@ pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
     let claims: Value = serde_json::from_slice(&decode(payload)?).map_err(|_| DENY)?;
     let now = auth::now().ok_or(INTERNAL)?;
     let audience = &claims["aud"];
+    let expires = claims["exp"].as_u64().filter(|t| *t > now).ok_or(DENY)?;
     if claims["iss"] != issuer
-        || claims["exp"].as_u64().is_none_or(|t| now >= t)
         || claims
             .get("nbf")
             .is_some_and(|x| x.as_u64().is_none_or(|t| t > now))
@@ -172,7 +174,7 @@ pub(super) async fn verify(h: &HeaderMap) -> Result<(), StatusCode> {
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    Ok(())
+    Ok(expires)
 }
 
 #[cfg(test)]
