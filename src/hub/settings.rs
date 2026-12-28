@@ -234,16 +234,32 @@ pub(super) async fn set_mode(
     hub.authorize(&h)?;
     let mut guard = hub.lock()?;
     let db = guard.transaction().map_err(|_| INTERNAL)?;
-    let (agent,busy):(String,bool)=db.query_row("SELECT agent,EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='running') FROM sessions WHERE id=?1 AND id=thread AND archived=0",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
-    let codex = route.as_str().ends_with("/collaboration-mode");
+    apply_mode(
+        &db,
+        &id,
+        route.as_str().ends_with("/collaboration-mode"),
+        &input.mode,
+    )?;
+    db.commit().map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
+}
+
+pub(super) fn apply_mode(
+    db: &Connection,
+    id: &str,
+    codex: bool,
+    mode: &str,
+) -> Result<(), StatusCode> {
+    let (agent,busy):(String,bool)=db.query_row("SELECT agent,EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='running') FROM sessions WHERE id=?1 AND id=thread AND archived=0",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
     if !matches!(
         (codex, agent.as_str()),
         (true, "codex") | (false, "opencode" | "claude")
-    ) || !matches!(input.mode.as_str(), "plan" | "default")
+    ) || !matches!(mode, "plan" | "default")
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    control::check(&db, &id, None)?;
+    control::check(db, id, None)?;
     if busy || !db.query_row("SELECT EXISTS(SELECT 1 FROM machines m JOIN sessions s ON s.machine=m.name WHERE s.id=?1 AND m.seen>=unixepoch()-15
         AND CASE WHEN ?2 THEN m.codex_plan AND s.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1)
           AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='queued')
@@ -252,24 +268,22 @@ pub(super) async fn set_mode(
         return Err(StatusCode::CONFLICT);
     }
     if codex {
-        if input.mode == "plan" {
-            db.execute("INSERT OR IGNORE INTO codex_plans VALUES(?1)", [&id])
+        if mode == "plan" {
+            db.execute("INSERT OR IGNORE INTO codex_plans VALUES(?1)", [id])
                 .map_err(|_| INTERNAL)?;
         } else {
-            db.execute("DELETE FROM codex_plans WHERE thread=?1", [&id])
+            db.execute("DELETE FROM codex_plans WHERE thread=?1", [id])
                 .map_err(|_| INTERNAL)?;
         }
     } else {
-        db.execute("INSERT INTO opencode_modes VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET mode=excluded.mode",params![id,input.mode]).map_err(|_|INTERNAL)?;
+        db.execute("INSERT INTO opencode_modes VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET mode=excluded.mode",params![id,mode]).map_err(|_|INTERNAL)?;
     }
     db.execute(
         "INSERT INTO broadcast(kind,target) VALUES('session-updated',?1)",
-        [&id],
+        [id],
     )
     .map_err(|_| INTERNAL)?;
-    db.commit().map_err(|_| INTERNAL)?;
-    hub.notify();
-    Ok(Json(json!({"ok":true})))
+    Ok(())
 }
 
 pub(super) async fn set_model(

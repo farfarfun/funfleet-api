@@ -806,36 +806,36 @@ async fn archive(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> R
     Ok(Json(json!({"ok":true})))
 }
 
-async fn resume(
-    tenant: Tenant,
-    h: HeaderMap,
-    path: Path<String>,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Value>), StatusCode> {
-    tenant.0.authorize(&h)?;
-    // Never silently discard an unsupported permission override.
-    if !body.is_empty()
-        && !matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Object(fields)) if fields.is_empty())
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let (status, reply) = reopen(tenant, h, path).await?;
-    if status != StatusCode::OK {
-        return Ok((status, reply));
-    }
-    Ok((
-        status,
-        Json(json!({"type":"success","sessionId":reply["sessionId"]})),
-    ))
-}
-
 async fn reopen(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(id): Path<String>,
+    route: axum::extract::MatchedPath,
+    body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
     hub.authorize(&h)?;
-    let db = hub.lock()?;
+    let resume = route.as_str().ends_with("/resume");
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Resume {
+        #[serde(default)]
+        permission_mode: Option<String>,
+    }
+    let mode = if resume && !body.is_empty() {
+        serde_json::from_slice::<Resume>(&body)
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .permission_mode
+    } else {
+        None
+    };
+    if mode
+        .as_deref()
+        .is_some_and(|value| !matches!(value, "default" | "plan"))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut guard = hub.lock()?;
+    let db = guard.transaction().map_err(|_| INTERNAL)?;
     control::check(&db, &id, None)?;
     let (archived,active,restorable,online,compatible):(bool,bool,bool,bool,bool)=db.query_row(
         "SELECT s.archived,
@@ -871,13 +871,24 @@ async fn reopen(
         if archived {
             db.execute("UPDATE sessions SET archived=0 WHERE id=?1", [&id])
                 .map_err(|_| INTERNAL)?;
-            hub.notify();
         }
     }
-    Ok((
-        StatusCode::OK,
-        Json(json!({"ok":true,"sessionId":id,"resumed":archived && !active})),
-    ))
+    if let Some(mode) = mode.as_deref() {
+        if active {
+            return Err(StatusCode::CONFLICT);
+        }
+        settings::apply_mode(&db, &id, false, mode)?;
+    }
+    db.commit().map_err(|_| INTERNAL)?;
+    if archived && !active || mode.is_some() {
+        hub.notify();
+    }
+    let result = if resume {
+        json!({"type":"success","sessionId":id})
+    } else {
+        json!({"ok":true,"sessionId":id,"resumed":archived && !active})
+    };
+    Ok((StatusCode::OK, Json(result)))
 }
 
 async fn edit(
@@ -2479,7 +2490,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/pin",axum::routing::put(pin_session))
         .route("/api/sessions/{id}/summary",axum::routing::patch(patch_summary))
         .route("/api/sessions/{id}/archive",post(archive))
-        .route("/api/sessions/{id}/resume",post(resume).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route("/api/sessions/{id}/resume",post(reopen).layer(axum::extract::DefaultBodyLimit::max(4096)))
         .route("/api/sessions/{id}/reopen",post(reopen))
         .route("/api/sessions/{id}/abort",post(abort_turn))
         .route("/api/sessions/{id}", get(messages::detail).patch(patch_title).delete(remove))
