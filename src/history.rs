@@ -217,7 +217,7 @@ fn transcripts(
     agent: Agent,
     root: &Path,
     workspace: &str,
-) -> Result<std::collections::BTreeMap<String, (History, u64, String)>, Error> {
+) -> Result<std::collections::BTreeMap<String, (History, u64, Value)>, Error> {
     let key = match agent {
         Agent::Codex => "FUNFLEET_CODEX_HISTORY",
         Agent::Pi => "FUNFLEET_PI_HISTORY",
@@ -257,7 +257,7 @@ fn transcripts(
         budget = budget
             .checked_sub(meta.len())
             .ok_or("history directory exceeds 64 MiB")?;
-        let Ok(body) = transcript(
+        let Ok((body, mut summary)) = transcript(
             agent,
             root,
             file,
@@ -274,15 +274,11 @@ fn transcripts(
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
+        summary["file"] = serde_json::json!(entry.file_name().to_string_lossy());
+        summary["cwd"] = serde_json::json!(workspace);
+        summary["modifiedAt"] = serde_json::json!(modified);
         if found
-            .insert(
-                body.native.clone(),
-                (
-                    body,
-                    modified,
-                    entry.file_name().to_string_lossy().into_owned(),
-                ),
-            )
+            .insert(body.native.clone(), (body, modified, summary))
             .is_some()
         {
             return Err("duplicate native session".into());
@@ -311,7 +307,13 @@ pub(super) async fn local_history(
         if ids.is_none() {
             let mut rows: Vec<_> = files.into_values().collect();
             rows.sort_by_key(|(_, time, _)| std::cmp::Reverse(*time));
-            return Ok(serde_json::to_string(&rows.iter().take(100).map(|(body,time,file)|serde_json::json!({"id":body.native,"messageCount":body.turns.iter().map(|turn|1+usize::from(!turn.output.is_empty())).sum::<usize>(),"title":body.turns[0].prompt.chars().take(80).collect::<String>(),"modifiedAt":time,"cwd":workspace,"file":file})).collect::<Vec<_>>())?);
+            return Ok(serde_json::to_string(
+                &rows
+                    .into_iter()
+                    .take(100)
+                    .map(|(_, _, summary)| summary)
+                    .collect::<Vec<_>>(),
+            )?);
         }
         None
     };
@@ -530,7 +532,7 @@ async fn import_at(
         _ => return Err("unsupported transcript".into()),
     };
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
-    let body = transcript(
+    let (body, _) = transcript(
         agent,
         root,
         std::fs::File::open(path)?,
@@ -593,7 +595,7 @@ fn transcript(
     workspace: Option<String>,
     images: bool,
     tools: bool,
-) -> Result<History, Error> {
+) -> Result<(History, Value), Error> {
     let root = root.canonicalize()?;
     if !file.metadata()?.is_file() || !root.is_dir() {
         return Err("expected workspace directory and transcript file".into());
@@ -604,6 +606,7 @@ fn transcript(
         return Err("transcript exceeds 16 MiB".into());
     }
     let mut native = None;
+    let mut summary = serde_json::json!({});
     if agent == Agent::Pi {
         input = pi_branch(&input)?;
     }
@@ -612,9 +615,29 @@ fn transcript(
         let row: Value = serde_json::from_str(line)?;
         let kind = row["type"].as_str().unwrap_or_default();
         let payload = &row["payload"];
+        if agent == Agent::Pi && kind != "session" {
+            summary["leafEntryId"] = row["id"].clone();
+            let field = match kind {
+                "session_info" => Some(("title", &row["name"])),
+                "model_change" => Some(("model", &row["modelId"])),
+                "thinking_level_change" => Some(("thinkingLevel", &row["thinkingLevel"])),
+                "message" if row["message"]["role"] == "assistant" => {
+                    Some(("model", &row["message"]["model"]))
+                }
+                _ => None,
+            };
+            if let Some((key, value)) = field
+                && let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                summary[key] = Value::String(text.chars().take(140).collect());
+            }
+        }
         let meta = match (agent, kind) {
             (Agent::Pi, "session") => {
-                if native.is_some() || !row["parentSession"].is_null() {
+                // A Pi fork embeds its active path. Never follow the parent file reference.
+                if native.is_some()
+                    || !(row["parentSession"].is_null() || row["parentSession"].is_string())
+                {
                     return Err("unsupported Pi fork".into());
                 }
                 Some((&row["id"], &row["cwd"]))
@@ -698,7 +721,24 @@ fn transcript(
         native: native.ok_or("missing transcript identity")?.to_string(),
         turns,
     };
-    Ok(body)
+    summary["id"] = serde_json::json!(body.native);
+    if summary["title"].is_null()
+        && let Some(first) = body.turns.first()
+    {
+        summary["title"] = Value::String(first.prompt.chars().take(80).collect());
+    }
+    if agent == Agent::Pi
+        && let Some(last) = body.turns.last()
+    {
+        summary["lastUserMessage"] = Value::String(last.prompt.chars().take(140).collect());
+    }
+    summary["messageCount"] = serde_json::json!(
+        body.turns
+            .iter()
+            .map(|turn| 1 + usize::from(!turn.output.is_empty()))
+            .sum::<usize>()
+    );
+    Ok((body, summary))
 }
 
 async fn submit(body: History, token: String, images: bool, tools: bool) -> Result<String, Error> {
