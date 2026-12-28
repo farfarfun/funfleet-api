@@ -57,6 +57,25 @@ pub async fn import_options(
     named: bool,
     flags: &[&str],
 ) -> Result<String, Error> {
+    if agent == "opencode" {
+        let ["--session", id] = flags else {
+            return Err("expected --session ses_...".into());
+        };
+        let root = if named {
+            runner::workspace_aliases()?
+                .remove(source)
+                .ok_or("unknown workspace alias")?
+        } else {
+            source.into()
+        };
+        let body = History {
+            agent: Agent::Opencode,
+            native: id.to_string(),
+            workspace: named.then(|| source.to_owned()),
+            turns: opencode(&root, path, id)?,
+        };
+        return submit(body, env::var("FUNFLEET_RUNNER_TOKEN")?, false, false).await;
+    }
     let images = flags.contains(&"--include-images");
     let tools = flags.contains(&"--include-tools");
     if flags.len() != images as usize + tools as usize {
@@ -180,6 +199,103 @@ fn inline_images(body: &Value) -> Result<Vec<attachments::File>, Error> {
         });
     }
     Ok(files)
+}
+
+fn opencode_id(id: &str) -> bool {
+    id.strip_prefix("ses_").is_some_and(|s| {
+        (1..=128).contains(&s.len())
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    })
+}
+
+fn opencode(root: &Path, path: &Path, id: &str) -> Result<Vec<Turn>, Error> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    if !opencode_id(id) || !path.is_file() || !root.is_dir() {
+        return Err("expected an OpenCode session, database and workspace".into());
+    }
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    let tx = db.transaction()?;
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    let queries = [
+        ("session","SELECT m.data->>'role',p.data->>'text' FROM message m JOIN part p ON p.message_id=m.id
+          WHERE m.session_id=?1 AND m.data->>'role' IN ('user','assistant') AND p.data->>'type'='text'
+          AND (m.data->>'role'='user' OR p.data->>'synthetic'=1 OR json_type(p.data,'$.time.end') IN ('integer','real'))
+          ORDER BY m.time_created,m.id,p.time_created,p.id"),
+        ("session_v2","SELECT m.type,CASE WHEN m.type='assistant' THEN p.value->>'text' ELSE m.data->>'text' END
+          FROM session_message m LEFT JOIN json_each(m.data,'$.content') p ON m.type='assistant'
+          WHERE m.session_id=?1 AND (m.type IN ('user','synthetic') OR (m.type='assistant' AND p.value->>'type'='text'))
+          ORDER BY m.seq,p.key")
+    ];
+    for (table, sql) in queries {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let directory: Option<String> = tx
+            .query_row(
+                &format!("SELECT directory FROM {table} WHERE id=?1"),
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(directory) = directory else { continue };
+        if !Path::new(&directory).is_absolute()
+            || Path::new(&directory).canonicalize()? != root.canonicalize()?
+        {
+            return Err("OpenCode workspace mismatch".into());
+        }
+        let mut turns = Vec::<Turn>::new();
+        let mut stmt = tx.prepare(sql)?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let role: String = row.get(0)?;
+            let text: String = row.get(1)?;
+            bytes += text.len();
+            if bytes > 16777216 || turns.len() > 500 {
+                return Err("oversized OpenCode history".into());
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            if role == "assistant" {
+                let turn = turns.last_mut().ok_or("missing OpenCode user prompt")?;
+                if !turn.output.is_empty() {
+                    turn.output.push('\n')
+                }
+                turn.output.push_str(&text);
+            } else if let Some(turn) = turns.last_mut().filter(|t| t.output.is_empty()) {
+                turn.prompt.push('\n');
+                turn.prompt.push_str(&text);
+            } else {
+                turns.push(Turn {
+                    prompt: text,
+                    output: String::new(),
+                    files: vec![],
+                    tools: vec![],
+                });
+            }
+        }
+        if turns.is_empty() {
+            continue;
+        }
+        if !history
+            .iter()
+            .zip(&turns)
+            .all(|(a, b): (&Turn, &Turn)| a.prompt == b.prompt && a.output == b.output)
+        {
+            return Err("divergent OpenCode database versions".into());
+        }
+        if turns.len() > history.len() {
+            history = turns
+        }
+    }
+    Ok(history)
 }
 
 async fn import_at(
@@ -306,6 +422,10 @@ async fn import_at(
         native: native.ok_or("missing transcript identity")?.to_string(),
         turns,
     };
+    submit(body, token, images, tools).await
+}
+
+async fn submit(body: History, token: String, images: bool, tools: bool) -> Result<String, Error> {
     if !body.valid() {
         return Err("empty, incomplete or oversized transcript".into());
     }
@@ -332,9 +452,16 @@ async fn import_at(
 
 impl History {
     pub(super) fn valid(&self) -> bool {
-        matches!(self.agent, Agent::Codex | Agent::Claude | Agent::Pi)
-            && uuid::Uuid::parse_str(&self.native).is_ok_and(|id| id.to_string() == self.native)
-            && (1..=500).contains(&self.turns.len())
+        (if self.agent == Agent::Opencode {
+            opencode_id(&self.native)
+                && self
+                    .turns
+                    .iter()
+                    .all(|t| t.files.is_empty() && t.tools.is_empty())
+        } else {
+            matches!(self.agent, Agent::Codex | Agent::Claude | Agent::Pi)
+                && uuid::Uuid::parse_str(&self.native).is_ok_and(|id| id.to_string() == self.native)
+        }) && (1..=500).contains(&self.turns.len())
             && self
                 .turns
                 .last()
