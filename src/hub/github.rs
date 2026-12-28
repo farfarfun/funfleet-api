@@ -219,6 +219,67 @@ fn rejection(previous: &Value, message: &str, now: i64) -> Option<&'static str> 
     (expires.unix_timestamp() <= now).then_some("inferred")
 }
 
+async fn rate_limited(response: reqwest::Response) -> bool {
+    match response.status().as_u16() {
+        429 => true,
+        403 => {
+            if response.headers().contains_key("retry-after")
+                || response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0")
+            {
+                return true;
+            }
+            let body = response.json::<Value>().await.unwrap_or_default();
+            let message = body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            message.contains("rate limit") || message.contains("abuse detection")
+        }
+        _ => false,
+    }
+}
+
+async fn repositories(response: reqwest::Response) -> Result<(usize, Vec<String>, bool), String> {
+    let failed = "Repository lookup failed";
+    if response.status() != StatusCode::OK {
+        let delay = response
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok());
+        return Err(if rate_limited(response).await {
+            delay
+                .map(|s| format!("GitHub rate-limited the repository check — retry in {s}s"))
+                .unwrap_or_else(|| {
+                    "GitHub rate-limited the repository check — try again later".into()
+                })
+        } else {
+            failed.into()
+        });
+    }
+    let more = response
+        .headers()
+        .get("link")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|link| link.contains("rel=\"next\""));
+    #[derive(Deserialize)]
+    struct Repository {
+        full_name: String,
+    }
+    let rows = response
+        .json::<Vec<Repository>>()
+        .await
+        .map_err(|_| failed)?;
+    Ok((
+        rows.len(),
+        rows.into_iter().take(20).map(|r| r.full_name).collect(),
+        more,
+    ))
+}
+
 async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bool) -> Status {
     let client = reqwest::Client::builder()
         .user_agent("FunFleet")
@@ -264,34 +325,37 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
         .any(|s| s == "repo" || s.starts_with("admin:"));
     let mut repos = Vec::new();
     let mut repo_error = None;
+    let mut count = None;
+    let mut more = false;
     let (result, login) = match user.status().as_u16() {
         200 => {
             #[derive(Deserialize)]
             struct Identity {
                 login: String,
             }
-            #[derive(Deserialize)]
-            struct Repository {
-                full_name: String,
-            }
             let user = user
                 .json::<Identity>()
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let visible = async {
-                client
-                    .get("https://api.github.com/user/repos?per_page=11")
-                    .bearer_auth(token)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<Vec<Repository>>()
-                    .await
+            if user.login.trim().is_empty() {
+                return Err(StatusCode::BAD_GATEWAY);
             }
-            .await;
+            let visible = match client
+                .get("https://api.github.com/user/repos?per_page=100&sort=full_name")
+                .bearer_auth(token)
+                .send()
+                .await
+            {
+                Ok(response) => repositories(response).await,
+                Err(_) => Err("Repository lookup failed".into()),
+            };
             match visible {
-                Ok(rows) => repos = rows.into_iter().map(|r| r.full_name).collect(),
-                Err(_) => repo_error = Some("Repository lookup failed"),
+                Ok((n, names, next)) => {
+                    count = Some(n);
+                    repos = names;
+                    more = next;
+                }
+                Err(error) => repo_error = Some(error),
             }
             ("valid", Some(user.login))
         }
@@ -312,33 +376,14 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
                 None,
             )
         }
-        403 => {
-            let limited = user.headers().contains_key("retry-after")
-                || user
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .is_some_and(|v| v == "0");
-            let body = user.json::<Value>().await.unwrap_or_default();
-            let message = body["message"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            return Err(
-                if limited
-                    || message.contains("secondary rate limit")
-                    || message.contains("abuse detection")
-                {
-                    StatusCode::TOO_MANY_REQUESTS
-                } else {
-                    StatusCode::BAD_GATEWAY
-                },
-            );
+        _ => {
+            return Err(if rate_limited(user).await {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::BAD_GATEWAY
+            });
         }
-        429 => return Err(StatusCode::TOO_MANY_REQUESTS),
-        _ => return Err(StatusCode::BAD_GATEWAY),
     };
-    let more = repos.len() > 10;
-    repos.truncate(10);
     let db = hub.lock()?;
     let checked: String = db
         .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
@@ -351,7 +396,7 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
         previous["confirmedExpiresAt"].clone()
     };
     let summary = json!({"configured":true,"hint":format!("••••{}",&token[token.len()-4..]),"broadScopeWarning":broad,
-      "confirmedExpiresAt":confirmed,"check":{"result":result,"expiredReason":reason,"login":login,"expiresAt":expires,"visibleRepoCount":(repo_error.is_none() && login.is_some() && !more).then_some(repos.len()),
+      "confirmedExpiresAt":confirmed,"check":{"result":result,"expiredReason":reason,"login":login,"expiresAt":expires,"visibleRepoCount":count,
       "visibleRepos":repos,"hasMoreRepos":more,"visibleReposError":repo_error,"classicScopes":scopes,"error":null,"checkedAt":checked}});
     save(&db, rev, Some(secret), Some(summary))
 }
@@ -359,6 +404,38 @@ async fn check(hub: &Hub, token: &str, secret: Vec<u8>, rev: i64, rechecking: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn repository_sample_and_rate_limit() {
+        let rows = (0..25)
+            .map(|i| json!({"full_name":format!("alice/project{i}")}))
+            .collect::<Vec<_>>();
+        let response = axum::http::Response::builder()
+            .header(
+                "link",
+                "<https://api.github.com/user/repos?page=2>; rel=\"next\"",
+            )
+            .body(json!(rows).to_string())
+            .unwrap();
+        let (n, names, more) = repositories(response.into()).await.unwrap();
+        assert_eq!((n, names.len(), more), (25, 20, true));
+        let limited = axum::http::Response::builder()
+            .status(403)
+            .header("retry-after", "60")
+            .body(String::new())
+            .unwrap();
+        assert!(
+            repositories(limited.into())
+                .await
+                .unwrap_err()
+                .ends_with("60s")
+        );
+        let body = axum::http::Response::builder()
+            .status(403)
+            .body(json!({"message":"secondary rate limit"}).to_string())
+            .unwrap();
+        assert!(rate_limited(body.into()).await);
+    }
+
     #[test]
     fn expiration_requires_rejection_and_same_token_evidence() {
         let expiry = expiration("2024-01-01 00:00:00 UTC").unwrap();
