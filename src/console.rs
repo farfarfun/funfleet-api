@@ -66,6 +66,14 @@ impl Console {
         Ok(response.error_for_status()?.json().await?)
     }
 
+    pub async fn link_pr(&self, input: &str) -> Result<String, Error> {
+        let response = self.peer_call("link_pr", json!({"input":input})).await?;
+        Ok(response["sessionId"]
+            .as_str()
+            .ok_or("missing session id")?
+            .to_owned())
+    }
+
     pub async fn spawn_member(&self, title: &str, prompt: &str) -> Result<String, Error> {
         self.spawn_with_receipt(title, prompt, false).await
     }

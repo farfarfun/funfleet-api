@@ -16,6 +16,8 @@ mod peer;
 mod quotas;
 mod read;
 mod receipts;
+mod refs;
+pub use refs::github_pr;
 mod scratch;
 mod settings;
 mod steer;
@@ -280,7 +282,7 @@ async fn snapshot(
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
@@ -1754,6 +1756,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO chat_summary VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS pr_awareness(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO pr_awareness VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS title_settings(id INTEGER PRIMARY KEY, policy TEXT NOT NULL);
             INSERT OR IGNORE INTO title_settings VALUES(1,'allow_rename');")?;
@@ -1768,6 +1771,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         [uuid::Uuid::new_v4().to_string()],
     )?;
     let read_scope = db.query_row("SELECT scope FROM read_scope WHERE id=1", [], |r| r.get(0))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS external_refs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);")?;
     sync::init(&db)?;
     Ok(Arc::new(Hub {
         read_scope,
@@ -1877,6 +1881,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/git-diff-numstat",get(session_git))
         .route("/api/sessions/{id}/git-diff-file",get(session_git))
         .route("/api/sessions/{id}/slash-commands",get(catalog))
+        .route("/api/sessions/{id}/external-refs",get(refs::get).put(refs::put))
+        .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
+        .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish))

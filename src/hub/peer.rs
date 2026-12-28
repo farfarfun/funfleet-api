@@ -34,6 +34,9 @@ pub(super) async fn tool(
         &B64.decode(signature).map_err(|_| unauthorized)?,
     )
     .map_err(|_| unauthorized)?;
+    if req["name"] == "link_pr" {
+        refs::check(&registry)?;
+    }
     let lock_after_naming = if req["name"] == "change_title" {
         let owner = registry.values().find(|h| h.owner).ok_or(INTERNAL)?;
         let db = owner.lock()?;
@@ -188,6 +191,7 @@ pub(super) async fn tool(
             result["deliveryMode"] = json!("queue");
             result
         }
+        Some("link_pr") => return refs::link(hub, &db, &caller, args),
         Some("session_job") => return jobs::tool(hub, &mut db, &caller, args),
         Some("change_title") => {
             let title = args["title"]

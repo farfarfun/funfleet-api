@@ -676,7 +676,7 @@ fn summaries(
         FROM (SELECT *,row_number() OVER(PARTITION BY thread ORDER BY since,key) n FROM requests) GROUP BY thread)
       SELECT json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
         'createdAt',r.created*1000,'lastUserMessageAt',t.last_input,'updatedAt',t.updated,'activeAt',t.updated,
-        'metadata',json_patch(json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
+        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
           'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
           CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),
@@ -902,7 +902,7 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
         'createdAt',r.created*1000,'updatedAt',stats.updated,'activeAt',stats.updated,
         'active',json(iif(stats.active,'true','false')),'thinking',json(iif(stats.thinking,'true','false')),
         'thinkingAt',stats.updated,'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),
-        'metadata',json_patch(json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'path',r.workspace,'host',r.machine,'machineId',r.machine,
+        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary))),'path',r.workspace,'host',r.machine,'machineId',r.machine,
           'flavor',r.agent,'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100))),
           CASE WHEN r.branch IS NULL THEN '{}' ELSE json_object('forkedFrom',r.branch->>'source',
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id))) END),

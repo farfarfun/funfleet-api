@@ -18,7 +18,7 @@ mod relay;
 mod runner;
 mod tools;
 mod worktree;
-pub use hub::{hub, hub_with_relay};
+pub use hub::{github_pr, hub, hub_with_relay};
 pub use runner::{doctor, managed_runner, runner, runner_control};
 use serde::{Deserialize, Serialize};
 

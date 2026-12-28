@@ -56,6 +56,12 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
           UPDATE broadcast SET kind='messages-invalidated',payload=NULL WHERE target=OLD.id AND payload IS NOT NULL;
           INSERT INTO broadcast(kind,target) VALUES('session-removed',OLD.id);
         END;
+        CREATE TEMP TRIGGER refs_insert AFTER INSERT ON external_refs BEGIN
+          INSERT INTO broadcast(kind,target) VALUES('session-updated',NEW.thread);
+        END;
+        CREATE TEMP TRIGGER refs_update AFTER UPDATE ON external_refs WHEN NEW.body!=OLD.body BEGIN
+          INSERT INTO broadcast(kind,target) VALUES('session-updated',NEW.thread);
+        END;
         CREATE TEMP TRIGGER machine_label_insert AFTER INSERT ON machine_labels BEGIN
           INSERT INTO broadcast(kind,target) VALUES('machine-updated',NEW.machine);
         END;
@@ -252,7 +258,7 @@ pub(super) async fn events(
 #[test]
 fn replay_limits_rollback_and_redaction() -> rusqlite::Result<()> {
     let db = Connection::open_in_memory()?;
-    db.execute_batch("CREATE TABLE sessions(id,thread); CREATE TABLE steering(id); CREATE TABLE machine_labels(machine);")?;
+    db.execute_batch("CREATE TABLE external_refs(thread,body); CREATE TABLE sessions(id,thread); CREATE TABLE steering(id); CREATE TABLE machine_labels(machine);")?;
     init(&db)?;
     let bounds = || {
         db.query_row("SELECT min(seq),max(seq) FROM broadcast", [], |r| {
