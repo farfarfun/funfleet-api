@@ -197,7 +197,15 @@ pub(super) async fn tool(
                 }
             }
             let Json(mut result) =
-                enqueue(hub, &tx, serde_json::from_value(input).map_err(|_| bad)?)?;
+                enqueue(hub, &tx, serde_json::from_value(input).map_err(|_| bad)?).map_err(
+                    |status| {
+                        if !spawning && !active && status == StatusCode::CONFLICT {
+                            StatusCode::FAILED_DEPENDENCY
+                        } else {
+                            status
+                        }
+                    },
+                )?;
             result["sessionId"] = result["thread"].clone();
             receipts::request(&tx, id, &caller, &agent, &args["replyVia"], &mut result)?;
             tx.commit().map_err(|_| INTERNAL)?;

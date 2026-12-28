@@ -13,6 +13,15 @@ impl std::fmt::Display for InactivePeer {
 }
 impl std::error::Error for InactivePeer {}
 
+#[derive(Debug)]
+struct ResumeFailed;
+impl std::fmt::Display for ResumeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not resume inactive session, no message queued")
+    }
+}
+impl std::error::Error for ResumeFailed {}
+
 #[derive(Default)]
 pub struct SpawnOptions<'a> {
     pub agent: Option<&'a str>,
@@ -72,6 +81,9 @@ fn session_prefix(raw: &str) -> Result<String, Error> {
 
 impl Console {
     pub fn peer_exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+        if error.is::<ResumeFailed>() {
+            return 3;
+        }
         if error.is::<InactivePeer>() {
             return 5;
         }
@@ -120,6 +132,12 @@ impl Console {
             .json(&json!({"name":name,"arguments":args}))
             .send()
             .await?;
+        if name == "ping_peer"
+            && args["wake"] == true
+            && response.status() == reqwest::StatusCode::FAILED_DEPENDENCY
+        {
+            return Err(ResumeFailed.into());
+        }
         if name == "ping_peer"
             && response.status() == reqwest::StatusCode::CONFLICT
             && args["wake"] != true
@@ -476,7 +494,18 @@ impl Console {
         if mode == "steer" {
             return Err("cannot steer this turn".into());
         }
-        self.send(json!({"thread":id,"machine":target["machine"],"workspace":target["workspace"],"agent":target["agent"],"prompt":prompt})).await
+        let result = self.send(json!({"thread":id,"machine":target["machine"],"workspace":target["workspace"],"agent":target["agent"],"prompt":prompt})).await;
+        if wake
+            && target["active"] == 0
+            && let Err(error) = &result
+            && error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|e| e.status())
+                == Some(reqwest::StatusCode::CONFLICT)
+        {
+            return Err(ResumeFailed.into());
+        }
+        result
     }
 
     pub async fn spawn(
