@@ -12,7 +12,76 @@ pub(super) struct Approval {
     pub decisions: watch::Receiver<Option<(String, bool, Option<String>)>>,
 }
 
+// shortcut: support Antigravity's single-choice form only until other schemas are verified.
+fn choice_form(params: &Value) -> Option<(&str, &Vec<Value>, bool)> {
+    let schema = &params["requestedSchema"];
+    let props = schema["properties"].as_object()?;
+    let field = props.get("q1")?;
+    if params["mode"] != "form"
+        || schema["type"] != "object"
+        || field["type"] != "string"
+        || props
+            .keys()
+            .any(|k| !matches!(k.as_str(), "q1" | "q1_other"))
+        || props
+            .values()
+            .any(|v| v["isSecret"] == true || v.get("format").is_some() || v["type"] != "string")
+        || schema["isSecret"] == true
+        || params["isSecret"] == true
+    {
+        return None;
+    }
+    let title = field["title"].as_str()?.trim();
+    let choices = field["oneOf"].as_array()?;
+    let mut labels = std::collections::HashSet::new();
+    let mut values = std::collections::HashSet::new();
+    if title.is_empty() || !(1..=32).contains(&choices.len()) {
+        return None;
+    }
+    for row in choices {
+        let label = row["title"].as_str()?.trim();
+        let value = row["const"].as_str()?;
+        if label.is_empty()
+            || label.len() > 4096
+            || value.is_empty()
+            || value.len() > 256
+            || !labels.insert(label)
+            || !values.insert(value)
+        {
+            return None;
+        }
+    }
+    Some((title, choices, props.contains_key("q1_other")))
+}
+
 impl Approval {
+    async fn form(&mut self, params: &Value) -> Value {
+        let cancel = json!({"action":"cancel"});
+        let Some((title, choices, other)) = choice_form(params) else {
+            return cancel;
+        };
+        let options = choices
+            .iter()
+            .map(|row| json!({"label":row["title"].as_str().unwrap().trim()}))
+            .collect::<Vec<_>>();
+        let Some(answer) = self
+            .ask(
+                json!({"question":title,"options":options}).to_string(),
+                true,
+            )
+            .await
+        else {
+            return cancel;
+        };
+        if let Some(index) = options.iter().position(|o| o["label"] == answer) {
+            json!({"action":"accept","content":{"q1":choices[index]["const"]}})
+        } else if other {
+            json!({"action":"accept","content":{"q1_other":answer}})
+        } else {
+            cancel
+        }
+    }
+
     async fn request(&mut self, params: &Value) -> Value {
         let denied = json!({"outcome":"cancelled"});
         let Some(options) = params["options"].as_array() else {
@@ -126,6 +195,7 @@ fn opencode_usage(value: &Value) -> Option<Usage> {
 }
 
 struct Session {
+    forms: bool,
     clock: tools::GenerationClock,
     usage: Option<Usage>,
     context: Option<(u64, u64)>,
@@ -173,6 +243,15 @@ impl Session {
                     let outcome = self.approval.request(&event["params"]).await;
                     self.clock.waited(started.elapsed());
                     json!({"jsonrpc":"2.0","id":key,"result":{"outcome":outcome}})
+                } else if self.forms
+                    && method == "session/prompt"
+                    && event["method"] == "elicitation/create"
+                    && event["params"]["sessionId"] == params["sessionId"]
+                {
+                    let started = std::time::Instant::now();
+                    let result = self.approval.form(&event["params"]).await;
+                    self.clock.waited(started.elapsed());
+                    json!({"jsonrpc":"2.0","id":key,"result":result})
                 } else {
                     json!({"jsonrpc":"2.0","id":key,"error":{"code":-32601,"message":"Unsupported request"}})
                 };
@@ -301,11 +380,15 @@ impl Session {
     }
 
     async fn run(&mut self, root: PathBuf, task: &Task) -> io::Result<Option<String>> {
+        let mut capabilities = json!({"session":{"tokenUsage":{}}});
+        if self.forms {
+            capabilities["elicitation"] = json!({"form":{}});
+        }
         let init = self
             .call(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{"session":{"tokenUsage":{}}}}),
+                json!({"protocolVersion":1,"clientCapabilities":capabilities}),
             )
             .await?;
         if init["protocolVersion"] != 1 {
@@ -386,6 +469,7 @@ pub(super) async fn execute(
 ) -> Report {
     let result = tokio::time::timeout(Duration::from_secs(300), async {
         let mut session = Session {
+            forms: task.agent == Agent::Antigravity,
             io: Lines::spawn(cmd, 1048576)?,
             clock: tools::GenerationClock::start(),
             usage: Some(Usage::default()),
@@ -431,6 +515,22 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_ambiguous_and_secret_choices() {
+        let mut request = json!({"mode":"form","requestedSchema":{"type":"object","properties":{"q1":{"title":"Color","type":"string","oneOf":[{"const":"1","title":"Blue"}]}}}});
+        assert!(choice_form(&request).is_some());
+        let field = &mut request["requestedSchema"]["properties"]["q1"];
+        field["isSecret"] = json!(true);
+        assert!(choice_form(&request).is_none());
+        let field = &mut request["requestedSchema"]["properties"]["q1"];
+        field["isSecret"] = json!(false);
+        field["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"const":"2","title":"Blue "}));
+        assert!(choice_form(&request).is_none());
+    }
 
     #[test]
     fn opencode_final_usage_includes_separate_cache_and_reasoning_counts() {
