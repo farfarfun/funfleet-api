@@ -39,6 +39,25 @@ fn credits_label(raw: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+fn pace(used: f64, minutes: Option<u64>, reset: Option<u64>, time: i64) -> Option<Value> {
+    if used == 100.0 {
+        return Some(json!({"status":"reached"}));
+    }
+    let duration = minutes?.checked_mul(60_000)? as f64;
+    let remaining = reset? as f64 - time as f64;
+    let elapsed = duration - remaining;
+    // Ignore brief bursts at the start of a window.
+    if used <= 0.0 || remaining <= 0.0 || elapsed < (duration * 0.01).clamp(60_000.0, 3_600_000.0) {
+        return None;
+    }
+    let projected = used * duration / elapsed;
+    if projected > 100.0 {
+        let until_empty = elapsed * (100.0 - used) / used;
+        return Some(json!({"status":"runsOut","at":time + until_empty.round() as i64}));
+    }
+    Some(json!({"status":if projected >= 90.0 {"tight"} else {"onTrack"}}))
+}
+
 async fn fetch(
     hub: Arc<Hub>,
     headers: HeaderMap,
@@ -127,6 +146,9 @@ async fn fetch(
                 let display =
                     group.map_or_else(|| label.clone(), |name| format!("{name} · {label}"));
                 let mut bucket = json!({"id":format!("{id}-{key}"),"label":display,"usedPercent":used,"remainingPercent":100.0-used,"resetsAt":reset});
+                if let Some(value) = pace(used, window["minutes"].as_u64(), reset, time) {
+                    bucket["pace"] = value;
+                }
                 if let Some(group) = group {
                     bucket["group"] = json!(group);
                 }
@@ -245,6 +267,26 @@ pub(super) async fn all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_only_after_a_meaningful_sample() {
+        let time = 100_000_000;
+        let sample = |used, elapsed: u64| pace(used, Some(300), Some(118_000_000 - elapsed), time);
+        assert_eq!(sample(0., 9_000_000), None);
+        assert_eq!(sample(50., 179_999), None);
+        assert_eq!(
+            sample(50., 180_000),
+            Some(json!({"status":"runsOut","at":100_180_000}))
+        );
+        assert_eq!(sample(25., 9_000_000), Some(json!({"status":"onTrack"})));
+        assert_eq!(sample(45., 9_000_000), Some(json!({"status":"tight"})));
+        assert_eq!(sample(50., 9_000_000), Some(json!({"status":"tight"})));
+        assert_eq!(sample(50., 18_000_000), None);
+        assert_eq!(
+            pace(100., None, None, time),
+            Some(json!({"status":"reached"}))
+        );
+    }
+
     #[test]
     fn credits_accept_only_numeric_fields() {
         assert_eq!(
