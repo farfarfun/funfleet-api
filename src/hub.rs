@@ -711,6 +711,59 @@ fn session_checkout(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReadFile {
+    path: String,
+    max_bytes: Option<usize>,
+}
+
+async fn session_file(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<ReadFile>,
+) -> Reply {
+    let (machine, workspace, worktree) = session_checkout(&hub, &h, &id)?;
+    let limit = query.max_bytes.unwrap_or(131072);
+    if !(1..=10485760).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Json(data) = inspect(
+        Tenant(hub),
+        h,
+        Path(machine),
+        Json(project::View::File {
+            workspace,
+            worktree,
+            path: query.path,
+            limit: limit.min(131072),
+        }),
+    )
+    .await?;
+    if !data.success {
+        let reason = match data.output.as_str() {
+            "access-denied" | "file-changed" | "too-large" | "not-regular-file" | "not-found"
+            | "outside-workspace" => data.output.as_str(),
+            _ => "read-failed",
+        };
+        return Ok(Json(
+            json!({"success":false,"error":reason,"reason":reason}),
+        ));
+    }
+    use base64::Engine;
+    let size = base64::engine::general_purpose::STANDARD
+        .decode(&data.output)
+        .map_err(|_| INTERNAL)?
+        .len();
+    if size > limit.min(131072) {
+        return Err(INTERNAL);
+    }
+    Ok(Json(
+        json!({"success":true,"content":data.output,"size":size}),
+    ))
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileSearch {
     #[serde(default)]
@@ -950,7 +1003,7 @@ async fn inspect(
     if let project::View::LocalHistory{workspace,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
-    if let project::View::Git{workspace,worktree,..}|project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if let project::View::File{workspace,worktree,..}|project::View::Git{workspace,worktree,..}|project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
     let (reply, rx) = tokio::sync::oneshot::channel();
@@ -1595,6 +1648,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 .delete(jobs::clear),
         )
         .route("/api/sessions/{id}/skills",get(catalog))
+        .route("/api/sessions/{id}/file",get(session_file))
         .route("/api/sessions/{id}/files",get(session_files))
         .route("/api/sessions/{id}/git-status",get(session_git))
         .route("/api/sessions/{id}/git-diff-numstat",get(session_git))

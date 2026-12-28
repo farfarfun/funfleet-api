@@ -11,6 +11,12 @@ pub(super) enum View {
         workspace: String,
         ids: Option<Vec<String>>,
     },
+    File {
+        workspace: String,
+        worktree: Option<String>,
+        path: String,
+        limit: usize,
+    },
     Git {
         workspace: String,
         worktree: Option<String>,
@@ -76,7 +82,17 @@ impl View {
                 }),
                 ..
             } if !valid_path(path) => false,
-            View::Git {
+            View::File { path, limit, .. }
+                if !valid_path(path) || !(1..=131072).contains(limit) =>
+            {
+                false
+            }
+            View::File {
+                workspace,
+                worktree,
+                ..
+            }
+            | View::Git {
                 workspace,
                 worktree,
                 ..
@@ -145,6 +161,7 @@ pub(super) async fn read(
     };
     let alias = match &request.view {
         View::LocalHistory { workspace, .. }
+        | View::File { workspace, .. }
         | View::Git { workspace, .. }
         | View::References { workspace, .. }
         | View::Suggestions { workspace, .. } => workspace.as_str(),
@@ -185,7 +202,11 @@ pub(super) async fn read(
     }
     let checkout;
     let root = match &request.view {
-        View::Git {
+        View::File {
+            worktree: Some(name),
+            ..
+        }
+        | View::Git {
             worktree: Some(name),
             ..
         }
@@ -208,6 +229,21 @@ pub(super) async fn read(
     let mut cmd = git(root);
     match &request.view {
         View::Quotas | View::LocalHistory { .. } => unreachable!(),
+        View::File { path, limit, .. } => {
+            result.output = if std::env::var("FUNFLEET_PROJECT_FILES").as_deref() != Ok("1") {
+                "access-denied".into()
+            } else {
+                match read_file(root, path, *limit).await {
+                    Ok(bytes) => {
+                        use base64::Engine;
+                        result.success = true;
+                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                    }
+                    Err(reason) => reason.into(),
+                }
+            };
+            return result;
+        }
         View::Git { diff: None, .. } => cmd.args([
             "status",
             "--porcelain=v2",
@@ -384,8 +420,88 @@ fn git(root: &std::path::Path) -> Command {
     cmd
 }
 
+async fn read_file(
+    root: &std::path::Path,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if !valid_path(path) {
+        return Err("outside-workspace");
+    }
+    let mut cmd = git(root);
+    cmd.args([
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        path,
+    ]);
+    let (true, paths) = funfleet_core::capture(cmd, "", 4096, Duration::from_secs(4))
+        .await
+        .map_err(|_| "read-failed")?
+    else {
+        return Err("read-failed");
+    };
+    if paths != format!("{path}\0") {
+        return Err("not-found");
+    }
+    read_regular(root, path, limit)
+}
+
+#[cfg(unix)]
+fn read_regular(root: &std::path::Path, path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    use std::{
+        fs::File,
+        io::Read,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::MetadataExt,
+        },
+    };
+    let mut file = File::open(root).map_err(|_| "access-denied")?;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let name = std::ffi::CString::new(part).map_err(|_| "outside-workspace")?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // Resolve each component relative to the held directory, even if renamed concurrently.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("access-denied");
+        }
+        // openat returned a new owned descriptor.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    let meta = file.metadata().map_err(|_| "read-failed")?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err("not-regular-file");
+    }
+    if meta.len() > limit as u64 {
+        return Err("too-large");
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read-failed")?;
+    if bytes.len() as u64 != meta.len()
+        || file.metadata().and_then(|m| m.modified()).ok() != meta.modified().ok()
+    {
+        return Err("file-changed");
+    }
+    Ok(bytes)
+}
+#[cfg(not(unix))]
+fn read_regular(_: &std::path::Path, _: &str, _: usize) -> Result<Vec<u8>, &'static str> {
+    Err("access-denied")
+}
+
 pub(super) async fn claude_command(root: &std::path::Path, prompt: &str) -> Option<String> {
-    use std::io::Read;
     if !prompt.starts_with('/')
         || std::env::var("FUNFLEET_CLAUDE_COMMANDS").as_deref() != Ok("1")
         || std::env::var("FUNFLEET_PROJECT").as_deref() != Ok("1")
@@ -405,35 +521,8 @@ pub(super) async fn claude_command(root: &std::path::Path, prompt: &str) -> Opti
         return None;
     }
     let relative = format!(".claude/commands/{}.md", name.replace(':', "/"));
-    let mut cmd = git(root);
-    cmd.args([
-        "--literal-pathspecs",
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-        &relative,
-    ]);
-    let (true, paths) = funfleet_core::capture(cmd, "", 4096, Duration::from_secs(4))
-        .await
-        .ok()?
-    else {
-        return None;
-    };
-    let (Origin::ProjectCommand, path) =
-        project_choices(root, &paths, Agent::Claude).remove(command)?
-    else {
-        return None;
-    };
-    let mut raw = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(32769)
-        .read_to_string(&mut raw)
-        .ok()?;
-    if raw.len() > 32768 || raw.contains('\0') {
+    let raw = String::from_utf8(read_file(root, &relative, 32768).await.ok()?).ok()?;
+    if raw.contains('\0') {
         return None;
     }
     expand(&raw.replace("\r\n", "\n"), args.trim_start())
@@ -465,7 +554,7 @@ fn expand(raw: &str, args: &str) -> Option<String> {
     Some(format!("Project command instructions:\n{expanded}"))
 }
 
-fn project_choices(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
+fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
     let mut choices = BTreeMap::new();
     for path in paths.split_terminator('\0') {
         let parts = path.split('/').collect::<Vec<_>>();
@@ -536,11 +625,6 @@ fn project_choices(root: &std::path::Path, paths: &str, agent: Agent) -> Choices
             );
         }
     }
-    choices
-}
-
-fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
-    let mut choices = project_choices(root, paths, agent);
     if std::env::var("FUNFLEET_USER_SUGGESTIONS").as_deref() == Ok("1")
         && let Some(home) = std::env::home_dir()
     {
