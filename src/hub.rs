@@ -1087,6 +1087,48 @@ async fn session_directory(
         }
     };
     let data = session_references(hub, h, &id).await?;
+    directory_entries(data, &prefix, true)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MachineDirectory {
+    path: String,
+    #[serde(default)]
+    include_hidden: bool,
+}
+
+async fn machine_directory(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(query): Json<MachineDirectory>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let path = query.path.strip_suffix('/').unwrap_or(&query.path);
+    if !project::valid_path(path) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (workspace, path) = path.split_once('/').unwrap_or((path, ""));
+    let Json(data) = inspect(
+        Tenant(hub),
+        h,
+        Path(name),
+        Json(project::View::References {
+            workspace: workspace.to_owned(),
+            worktree: None,
+        }),
+    )
+    .await?;
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    directory_entries(data, &prefix, query.include_hidden)
+}
+
+fn directory_entries(data: project::ResultData, prefix: &str, hidden: bool) -> Reply {
     if !data.success {
         return Ok(Json(json!({"success":false,"error":data.output})));
     }
@@ -1094,7 +1136,7 @@ async fn session_directory(
     for path in data
         .output
         .split_terminator('\0')
-        .filter_map(|s| s.strip_prefix(&prefix))
+        .filter_map(|s| s.strip_prefix(prefix))
     {
         if let Some((name, _)) = path.split_once('/') {
             entries.insert(name, "directory");
@@ -1107,6 +1149,7 @@ async fn session_directory(
     }
     let entries = entries
         .into_iter()
+        .filter(|(name, _)| hidden || !name.starts_with('.'))
         .map(|(name, kind)| json!({"name":name,"type":kind}))
         .collect::<Vec<_>>();
     Ok(Json(json!({"success":true,"entries":entries})))
@@ -2193,6 +2236,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/voice/transcription",post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26*1024*1024)))
         .route("/api/usage/quotas",get(quotas::all))
         .route("/api/machines",get(machine::list))
+        .route("/api/machines/{id}/list-directory",post(machine_directory))
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))
         .route("/api/sessions/{id}/codex-models",get(machine::codex_models))
         .route("/api/machines/{id}",axum::routing::patch(machine::rename))
