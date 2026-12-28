@@ -702,7 +702,7 @@ fn job_options(action: &str, args: &[&str]) -> Result<(Value, Option<i64>, bool)
         }
         (Some("fraction"), None)
             if body.get("total").is_some()
-                && (body.get("done").is_some() ^ body.get("remaining").is_some()) =>
+                && (body.get("done").is_some() || body.get("remaining").is_some()) =>
         {
             None
         }

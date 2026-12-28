@@ -187,6 +187,7 @@ pub(super) async fn tool(
             result["deliveryMode"] = json!("queue");
             result
         }
+        Some("session_job") => return jobs::tool(hub, &mut db, &caller, args),
         Some("change_title") => {
             let title = args["title"]
                 .as_str()

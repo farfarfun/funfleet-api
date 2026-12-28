@@ -23,7 +23,11 @@ fn check(db: &Connection, id: &str) -> Result<(), StatusCode> {
 pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
-    check(&db, &id)?;
+    read_jobs(&db, &id)
+}
+
+fn read_jobs(db: &Connection, id: &str) -> Reply {
+    check(db, id)?;
     let mut jobs = query(
         &db,
         "SELECT body FROM session_jobs WHERE thread=?1 ORDER BY body->>'heartbeatAt' DESC",
@@ -50,19 +54,36 @@ pub(super) async fn write(
     h: HeaderMap,
     method: axum::http::Method,
     Path((id, key)): Path<(String, String)>,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Reply {
     hub.authorize(&h)?;
-    let patch = method == axum::http::Method::PATCH;
+    let mut db = hub.lock()?;
+    modify(
+        &hub,
+        &mut db,
+        &id,
+        &key,
+        method == axum::http::Method::PATCH,
+        body,
+    )
+}
+
+fn modify(
+    hub: &Hub,
+    db: &mut Connection,
+    id: &str,
+    key: &str,
+    patch: bool,
+    mut body: Value,
+) -> Reply {
     let bad = StatusCode::BAD_REQUEST;
-    if matches!(key.as_str(), "." | "..")
+    if matches!(key, "." | "..")
         || !valid(&json!(key), 128)
         || key.contains(['/', '\\'])
         || !body.is_object()
     {
         return Err(bad);
     }
-    let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     check(&tx, &id)?;
     let existing = query(
@@ -201,8 +222,12 @@ pub(super) async fn clear(
 ) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
-    check(&db, &id)?;
-    if db.execute("DELETE FROM session_jobs WHERE thread=?1 AND name=?2 AND (?3 IS NULL OR body->>'runId'=?3)",params![id,key,f.expected_run_id]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
+    erase(&hub, &db, &id, &key, f.expected_run_id.as_deref())
+}
+
+fn erase(hub: &Hub, db: &Connection, id: &str, key: &str, run: Option<&str>) -> Reply {
+    check(db, id)?;
+    if db.execute("DELETE FROM session_jobs WHERE thread=?1 AND name=?2 AND (?3 IS NULL OR body->>'runId'=?3)",params![id,key,run]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
     hub.notify();
     Ok(Json(json!({"ok":true})))
 }
@@ -253,4 +278,38 @@ pub(super) fn wake(db: &mut Connection, machine: &str) -> Result<bool, StatusCod
     .map_err(|_| INTERNAL)?;
     tx.commit().map_err(|_| INTERNAL)?;
     Ok(true)
+}
+
+pub(super) fn tool(hub: &Hub, db: &mut Connection, thread: &str, args: &Value) -> Reply {
+    let bad = StatusCode::BAD_REQUEST;
+    let mut fields = args.as_object().ok_or(bad)?.clone();
+    let action = fields.remove("action").ok_or(bad)?;
+    if action == "list" && fields.is_empty() {
+        return read_jobs(db, thread);
+    }
+    let key = fields.remove("jobKey").ok_or(bad)?;
+    let key = key.as_str().ok_or(bad)?;
+    if fields
+        .get("expectedRunId")
+        .is_some_and(|run| !valid(run, 64))
+    {
+        return Err(bad);
+    }
+    match action.as_str() {
+        Some("update")
+            if fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "expectedRunId" | "done" | "remaining" | "total" | "unit" | "detail" | "status"
+                )
+            }) && fields.values().all(|v| !v.is_null()) =>
+        {
+            modify(hub, db, thread, key, true, Value::Object(fields))
+        }
+        Some("clear") => {
+            let fence: Fence = serde_json::from_value(Value::Object(fields)).map_err(|_| bad)?;
+            erase(hub, db, thread, key, fence.expected_run_id.as_deref())
+        }
+        _ => Err(bad),
+    }
 }

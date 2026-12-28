@@ -32,6 +32,12 @@ fn tools(writes: bool) -> Value {
             "required":if optional {vec![]} else {vec![field]}, "additionalProperties":false
         }}));
     }
+    tools.push(json!({"name":"session_job","description":"List, update or clear job meters for this session only. Does not launch or stop commands.",
+      "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{
+        "action":{"type":"string","enum":["list","update","clear"]},"jobKey":{"type":"string"},"expectedRunId":{"type":"string"},
+        "unit":{"type":"string"},"detail":{"type":"string"},"done":{"type":"number"},"total":{"type":"number"},"remaining":{"type":"number"},
+        "status":{"type":"string","enum":["running","failed","completed"]}
+      }}}));
     if writes {
         for (name, description, properties, required) in [
             (
