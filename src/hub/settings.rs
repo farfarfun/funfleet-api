@@ -7,6 +7,7 @@ pub(super) struct Patch {
     github_pr_awareness: Option<bool>,
     session_summary_in_chat: Option<bool>,
     session_summary_contract: Option<bool>,
+    pi_summary_contract: Option<bool>,
     translate_input_by_default: Option<bool>,
     peer_spawn_defaults: Option<Defaults>,
     agent_title_policy: Option<String>,
@@ -38,10 +39,12 @@ pub(super) fn show_summary(db: &Connection) -> Result<bool, StatusCode> {
     })
     .map_err(|_| INTERNAL)
 }
-pub(super) fn contract(db: &Connection) -> Result<bool, StatusCode> {
-    db.query_row("SELECT enabled FROM summary_contract WHERE id=1", [], |r| {
-        r.get(0)
-    })
+pub(super) fn contract(db: &Connection, id: i64) -> Result<bool, StatusCode> {
+    db.query_row(
+        "SELECT enabled FROM summary_contract WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )
     .map_err(|_| INTERNAL)
 }
 fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
@@ -52,7 +55,7 @@ fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
         .map_err(|_| INTERNAL)?;
     let defaults: Value = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
     Ok(
-        json!({"githubPrAwareness":refs::enabled(db)?,"sessionSummaryContract":contract(db)?,"sessionSummaryInChat":show_summary(db)?,
+        json!({"githubPrAwareness":refs::enabled(db)?,"sessionSummaryContract":contract(db,1)?,"piSummaryContract":contract(db,2)?,"sessionSummaryInChat":show_summary(db)?,
         "autoBridgeTransientModelErrors":false,"translateInputByDefault":translation::default_enabled(db)?,"translationAvailable":translation::available(),
         "followUpDefault":follow_up(db)?,"agentTitlePolicy":policy(db)?,
         "peerSpawnDefaults":defaults,"canEdit":owner}),
@@ -91,6 +94,7 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
             && patch.github_pr_awareness.is_none()
             && patch.session_summary_in_chat.is_none()
             && patch.session_summary_contract.is_none()
+            && patch.pi_summary_contract.is_none()
             && patch.translate_input_by_default.is_none()
             && patch
                 .peer_spawn_defaults
@@ -117,12 +121,17 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
         tx.execute("UPDATE chat_summary SET enabled=?1 WHERE id=1", [enabled])
             .map_err(|_| INTERNAL)?;
     }
-    if let Some(enabled) = patch.session_summary_contract {
-        tx.execute(
-            "UPDATE summary_contract SET enabled=?1 WHERE id=1",
-            [enabled],
-        )
-        .map_err(|_| INTERNAL)?;
+    for (id, setting) in [
+        (1, patch.session_summary_contract),
+        (2, patch.pi_summary_contract),
+    ] {
+        if let Some(enabled) = setting {
+            tx.execute(
+                "UPDATE summary_contract SET enabled=?1 WHERE id=?2",
+                params![enabled, id],
+            )
+            .map_err(|_| INTERNAL)?;
+        }
     }
     if let Some(enabled) = patch.translate_input_by_default {
         tx.execute(

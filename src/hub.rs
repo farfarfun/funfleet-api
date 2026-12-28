@@ -1221,9 +1221,9 @@ async fn poll(
     let contract = if !request.busy && request.progress.is_none() {
         let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
         let db = owner.db.lock().map_err(|_| INTERNAL)?;
-        settings::contract(&db)?
+        (settings::contract(&db, 1)?, settings::contract(&db, 2)?)
     } else {
-        false
+        (false, false)
     };
     let job = if request.project || request.quotas {
         let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
@@ -1252,7 +1252,7 @@ async fn poll(
         None
     };
     let Json(mut response) = dispatch(&hub, name, request)?;
-    if contract && matches!(response["agent"].as_str(), Some("claude" | "pi")) {
+    if (contract.0 && response["agent"] == "claude") || (contract.1 && response["agent"] == "pi") {
         response["summary_contract"] = json!(true);
     }
     if let Some(job) = job {
@@ -1777,7 +1777,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         db.execute_batch("CREATE TABLE IF NOT EXISTS translation_default(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO translation_default VALUES(1,0);")?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS summary_contract(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO summary_contract VALUES(1,0);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS summary_contract(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO summary_contract VALUES(1,0),(2,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO chat_summary VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;
