@@ -58,12 +58,20 @@ fn owner(registry: &Registry) -> Result<&Arc<Hub>, StatusCode> {
     registry.values().find(|h| h.owner).ok_or(INTERNAL)
 }
 
+fn check_origin(h: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    let mut values = h.get_all("origin").into_iter();
+    if values.next().and_then(|value| value.to_str().ok()) == Some(expected)
+        && values.next().is_none()
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
 impl Service {
     fn check(&self, h: &HeaderMap) -> Result<(), StatusCode> {
-        if h.get("origin").and_then(|v| v.to_str().ok()) != Some(self.origin.as_str()) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok(())
+        check_origin(h, &self.origin)
     }
 
     fn remember(&self, op: Ceremony, options: impl Serialize) -> Reply {
@@ -168,6 +176,7 @@ pub(super) async fn start(
     State(registry): State<Registry>,
     Extension(s): Extension<Arc<Service>>,
     h: HeaderMap,
+    _: axum::body::Bytes,
 ) -> Reply {
     s.check(&h)?;
     let db = owner(&registry)?.lock()?;
@@ -263,9 +272,7 @@ fn digest(session: &str) -> Result<Vec<u8>, StatusCode> {
 
 pub(super) fn refresh(registry: &Registry, h: &HeaderMap, session: &str) -> auth::LoginResult {
     let origin = env::var("FUNFLEET_PASSKEY_ORIGIN").map_err(|_| DENIED)?;
-    if h.get("origin").and_then(|v| v.to_str().ok()) != Some(origin.as_str()) {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    check_origin(h, &origin)?;
     let db = owner(registry)?.lock()?;
     let (ns,fp):(String,String)=db.query_row("SELECT p.namespace,p.fingerprint FROM passkey_sessions s JOIN passkeys p ON s.credential=p.id
         WHERE s.digest=?1 AND s.origin=?2 AND s.expires>unixepoch()",params![digest(session)?,origin],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(DENIED)?;
@@ -332,4 +339,15 @@ pub(super) async fn remove(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(Json(json!({"ok":true})))
+}
+
+#[test]
+fn passkeys_require_one_matching_origin() {
+    let mut h = HeaderMap::new();
+    let origin = "https://hub.example";
+    assert!(check_origin(&h, origin).is_err());
+    h.append("origin", origin.parse().unwrap());
+    assert!(check_origin(&h, origin).is_ok());
+    h.append("origin", "https://other.example".parse().unwrap());
+    assert!(check_origin(&h, origin).is_err());
 }

@@ -228,3 +228,14 @@ pub(super) async fn pairing(Tenant(hub): Tenant, h: HeaderMap) -> LoginResult {
     )
         .into_response())
 }
+
+pub(super) async fn private_response(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    use axum::http::header::{CACHE_CONTROL, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}

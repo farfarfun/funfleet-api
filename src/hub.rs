@@ -2283,6 +2283,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             .route("/api/passkey/local/login/start", post(passkeys::start))
             .route("/api/passkey/local/login/finish", post(passkeys::finish))
             .route("/api/passkey/local/logout", post(passkeys::logout))
+            .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
             .layer(axum::Extension(service));
     }
     let allow_rename = {
@@ -2305,6 +2306,10 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         }
     }
     let app = Router::new().merge(passkey_routes)
+        .route("/api/auth", post(auth::exchange))
+        .route("/api/pairing",post(auth::pairing))
+        .route("/api/bind",post(telegram::bind))
+        .route_layer(axum::middleware::map_response(auth::private_response))
         .nest("/api/work-graph", graph::routes())
         .route("/api/sessions/{id}/jobs", get(jobs::list))
         .route(
@@ -2343,7 +2348,6 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/api/devices/register",
             post(devices::register).delete(devices::unregister),
         )
-        .route("/api/bind", post(telegram::bind))
         .route("/api/telegram/webhook",post(telegram::webhook).layer(axum::extract::DefaultBodyLimit::max(65536)))
         .route("/api/sessions/{id}/uploads",post(uploads::start))
         .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)))
@@ -2357,8 +2361,6 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/messages/{message}/context",get(messages::context))
         .route("/api/sessions/{id}/messages/queued-state",post(messages::queued_state))
         .route("/api/sessions/{id}/messages/{message}",axum::routing::delete(messages::cancel))
-        .route("/api/auth", post(auth::exchange))
-        .route("/api/pairing",post(auth::pairing))
         .route(
             "/api/settings/github-credential",
             get(github::get).put(github::put).delete(github::clear),
