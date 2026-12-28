@@ -471,12 +471,17 @@ async fn fork_native(
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort,archived,usage,started,ended,created)
-          SELECT ?1,?2,machine,workspace,agent,prompt,output,'done',?3,?4,model,effort,?6 AND id=thread,
+        tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt,output,state,native,branch,model,effort,tools,archived,usage,started,ended,created)
+          SELECT ?1,?2,machine,workspace,agent,prompt,output,'done',?3,?4,model,effort,tools,?6 AND id=thread,
             CASE WHEN ?6 AND rowid>=?7 THEN usage END, CASE WHEN ?6 AND rowid>=?7 THEN started END,
             CASE WHEN ?6 AND rowid>=?7 THEN ended END, CASE WHEN ?6 THEN created ELSE unixepoch() END
             FROM sessions WHERE id=?5",
           params![key,thread,root.then_some(if rewind {native}else{&child}),root.then(||json!({"source":source,"nativeFork":true}).to_string()),id.as_str().ok_or(INTERNAL)?,rewind,cut]).map_err(|_|INTERNAL)?;
+        tx.execute(
+            "INSERT INTO codex_turns(task,turn) SELECT ?1,turn FROM codex_turns WHERE task=?2",
+            params![key, id.as_str().ok_or(INTERNAL)?],
+        )
+        .map_err(|_| INTERNAL)?;
     }
     if rewind {
         // Preserve the original native history in the archive. Keep local-id receipts to block duplicate sends.
