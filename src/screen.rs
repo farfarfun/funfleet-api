@@ -7,6 +7,12 @@ pub(super) struct Run {
     fg: Option<u32>,
     bg: Option<u32>,
     bold: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    italic: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    underline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strike: bool,
 }
 
 impl Run {
@@ -44,6 +50,7 @@ pub(super) fn parse(body: &str) -> Result<Vec<Run>, Error> {
     let invalid = "unsupported terminal control sequence";
     let mut runs = Vec::new();
     let (mut fg, mut bg, mut bold) = (None, None, false);
+    let (mut italic, mut underline, mut strike, mut inverse) = (false, false, false, false);
     for (i, part) in body.split('\x1b').enumerate() {
         let mut text = part;
         if i > 0 {
@@ -59,7 +66,19 @@ pub(super) fn parse(body: &str) -> Result<Vec<Run>, Error> {
                 .map(|v| if v.is_empty() { Ok(0u8) } else { v.parse() });
             while let Some(code) = codes.next() {
                 match code? {
-                    0 => (fg, bg, bold) = (None, None, false),
+                    0 => {
+                        (fg, bg, bold) = (None, None, false);
+                        (italic, underline, strike, inverse) = (false, false, false, false);
+                    }
+                    3 => italic = true,
+                    23 => italic = false,
+                    4 => underline = true,
+                    24 => underline = false,
+                    7 => inverse = true,
+                    27 => inverse = false,
+                    8 => return Err("concealed terminal text cannot be shared".into()),
+                    9 => strike = true,
+                    29 => strike = false,
                     1 => bold = true,
                     22 => bold = false,
                     39 => fg = None,
@@ -91,9 +110,12 @@ pub(super) fn parse(body: &str) -> Result<Vec<Run>, Error> {
         if !text.is_empty() {
             let run = Run {
                 text: text.to_owned(),
-                fg,
-                bg,
+                fg: if inverse { bg.or(Some(0)) } else { fg },
+                bg: if inverse { fg.or(Some(0xffffff)) } else { bg },
                 bold,
+                italic,
+                underline,
+                strike,
             };
             if !run.valid() || runs.len() >= 1024 {
                 return Err(invalid.into());
@@ -111,7 +133,26 @@ fn only_sgr_and_visible_text() {
     assert_eq!(runs.len(), 3);
     assert!(runs[1].bold && runs[1].fg == Some(0xff0000) && runs[1].bg == Some(0x010203));
     assert!(!runs[2].bold && runs[2].fg.is_none() && runs[2].bg.is_none());
-    for bad in ["\x1b]52;c;secret\x07", "\x1b[38;2;1m", "\x1b[2J", "\x00"] {
+    let styled = parse("\x1b[3;4;7;9;31mA\x1b[23;24;27;29mB").unwrap();
+    assert!(
+        styled[0].italic
+            && styled[0].underline
+            && styled[0].strike
+            && styled[0].bg == Some(color(1))
+    );
+    assert!(
+        !styled[1].italic
+            && !styled[1].underline
+            && !styled[1].strike
+            && styled[1].fg == Some(color(1))
+    );
+    for bad in [
+        "\x1b[8msecret",
+        "\x1b]52;c;secret\x07",
+        "\x1b[38;2;1m",
+        "\x1b[2J",
+        "\x00",
+    ] {
         assert!(parse(bad).is_err());
     }
 }

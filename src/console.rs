@@ -1105,7 +1105,7 @@ impl Console {
                     "#{pane_width}x#{pane_height}",
                     ";",
                     "capture-pane",
-                    if color { "-pe" } else { "-p" },
+                    "-pe",
                     "-t",
                     pane,
                 ])
@@ -1124,17 +1124,12 @@ impl Console {
                 let (size, body) = text
                     .split_once('\n')
                     .ok_or("missing tmux pane dimensions")?;
-                if color {
-                    let runs = screen::parse(body)?;
-                    let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
-                    publish(Some(&plain), Some(size), Some(&runs))
-                        .await?
-                        .error_for_status()?;
-                } else {
-                    publish(Some(body), Some(size), None)
-                        .await?
-                        .error_for_status()?;
-                }
+                // Keep SGR until validation even when the recipient only wants plain text.
+                let runs = screen::parse(body)?;
+                let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
+                publish(Some(&plain), Some(size), color.then_some(&runs))
+                    .await?
+                    .error_for_status()?;
             }
         };
         let outcome = tokio::select! {result=run=>result,_=tokio::signal::ctrl_c()=>Ok(())};
