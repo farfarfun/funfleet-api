@@ -237,12 +237,16 @@ pub(super) async fn chunk(
     h: HeaderMap,
     Path((thread, id)): Path<(String, String)>,
     Query(q): Query<Index>,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> UploadReply {
     hub.authorize(&h).map_err(request_error)?;
-    if body.len() > CHUNK_MAX {
-        return Err(failure("upload_chunk_too_large"));
-    }
+    let body = body.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            failure("upload_chunk_too_large")
+        } else {
+            failure("upload_invalid_chunk")
+        }
+    })?;
     if body.is_empty()
         || h.get("content-type").and_then(|v| v.to_str().ok()) != Some("application/octet-stream")
     {

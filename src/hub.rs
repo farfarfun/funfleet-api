@@ -1328,7 +1328,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         )
         .route("/api/bind", post(telegram::bind))
         .route("/api/sessions/{id}/uploads",post(uploads::start))
-        .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX+1)))
+        .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)))
         .route("/api/sessions/{id}/uploads/{upload}/finalize",post(uploads::finalize))
         .route("/api/sessions/{id}/uploads/{upload}/abort",post(uploads::abort))
         .route("/api/sessions/{id}/upload",post(uploads::upload))
