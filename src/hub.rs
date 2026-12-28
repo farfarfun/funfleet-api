@@ -7,6 +7,7 @@ mod jobs;
 mod machine;
 mod peer;
 mod read;
+mod receipts;
 mod scratch;
 mod settings;
 mod steer;
@@ -663,6 +664,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     if request.busy {
         return Ok(Json(Value::Null));
     }
+    if receipts::deliver(&mut db, name, request.parallel.unwrap_or(1).clamp(1, 4))? {
+        hub.notify();
+    }
     let nonce = request.peers.then(|| uuid::Uuid::new_v4().to_string());
     let mut task=db.query_row("UPDATE sessions SET state='running',started=unixepoch(),peer_nonce=?5 WHERE rowid=(
         SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
@@ -853,6 +857,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         ALTER TABLE sessions ADD COLUMN peer_sent INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=17; COMMIT;")?;
     }
     graph::init(&db)?;
+    receipts::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
@@ -922,6 +927,7 @@ pub async fn hub() -> Result<(), Error> {
                 .delete(jobs::clear),
         )
         .route("/api/sessions/{id}/branch", post(branch::create))
+        .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/peer", post(peer::tool))
         .route("/api/auth", post(auth::exchange))
         .route("/api/hub-settings", get(settings::get).put(settings::put))

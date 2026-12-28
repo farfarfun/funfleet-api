@@ -79,6 +79,7 @@ pub(super) async fn tool(
                 "message" => false,
                 "name" => !spawning || !args["name"].is_string(),
                 "sessionId" => spawning,
+                "replyVia" => args["replyVia"] != "hub",
                 "wake" => spawning || !args["wake"].is_boolean(),
                 _ => true,
             }) {
@@ -118,6 +119,14 @@ pub(super) async fn tool(
             }
             let Json(mut result) =
                 enqueue(hub, &tx, serde_json::from_value(input).map_err(|_| bad)?)?;
+            if args["replyVia"] == "hub" {
+                result["receipt"] = receipts::add(
+                    &tx,
+                    result["thread"].as_str().ok_or(INTERNAL)?,
+                    &caller,
+                    result["id"].as_str().ok_or(INTERNAL)?,
+                )?;
+            }
             tx.commit().map_err(|_| INTERNAL)?;
             result["sessionId"] = result["thread"].clone();
             result

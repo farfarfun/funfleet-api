@@ -44,6 +44,7 @@ fn tools(writes: bool) -> Value {
             ),
         ] {
             let mut fields = properties;
+            fields["replyVia"] = json!({"type":"string","enum":["hub"],"description":"Ask the Hub to queue the reply in this session when the peer finishes."});
             fields["message"] = json!({"type":"string"});
             tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","required":required,"properties":fields,"additionalProperties":false}}));
         }
