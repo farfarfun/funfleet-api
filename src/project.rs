@@ -205,20 +205,7 @@ pub(super) async fn read(
         }
         _ => root,
     };
-    let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotePath=false",
-        ]);
+    let mut cmd = git(root);
     match &request.view {
         View::Quotas | View::LocalHistory { .. } => unreachable!(),
         View::Git { diff: None, .. } => cmd.args([
@@ -379,7 +366,106 @@ fn description(path: &std::path::Path) -> Option<String> {
     None
 }
 
-fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
+fn git(root: &std::path::Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=false",
+        ]);
+    cmd
+}
+
+pub(super) async fn claude_command(root: &std::path::Path, prompt: &str) -> Option<String> {
+    use std::io::Read;
+    if !prompt.starts_with('/')
+        || std::env::var("FUNFLEET_CLAUDE_COMMANDS").as_deref() != Ok("1")
+        || std::env::var("FUNFLEET_PROJECT").as_deref() != Ok("1")
+        || !root.join(".git").exists()
+    {
+        return None;
+    }
+    let (command, args) = prompt
+        .split_once(char::is_whitespace)
+        .unwrap_or((prompt, ""));
+    let name = command.strip_prefix('/')?;
+    if name.len() > 256
+        || !name
+            .split(':')
+            .all(|part| hub::valid_model(part) && !part.starts_with('.'))
+    {
+        return None;
+    }
+    let relative = format!(".claude/commands/{}.md", name.replace(':', "/"));
+    let mut cmd = git(root);
+    cmd.args([
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        &relative,
+    ]);
+    let (true, paths) = funfleet_core::capture(cmd, "", 4096, Duration::from_secs(4))
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let (Origin::ProjectCommand, path) =
+        project_choices(root, &paths, Agent::Claude).remove(command)?
+    else {
+        return None;
+    };
+    let mut raw = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(32769)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() > 32768 || raw.contains('\0') {
+        return None;
+    }
+    expand(&raw.replace("\r\n", "\n"), args.trim_start())
+}
+
+// Only plain templates. Never evaluate shell substitutions or change tool permissions.
+fn expand(raw: &str, args: &str) -> Option<String> {
+    let body = if let Some(rest) = raw.strip_prefix("---\n") {
+        let (header, body) = rest.split_once("\n---\n")?;
+        if !header
+            .lines()
+            .all(|line| line.starts_with("description:") || line.starts_with("argument-hint:"))
+        {
+            return None;
+        }
+        body
+    } else {
+        raw
+    }
+    .trim();
+    if body.is_empty() || body.contains("!`") || body.contains("$ARGUMENTS[") {
+        return None;
+    }
+    let expanded = match body.matches("$ARGUMENTS").count() {
+        0 => format!("{body}\n{args}"),
+        1 => body.replacen("$ARGUMENTS", args, 1),
+        _ => return None,
+    };
+    Some(format!("Project command instructions:\n{expanded}"))
+}
+
+fn project_choices(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
     let mut choices = BTreeMap::new();
     for path in paths.split_terminator('\0') {
         let parts = path.split('/').collect::<Vec<_>>();
@@ -450,6 +536,11 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
             );
         }
     }
+    choices
+}
+
+fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
+    let mut choices = project_choices(root, paths, agent);
     if std::env::var("FUNFLEET_USER_SUGGESTIONS").as_deref() == Ok("1")
         && let Some(home) = std::env::home_dir()
     {
@@ -699,4 +790,17 @@ fn scan_user(
                 .or_insert((Origin::UserCommand, entry.path()));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn static_command_templates() {
+    assert!(expand("---\nallowed-tools: Bash\n---\nrun", "").is_none());
+    assert!(expand("!`date`", "").is_none());
+    assert!(expand("---\ndescription: incomplete", "").is_none());
+    assert!(
+        expand("check $ARGUMENTS", "$USER")
+            .unwrap()
+            .ends_with("check $USER")
+    );
 }

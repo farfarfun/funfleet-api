@@ -167,6 +167,11 @@ async fn execute(
     } else {
         root
     };
+    if task.agent == Agent::Claude
+        && let Some(expanded) = project::claude_command(&root, &task.prompt).await
+    {
+        task.prompt = expanded;
+    }
     let images = match attachments::prepare(&mut task) {
         Ok(images) => images,
         Err(err) => {
