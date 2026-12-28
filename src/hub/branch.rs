@@ -231,6 +231,7 @@ pub(super) struct Fork {
     #[serde(default)]
     latest_completed: bool,
     message_local_id: Option<String>,
+    message_id: Option<String>,
     boundary: Option<Value>,
 }
 
@@ -238,7 +239,20 @@ pub(super) struct Fork {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Preview {
     message_local_id: Option<String>,
+    message_id: Option<String>,
     intent: String,
+}
+
+fn target<'a>(
+    local: Option<&'a str>,
+    id: Option<&'a str>,
+) -> Result<Option<(&'static str, &'a str)>, StatusCode> {
+    match (local, id) {
+        (Some(_), Some(_)) => Err(StatusCode::BAD_REQUEST),
+        (Some(key), None) => Ok(Some(("messageLocalId", key))),
+        (None, Some(key)) => Ok(Some(("messageId", key))),
+        _ => Ok(None),
+    }
 }
 
 pub(super) async fn preview(
@@ -248,21 +262,16 @@ pub(super) async fn preview(
     Json(req): Json<Preview>,
 ) -> Reply {
     hub.authorize(&h)?;
+    let at = target(req.message_local_id.as_deref(), req.message_id.as_deref())?;
     if !matches!(
-        (req.intent.as_str(), req.message_local_id.as_deref()),
+        (req.intent.as_str(), at),
         ("current", None) | ("message", Some(_))
     ) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    let snapshot = fork_source(&db, &source, req.message_local_id.as_deref())?;
-    messages::fork_preview(
-        &db,
-        &source,
-        &snapshot.turn,
-        snapshot.cut,
-        req.message_local_id.as_deref(),
-    )
+    let snapshot = fork_source(&db, &source, at)?;
+    messages::fork_preview(&db, &source, &snapshot.turn, snapshot.cut, at)
 }
 
 #[derive(PartialEq)]
@@ -277,14 +286,14 @@ pub(super) struct Snapshot {
 pub(super) fn fork_source(
     db: &Connection,
     source: &str,
-    local: Option<&str>,
+    at: Option<(&str, &str)>,
 ) -> Result<Snapshot, StatusCode> {
     control::check(db, source, None)?;
-    let cut = if let Some(local) = local {
+    let cut = if let Some((kind, local)) = at {
         if local.trim().is_empty() || local.len() > 256 {
             return Err(StatusCode::BAD_REQUEST);
         }
-        db.query_row("SELECT s.rowid FROM message_keys k JOIN sessions s ON s.id=k.delivery AND s.thread=k.thread WHERE k.thread=?1 AND k.local=?2",params![source,local],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)?
+        db.query_row("SELECT rowid FROM sessions WHERE thread=?1 AND id=CASE WHEN ?3='messageId' THEN ?2 ELSE (SELECT delivery FROM message_keys WHERE thread=?1 AND local=?2) END",params![source,local,kind],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)?
     } else {
         i64::MAX
     };
@@ -326,7 +335,10 @@ pub(super) async fn fork(
 
 async fn fork_native(hub: Arc<Hub>, h: HeaderMap, source: String, options: Fork) -> Reply {
     hub.authorize(&h)?;
-    let local = options.message_local_id.as_deref();
+    let local = target(
+        options.message_local_id.as_deref(),
+        options.message_id.as_deref(),
+    )?;
     if options.latest_completed == local.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }

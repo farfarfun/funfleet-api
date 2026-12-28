@@ -582,7 +582,7 @@ pub(super) fn fork_boundary(
     db: &Connection,
     thread: &str,
     turn: &str,
-    local: Option<&str>,
+    local: Option<(&str, &str)>,
 ) -> Result<Value, StatusCode> {
     let (epoch, _, _) = metadata(db, thread)?;
     let seq: i64 = db
@@ -593,9 +593,9 @@ pub(super) fn fork_boundary(
         )
         .map_err(|_| INTERNAL)?;
     let mut boundary = json!({"v":1,"mode":"latestCompleted","epoch":epoch,"tailSeq":seq,"nativeTurnId":turn,"sourceActive":false});
-    if let Some(local) = local {
+    if let Some((field, local)) = local {
         boundary["mode"] = json!("message");
-        boundary["messageLocalId"] = json!(local);
+        boundary[field] = json!(local);
     }
     Ok(boundary)
 }
@@ -605,7 +605,7 @@ pub(super) fn fork_preview(
     thread: &str,
     turn: &str,
     cut: i64,
-    local: Option<&str>,
+    local: Option<(&str, &str)>,
 ) -> Reply {
     let boundary = fork_boundary(db, thread, turn, local)?;
     let seq = cut.saturating_mul(128);
