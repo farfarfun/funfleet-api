@@ -1093,6 +1093,25 @@ struct Decision {
     allow: bool,
 }
 
+fn resolve_approval(db: &Connection, id: &str, req: &Decision) -> Result<bool, StatusCode> {
+    if db
+        .execute(
+            "UPDATE approvals SET allow=?3,answer=?4 WHERE task=?1 AND key=?2 AND allow IS NULL AND (?3=0 OR question=(?4 IS NOT NULL))",
+            params![id, req.key, req.allow,req.answer],
+        )
+        .map_err(|_| INTERNAL)?
+        != 1
+    {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE waits SET finish=unixepoch()*1000 WHERE task=?1 AND key=?2",
+        params![id, req.key],
+    )
+    .map_err(|_| INTERNAL)?;
+    Ok(true)
+}
+
 async fn decide(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -1120,14 +1139,7 @@ async fn decide(
             .ok_or(StatusCode::CONFLICT)?;
         control::check(&db, &thread, Some(ticket))?;
     }
-    if db
-        .execute(
-            "UPDATE approvals SET allow=?3,answer=?4 WHERE task=?1 AND key=?2 AND allow IS NULL AND (?3=0 OR question=(?4 IS NOT NULL))",
-            params![id, req.key, req.allow,req.answer],
-        )
-        .map_err(|_| INTERNAL)?
-        != 1
-    {
+    if !resolve_approval(&db, &id, &req)? {
         let tx = db.transaction().map_err(|_| INTERNAL)?;
         let details:String=tx.query_row(
             "DELETE FROM optional_questions WHERE task=?1 AND key=?2
@@ -1135,28 +1147,30 @@ async fn decide(
                 WHERE old.id=?1 AND active.state='running') RETURNING details",
             params![id,req.key],|r|r.get(0)
         ).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)?;
-        if req.allow{
-            let answer=req.answer.ok_or(StatusCode::BAD_REQUEST)?;
-            let item:Value=serde_json::from_str(&details).map_err(|_|INTERNAL)?;
-            let body=json!([{"questionItemId":item["id"],"question":item["question"],"answer":answer}]);
-            let prompt=format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>");
-            if prompt.len()>16384{return Err(StatusCode::PAYLOAD_TOO_LARGE);}
+        if req.allow {
+            let answer = req.answer.ok_or(StatusCode::BAD_REQUEST)?;
+            let item: Value = serde_json::from_str(&details).map_err(|_| INTERNAL)?;
+            let body =
+                json!([{"questionItemId":item["id"],"question":item["question"],"answer":answer}]);
+            let prompt = format!(
+                "<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>"
+            );
+            if prompt.len() > 16384 {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
             let inserted=tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt)
                 SELECT ?2,r.id,r.machine,r.workspace,r.agent,?3 FROM sessions t JOIN sessions r ON r.id=t.thread
                 WHERE t.id=?1 AND r.agent='codex' AND r.archived=0 AND r.native IS NOT NULL
                 AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch())",
                 params![id,uuid::Uuid::new_v4().to_string(),prompt]).map_err(|_|INTERNAL)?;
-            if inserted!=1{return Err(StatusCode::CONFLICT);}
+            if inserted != 1 {
+                return Err(StatusCode::CONFLICT);
+            }
         }
-        tx.commit().map_err(|_|INTERNAL)?;
+        tx.commit().map_err(|_| INTERNAL)?;
         hub.notify();
         return Ok(Json(json!({"id":id})));
     }
-    db.execute(
-        "UPDATE waits SET finish=unixepoch()*1000 WHERE task=?1 AND key=?2",
-        params![id, req.key],
-    )
-    .map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"id":id})))
 }
@@ -2097,7 +2111,10 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
+        CREATE TEMP TABLE telegram_reviews(chat INTEGER PRIMARY KEY,nonce TEXT NOT NULL,task TEXT NOT NULL,key TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
+        CREATE TEMP TRIGGER clear_review AFTER DELETE ON approvals BEGIN DELETE FROM telegram_reviews WHERE task=OLD.task; END;
+        CREATE TEMP TRIGGER replace_review AFTER UPDATE ON approvals BEGIN DELETE FROM telegram_reviews WHERE task=OLD.task; END;
         CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER);
