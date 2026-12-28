@@ -1,5 +1,5 @@
 use super::*;
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::process::Command;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,10 +43,20 @@ pub(super) struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) enum Origin {
+    ProjectCommand,
+    ProjectSkill,
+    UserCommand,
+    UserSkill,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) struct ResultData {
     pub id: String,
     pub success: bool,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<BTreeMap<String, Origin>>,
 }
 
 pub(super) async fn read(
@@ -56,6 +66,7 @@ pub(super) async fn read(
     let mut result = ResultData {
         id: request.id,
         success: false,
+        suggestions: None,
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
@@ -134,7 +145,12 @@ pub(super) async fn read(
             result.success =
                 ok || (matches!(request.view, View::Search { .. }) && output.is_empty());
             result.output = match request.view {
-                View::Suggestions { agent, .. } if ok => suggestions(root, &output, agent),
+                View::Suggestions { agent, .. } if ok => {
+                    let choices = suggestions(root, &output, agent);
+                    let names = choices.keys().cloned().collect::<Vec<_>>().join("\0");
+                    result.suggestions = Some(choices);
+                    names
+                }
                 _ => output,
             };
         }
@@ -143,8 +159,8 @@ pub(super) async fn read(
     result
 }
 
-fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
-    let mut choices = std::collections::BTreeSet::new();
+fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<String, Origin> {
+    let mut choices = BTreeMap::new();
     for path in paths.split_terminator('\0') {
         let parts = path.split('/').collect::<Vec<_>>();
         let mut entry = root.to_path_buf();
@@ -170,7 +186,10 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
                         .clone()
                         .all(|s| hub::valid_model(s) && !s.starts_with('.'))
                     {
-                        choices.insert(format!("/{}", segments.collect::<Vec<_>>().join(":")));
+                        choices.insert(
+                            format!("/{}", segments.collect::<Vec<_>>().join(":")),
+                            Origin::ProjectCommand,
+                        );
                     }
                 }
                 continue;
@@ -181,7 +200,14 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
             _ => continue,
         };
         if let Some(name) = name.filter(|name| hub::valid_model(name) && !name.starts_with('.')) {
-            choices.insert(format!("{prefix}{name}"));
+            choices.insert(
+                format!("{prefix}{name}"),
+                if agent == Agent::Copilot {
+                    Origin::ProjectCommand
+                } else {
+                    Origin::ProjectSkill
+                },
+            );
         }
     }
     if std::env::var("FUNFLEET_USER_SUGGESTIONS").as_deref() == Ok("1")
@@ -200,7 +226,7 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
                     .unwrap_or_else(|| home.join(".claude")),
                 "/",
             ),
-            _ => return choices.into_iter().collect::<Vec<_>>().join("\0"),
+            _ => return choices,
         };
         let mut remaining = 512;
         if config.is_absolute() && !config.is_symlink() {
@@ -231,14 +257,14 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
             );
         }
     }
-    choices.into_iter().collect::<Vec<_>>().join("\0")
+    choices
 }
 
 fn scan_user(
     dir: &std::path::Path,
     prefix: &str,
     skills: bool,
-    choices: &mut std::collections::BTreeSet<String>,
+    choices: &mut BTreeMap<String, Origin>,
     remaining: &mut usize,
 ) {
     if dir.is_symlink() || prefix.len() > 100 || *remaining == 0 {
@@ -262,7 +288,9 @@ fn scan_user(
         if skills && kind.is_dir() {
             let file = entry.path().join("SKILL.md");
             if !file.is_symlink() && file.is_file() {
-                choices.insert(format!("{prefix}{name}"));
+                choices
+                    .entry(format!("{prefix}{name}"))
+                    .or_insert(Origin::UserSkill);
             }
         } else if !skills && kind.is_dir() {
             scan_user(
@@ -276,7 +304,9 @@ fn scan_user(
             && kind.is_file()
             && let Some(command) = name.strip_suffix(".md")
         {
-            choices.insert(format!("{prefix}{command}"));
+            choices
+                .entry(format!("{prefix}{command}"))
+                .or_insert(Origin::UserCommand);
         }
     }
 }

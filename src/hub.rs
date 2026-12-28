@@ -641,12 +641,66 @@ async fn decide(
     Ok(Json(json!({"id":id})))
 }
 
+async fn catalog(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Reply {
+    use project::Origin::*;
+    hub.authorize(&h)?;
+    let (machine,workspace,agent):(String,String,String)=hub.lock()?.query_row(
+        "SELECT machine,workspace,agent FROM sessions WHERE thread=id AND id=?1 AND worktree IS NULL",
+        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let agent = serde_json::from_value(json!(agent)).map_err(|_| INTERNAL)?;
+    let Json(data) = inspect(
+        Tenant(hub),
+        h,
+        Path(machine),
+        Json(project::View::Suggestions { workspace, agent }),
+    )
+    .await?;
+    let Some(choices) = data.suggestions.filter(|_| data.success) else {
+        return Ok(Json(
+            json!({"success":false,"error":"Suggestions unavailable"}),
+        ));
+    };
+    let skills = uri.path().ends_with("/skills");
+    let mut items = Vec::new();
+    for (label, origin) in choices {
+        let Some(name) = label.strip_prefix(['/', '$']) else {
+            continue;
+        };
+        if name.len() > 1024
+            || !name
+                .split(':')
+                .all(|s| valid_model(s) && !s.starts_with('.'))
+        {
+            continue;
+        }
+        if skills && matches!(origin, ProjectSkill | UserSkill) {
+            items.push(json!({"name":name}));
+        } else if !skills && label.starts_with('/') {
+            let source = match origin {
+                ProjectCommand | ProjectSkill => "project",
+                UserCommand | UserSkill => "user",
+            };
+            items.push(json!({"name":name,"source":source}));
+        }
+    }
+    Ok(Json(if skills {
+        json!({"success":true,"skills":items})
+    } else {
+        json!({"success":true,"commands":items})
+    }))
+}
+
 async fn inspect(
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(name): Path<String>,
     Json(view): Json<project::View>,
-) -> Reply {
+) -> Result<Json<project::ResultData>, StatusCode> {
     hub.authorize(&h)?;
     if !view.valid() {
         return Err(StatusCode::BAD_REQUEST);
@@ -671,7 +725,7 @@ async fn inspect(
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| INTERNAL)?;
-    Ok(Json(json!(data)))
+    Ok(Json(data))
 }
 
 async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) -> Reply {
@@ -1246,6 +1300,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 .patch(jobs::write)
                 .delete(jobs::clear),
         )
+        .route("/api/sessions/{id}/skills",get(catalog))
+        .route("/api/sessions/{id}/slash-commands",get(catalog))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
         .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish))
