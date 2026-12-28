@@ -10,10 +10,11 @@ pub use history::import;
 mod mcp;
 pub use mcp::mcp;
 mod pi;
+mod relay;
 mod runner;
 mod tools;
 mod worktree;
-pub use hub::hub;
+pub use hub::{hub, hub_with_relay};
 pub use runner::{doctor, managed_runner, runner, runner_control};
 use serde::{Deserialize, Serialize};
 

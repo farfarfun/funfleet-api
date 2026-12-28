@@ -894,6 +894,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
 }
 
 pub async fn hub() -> Result<(), Error> {
+    hub_with_relay(false).await
+}
+pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
     let default = Namespace {
         token: env::var("FUNFLEET_TOKEN")?,
         runners: serde_json::from_str(&env::var("FUNFLEET_RUNNERS")?)?,
@@ -984,6 +987,13 @@ pub async fn hub() -> Result<(), Error> {
         .fallback_service(ServeDir::new("web"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7310").await?;
     println!("FunFleet http://127.0.0.1:7310");
-    axum::serve(listener, app).await?;
+    if relay {
+        tokio::select! {
+            result=crate::relay::run()=>return result,
+            result=async{axum::serve(listener,app).await}=>result?,
+        }
+    } else {
+        axum::serve(listener, app).await?;
+    }
     Ok(())
 }
