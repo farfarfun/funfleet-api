@@ -3,6 +3,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,6 +17,7 @@ use tower_http::services::ServeDir;
 
 struct Hub {
     db: Mutex<Connection>,
+    changes: tokio::sync::watch::Sender<u64>,
     token: String,
     runners: HashMap<String, String>,
 }
@@ -30,7 +32,27 @@ fn credential(headers: &HeaderMap) -> Result<&str, StatusCode> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)
 }
+async fn events(
+    State(hub): State<Shared>,
+    h: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    hub.authorize(&h)?;
+    let mut rx = hub.changes.subscribe();
+    rx.mark_changed();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.changed().await.ok()?;
+        let revision = rx.borrow_and_update().to_string();
+        let event = Event::default().id(revision).data("refresh");
+        Some((Ok::<_, std::convert::Infallible>(event), rx))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
 impl Hub {
+    fn notify(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     fn authorize(&self, h: &HeaderMap) -> Result<(), StatusCode> {
         if credential(h)? == self.token {
             Ok(())
@@ -61,6 +83,7 @@ fn query(
 #[derive(Deserialize, Default)]
 struct Filter {
     q: Option<String>,
+    compact: Option<bool>,
     thread: Option<String>,
     offset: Option<u32>,
     unread: Option<bool>,
@@ -82,12 +105,12 @@ async fn snapshot(State(hub): State<Shared>, h: HeaderMap, Query(f): Query<Filte
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
         SELECT json_object('id',s.id,'thread',r.id,'title',coalesce(r.title,substr(r.prompt,1,100)),
         'unread',latest.unread,'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'agent',s.agent,
-        'prompt',s.prompt,'state',s.state,'output',s.output,'created',s.created,'resumable',r.native IS NOT NULL)
+        'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
         FROM latest JOIN sessions s ON s.rowid=latest.last JOIN sessions r ON r.id=latest.thread
         WHERE r.archived=?1 AND latest.unread>=?4 AND latest.active>=?5 AND (?2='' OR instr(lower(r.title),lower(?2)) OR EXISTS(
           SELECT 1 FROM sessions t WHERE t.thread=r.id AND (instr(lower(t.prompt),lower(?2)) OR instr(lower(t.output),lower(?2)))))
         ORDER BY r.pinned DESC,latest.last DESC LIMIT 40 OFFSET ?3",
-        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false)])?;
+        params![f.archived.unwrap_or(false), f.q.unwrap_or_default(), f.offset.unwrap_or(0),f.unread.unwrap_or(false),f.active.unwrap_or(false),f.compact.unwrap_or(false)])?;
     let messages = query(&db,
         "SELECT json_object('id',id,'seq',rowid,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
@@ -161,6 +184,7 @@ async fn create(State(hub): State<Shared>, h: HeaderMap, Json(req): Json<Create>
     if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8)",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
+    hub.notify();
     Ok(Json(json!({"id":req.id,"thread":thread})))
 }
 
@@ -198,6 +222,7 @@ async fn edit(
         )
         .map_err(|_| INTERNAL)?;
     }
+    hub.notify();
     Ok(Json(json!({"id":id})))
 }
 
@@ -208,6 +233,7 @@ async fn remove(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>)
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running'))",[&id]).map_err(|_| INTERNAL)?==0 {
         return Err(StatusCode::CONFLICT);
     }
+    hub.notify();
     Ok(Json(json!({"id":id})))
 }
 
@@ -215,6 +241,7 @@ async fn cancel(State(hub): State<Shared>, h: HeaderMap, Path(id): Path<String>)
     hub.authorize(&h)?;
     let db = hub.lock()?;
     if db.execute("UPDATE sessions SET state='cancelled' WHERE id=?1 AND state IN ('queued','running','cancelled')",[&id]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
+    hub.notify();
     Ok(Json(json!({"id":id})))
 }
 #[derive(Deserialize)]
@@ -242,6 +269,7 @@ async fn decide(
     {
         return Err(StatusCode::CONFLICT);
     }
+    hub.notify();
     Ok(Json(json!({"id":id})))
 }
 
@@ -250,6 +278,9 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
     let name = hub.runners.get(token).ok_or(StatusCode::UNAUTHORIZED)?;
     let mut db = hub.lock()?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND seen>=unixepoch()-15)",params![name,agents],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        hub.notify();
+    }
     db.execute(
         "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch())",
         params![name, agents],
@@ -277,6 +308,7 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
                 params![id,report.id,uuid::Uuid::parse_str(&id).is_ok()]).map_err(|_|INTERNAL)?;
         }
         tx.commit().map_err(|_| INTERNAL)?;
+        hub.notify();
         return Ok(Json(Value::Null));
     }
     if let Some(progress) = request.progress {
@@ -293,6 +325,7 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
         {
             return Ok(Json(json!({"stop":progress.id})));
         }
+        hub.notify();
         if let Some(ask) = progress.ask {
             if ask.details.len() > 16384 || uuid::Uuid::parse_str(&ask.key).is_err() {
                 return Err(StatusCode::BAD_REQUEST);
@@ -325,6 +358,9 @@ async fn poll(State(hub): State<Shared>, h: HeaderMap, Json(request): Json<Poll>
         AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running') ORDER BY s.rowid LIMIT 1)
         RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort",params![name,agents],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?}))).optional().map_err(|_|INTERNAL)?;
+    if task.is_some() {
+        hub.notify();
+    }
     Ok(Json(task.unwrap_or(Value::Null)))
 }
 
@@ -379,11 +415,13 @@ pub async fn hub() -> Result<(), Error> {
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
+        .route("/api/v1/events", get(events))
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create))
         .route("/api/v1/poll", post(poll))
         .with_state(Arc::new(Hub {
             db: Mutex::new(db),
+            changes: tokio::sync::watch::channel(0).0,
             token,
             runners,
         }))
