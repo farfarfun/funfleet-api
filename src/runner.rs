@@ -258,6 +258,10 @@ async fn execute(
         cmd.args(args);
         return acp::execute(cmd, root, task, progress, approval).await;
     }
+    if task.summary_contract && matches!(task.agent, Agent::Claude | Agent::Pi) {
+        let example = serde_json::json!({"version":1,"agent":task.agent.name(),"status":"done","summary":"one short sentence"});
+        cmd.arg("--append-system-prompt").arg(format!("When a brief status would help, end your final reply with one extra line in this format. Use the user's language. Do not include secrets. Choose one status from done, blocked, needs_review, needs_decision, failed or stalled.\nAGENT_NOTIFY_SUMMARY {example}"));
+    }
     match task.agent {
         Agent::Pi => return pi::execute(cmd, task, progress).await,
         Agent::Codex => {
@@ -280,10 +284,6 @@ async fn execute(
             cmd.arg("-");
         }
         Agent::Claude => {
-            if task.summary_contract {
-                cmd.args(["--append-system-prompt",r#"When a brief status would help, end your final reply with one extra line in this format. Use the user's language for the summary. Do not include secrets. Choose one status from done, blocked, needs_review, needs_decision, failed or stalled.
-AGENT_NOTIFY_SUMMARY {"version":1,"agent":"claude","status":"done","summary":"one short sentence"}"#]);
-            }
             let control = env::var("FUNFLEET_CLAUDE_CONTROL").as_deref() == Ok("1");
             if control || !task.files.is_empty() {
                 cmd.args(["--input-format", "stream-json"]);

@@ -1252,7 +1252,7 @@ async fn poll(
         None
     };
     let Json(mut response) = dispatch(&hub, name, request)?;
-    if contract && response["agent"] == "claude" {
+    if contract && matches!(response["agent"].as_str(), Some("claude" | "pi")) {
         response["summary_contract"] = json!(true);
     }
     if let Some(job) = job {
