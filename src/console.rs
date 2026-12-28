@@ -1,3 +1,4 @@
+mod activity;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod watch;
 use super::*;
@@ -111,40 +112,6 @@ impl Console {
             }
         }
         Ok(sent.to_string())
-    }
-
-    pub async fn usage(&self, since: Option<&str>, until: Option<&str>) -> Result<String, Error> {
-        let mut request = self
-            .client
-            .get(self.base.join("/api/activity")?)
-            .bearer_auth(&self.token);
-        for (key, value) in [("since", since), ("until", until)] {
-            if let Some(input) = value {
-                let ms = if let Some((n, unit)) =
-                    input.split_at_checked(input.len().saturating_sub(1))
-                    && let Some(multiplier) = match unit {
-                        "m" => Some(60000),
-                        "h" => Some(3600000),
-                        "d" => Some(86400000),
-                        _ => None,
-                    } {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_millis() as u64;
-                    now.checked_sub(
-                        n.parse::<u64>()?
-                            .checked_mul(multiplier)
-                            .ok_or("duration overflow")?,
-                    )
-                    .ok_or("duration out of range")?
-                } else {
-                    input.parse::<u64>()?
-                };
-                request = request.query(&[(key, ms)]);
-            }
-        }
-        let data: Value = request.send().await?.error_for_status()?.json().await?;
-        Ok(data.to_string())
     }
 
     async fn fleet(&self, params: &[(&str, &str)]) -> Result<Value, Error> {
