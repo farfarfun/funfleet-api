@@ -164,13 +164,13 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let db = hub.lock()?;
     let machines = query(
         &db,
-        "SELECT json_object('name',name,'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'worktrees',worktrees,'codexModels',json(codex_models),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('groupLeaderId',r.leader),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('groupLeaderId',r.leader),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
@@ -208,6 +208,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(rename = "worktreeName")]
+    worktree: Option<String>,
     #[serde(default)]
     fast: bool,
     #[serde(rename = "parentSessionId")]
@@ -237,7 +239,11 @@ pub(super) fn valid_model(model: &str) -> bool {
 
 async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
-    if (req.fast && req.agent != Agent::Codex)
+    if req
+        .worktree
+        .as_ref()
+        .is_some_and(|name| req.thread.is_some() || name.len() > 48 || !worktree::valid(name))
+        || (req.fast && req.agent != Agent::Codex)
         || req.parent.is_some() && req.thread.is_some()
         || uuid::Uuid::parse_str(&req.id).is_err()
         || req
@@ -279,20 +285,24 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
         encoded,
         req.workspace.as_deref().unwrap_or("default"),
         req.parent,
-        req.fast
+        req.fast,
+        req.worktree.as_ref().map(|name| format!(
+            "{name}-{}",
+            uuid::Uuid::parse_str(&req.id).unwrap().simple()
+        ))
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14
         WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
-        WHERE name=?2 AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
+        WHERE name=?2 AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
         AND agent=?3 AND workspace=?11 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -513,12 +523,19 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let models = request.codex_models.map(|m| json!(m).to_string());
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5)",
-        params![name, agents, request.project, workspaces, models],
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6)",
+        params![
+            name,
+            agents,
+            request.project,
+            workspaces,
+            models,
+            request.worktrees
+        ],
     )
     .map_err(|_| INTERNAL)?;
     if let Some(report) = request.report {
@@ -618,7 +635,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         AND (SELECT count(*) FROM sessions WHERE machine=?1 AND state='running')<?3
         AND NOT EXISTS(SELECT 1 FROM sessions busy WHERE busy.thread=s.thread AND busy.state='running')
         ORDER BY s.priority DESC,s.rowid LIMIT 1)
-        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces],|r|Ok(json!({"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
+        RETURNING id,agent,prompt,(SELECT native FROM sessions root WHERE root.id=sessions.thread),model,effort,files,workspace,fast,(SELECT worktree FROM sessions root WHERE root.id=sessions.thread)",params![name,agents,request.parallel.unwrap_or(1).clamp(1,4),workspaces],|r|Ok(json!({"worktree":r.get::<_,Option<String>>(9)?,"fast":r.get::<_,bool>(8)?,"workspace":r.get::<_,String>(7)?,"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"resume":r.get::<_,Option<String>>(3)?,"model":r.get::<_,Option<String>>(4)?,"effort":r.get::<_,Option<String>>(5)?,"files":r.get::<_,String>(6).and_then(|s|serde_json::from_str::<Value>(&s).map_err(|_|rusqlite::Error::InvalidQuery))?}))).optional().map_err(|_|INTERNAL)?;
     if task.is_some() {
         hub.notify();
     }
@@ -652,7 +669,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 0 {
@@ -771,6 +788,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 12 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN fast INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=13; COMMIT;")?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 13 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN worktree TEXT; PRAGMA user_version=14; COMMIT;")?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {

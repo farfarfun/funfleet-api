@@ -8,6 +8,7 @@ mod hub;
 mod pi;
 mod runner;
 mod tools;
+mod worktree;
 pub use hub::hub;
 pub use runner::{doctor, runner, runner_control};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,7 @@ impl Agent {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    worktree: Option<String>,
     #[serde(default)]
     fast: bool,
     workspace: String,
@@ -99,6 +101,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    worktrees: bool,
     codex_models: Option<Vec<String>>,
     steer_ack: Option<SteerAck>,
     #[serde(default)]

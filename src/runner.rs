@@ -127,6 +127,22 @@ async fn execute(
     progress: watch::Sender<String>,
     approval: acp::Approval,
 ) -> Report {
+    let root = if let Some(name) = &task.worktree {
+        match worktree::prepare(&root, name, task.resume.is_some()).await {
+            Ok(path) => path,
+            Err(error) => {
+                return Report {
+                    id: task.id,
+                    success: false,
+                    output: error.to_string(),
+                    usage: None,
+                    resume: None,
+                };
+            }
+        }
+    } else {
+        root
+    };
     let images = match attachments::prepare(&mut task) {
         Ok(images) => images,
         Err(err) => {
@@ -346,6 +362,7 @@ async fn run_slot(
     codex_models: Option<Vec<String>>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        worktrees: worktree::pool().is_some(),
         codex_models,
         steer_ack: None,
         tools: vec![],
