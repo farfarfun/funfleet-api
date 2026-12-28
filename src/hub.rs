@@ -174,7 +174,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'seq',rowid,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'seq',rowid,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',unread,'prompt',prompt,'output',output,'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'details',details,'machine',machine,'agent',agent,'thread',thread)
@@ -472,12 +472,13 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         }
         let tx = db.transaction().map_err(|_| INTERNAL)?;
         let updated = tx.execute(
-            "UPDATE sessions SET state=?1,output=?2,unread=1 WHERE id=?3 AND machine=?4 AND state='running'",
+            "UPDATE sessions SET state=?1,output=?2,unread=1,usage=?5 WHERE id=?3 AND machine=?4 AND state='running'",
             params![
                 if report.success { "done" } else { "failed" },
                 report.output,
                 report.id,
-                name
+                name,
+                report.usage.filter(|u| u.cache_read_tokens.checked_add(u.cache_creation_tokens).is_some_and(|n| n<=u.input_tokens)).map(|u|json!(u).to_string())
             ],
         )
         .map_err(|_| INTERNAL)?;
@@ -639,6 +640,12 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN workspace TEXT NOT NULL DEFAULT 'default';
           PRAGMA user_version=6; COMMIT;")?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 6 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN usage TEXT;
+          PRAGMA user_version=7; COMMIT;",
+        )?;
+    }
     Ok(Arc::new(Hub {
         owner: path == "funfleet.sqlite",
         inspections: Mutex::new(HashMap::new()),
@@ -688,6 +695,7 @@ pub async fn hub() -> Result<(), Error> {
             axum::routing::put(scratch::edit).delete(scratch::remove),
         )
         .route("/api/activity", get(activity::activity))
+        .route("/api/usage/summary", get(activity::usage))
         .route("/api/storage/sqlite", get(activity::storage))
         .route(
             "/health",

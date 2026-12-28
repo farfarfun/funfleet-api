@@ -3,7 +3,12 @@ use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio::{process::Command, sync::watch};
 
-async fn run(cmd: Command, task: &Task, progress: &watch::Sender<String>) -> io::Result<String> {
+async fn run(
+    cmd: Command,
+    task: &Task,
+    progress: &watch::Sender<String>,
+    usage: &mut Option<Usage>,
+) -> io::Result<String> {
     let mut io = funfleet_core::Lines::spawn(cmd, 1048576)?;
     io.send(br#"{"type":"get_state","id":"state"}"#).await?;
     let session = loop {
@@ -57,6 +62,9 @@ async fn run(cmd: Command, task: &Task, progress: &watch::Sender<String>) -> io:
                         .to_owned(),
                 ));
             }
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                *usage = Usage::parse(&event["message"]["usage"], Agent::Pi);
+            }
             Some("agent_settled") => {
                 if event["aborted"] == true || progress.borrow().is_empty() {
                     return Err(io::Error::other("Pi stopped without a complete response"));
@@ -83,14 +91,19 @@ pub(super) async fn execute(
     if let Some(effort) = &task.effort {
         cmd.args(["--thinking", effort]);
     }
-    let result = tokio::time::timeout(Duration::from_secs(300), run(cmd, &task, &progress))
-        .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let mut usage = None;
+    let result = tokio::time::timeout(
+        Duration::from_secs(300),
+        run(cmd, &task, &progress, &mut usage),
+    )
+    .await
+    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
     let (success, output, resume) = match result {
         Ok(id) => (true, progress.borrow().clone(), Some(id)),
         Err(e) => (false, e.to_string().chars().take(4096).collect(), None),
     };
     Report {
+        usage,
         id: task.id,
         success,
         output,

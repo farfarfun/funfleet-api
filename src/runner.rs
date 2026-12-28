@@ -6,6 +6,7 @@ use tokio::{process::Command, sync::watch, time::sleep};
 
 #[derive(Default)]
 struct Transcript {
+    usage: Option<Usage>,
     resume: Option<String>,
     output: String,
     failed: bool,
@@ -34,7 +35,12 @@ impl Transcript {
                 }
                 None
             }
+            Some("turn.completed") => {
+                self.usage = Usage::parse(&event["usage"], Agent::Codex);
+                None
+            }
             Some("result") => {
+                self.usage = Usage::parse(&event["usage"], Agent::Claude);
                 self.resume = event["session_id"].as_str().map(String::from);
                 self.failed = event["is_error"] == true;
                 self.output.clear();
@@ -65,6 +71,7 @@ async fn execute(
         Ok(images) => images,
         Err(err) => {
             return Report {
+                usage: None,
                 id: task.id,
                 success: false,
                 output: err.to_string(),
@@ -175,6 +182,7 @@ async fn execute(
         Ok((ok, _)) => (ok && !transcript.failed, transcript.output),
     };
     Report {
+        usage: transcript.usage,
         id: task.id,
         success,
         output,
@@ -327,6 +335,7 @@ async fn run_slot(
                     {
                         let Some(root) = roots.get(&task.workspace) else {
                             pending.report = Some(Report {
+                                usage: None,
                                 id: task.id,
                                 success: false,
                                 output: "workspace unavailable".into(),
@@ -358,5 +367,41 @@ async fn run_slot(
         if pending.result.is_none() {
             sleep(Duration::from_secs(2)).await;
         }
+    }
+}
+
+impl Usage {
+    fn parse(value: &Value, agent: Agent) -> Option<Self> {
+        let (input, output, read, write) = match agent {
+            Agent::Codex => (
+                "input_tokens",
+                "output_tokens",
+                "cached_input_tokens",
+                "cache_creation_input_tokens",
+            ),
+            Agent::Claude => (
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ),
+            Agent::Pi => ("input", "output", "cacheRead", "cacheWrite"),
+            _ => return None,
+        };
+        let count = |key: &str| u32::try_from(value[key].as_u64()?).ok();
+        let cache_read_tokens = count(read).unwrap_or_default();
+        let cache_creation_tokens = count(write).unwrap_or_default();
+        let cached = cache_read_tokens.checked_add(cache_creation_tokens)?;
+        let mut input_tokens = count(input)?;
+        if agent != Agent::Codex {
+            input_tokens = input_tokens.checked_add(cached)?;
+        }
+        let output_tokens = count(output)?;
+        (input_tokens >= cached && (input_tokens > 0 || output_tokens > 0)).then_some(Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+        })
     }
 }

@@ -74,7 +74,17 @@ struct Task {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Usage {
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_read_tokens: u32,
+    cache_creation_tokens: u32,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Report {
+    usage: Option<Usage>,
     resume: Option<String>,
     id: String,
     success: bool,

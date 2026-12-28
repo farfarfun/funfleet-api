@@ -57,3 +57,66 @@ pub(super) async fn storage(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
         json!({"path":path,"databaseBytes":database,"walBytes":wal,"shmBytes":shm,"totalBytes":database+wal+shm}),
     ))
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UsageFilter {
+    range: Option<String>,
+    time_zone: Option<String>,
+}
+
+pub(super) async fn usage(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Query(filter): Query<UsageFilter>,
+) -> Reply {
+    hub.authorize(&h)?;
+    if !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // shortcut: UTC calendar days until named time zone data is available.
+    if !matches!(filter.time_zone.as_deref(), None | Some("UTC" | "Etc/UTC")) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    let now: i64 = db
+        .query_row("SELECT unixepoch()*1000", [], |r| r.get(0))
+        .map_err(|_| INTERNAL)?;
+    let from = match filter.range.as_deref().unwrap_or("7d") {
+        "all" => None,
+        "7d" => Some(now / 86400000 * 86400000 - 6 * 86400000),
+        "30d" => Some(now / 86400000 * 86400000 - 29 * 86400000),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let buckets = |key: &str, group: &str| {
+        query(
+            &db,
+            &format!(
+                "WITH events AS (
+        SELECT thread,agent,model,ended,
+        usage->>'inputTokens' AS i,usage->>'outputTokens' AS o,
+        usage->>'cacheReadTokens' AS c,usage->>'cacheCreationTokens' AS w
+        FROM sessions WHERE usage IS NOT NULL AND ended BETWEEN ?1 AND ?2)
+        SELECT json_object('key',{key},'sessions',count(distinct thread),'requests',count(*),
+        'inputTokens',coalesce(sum(i),0),'outputTokens',coalesce(sum(o),0),
+        'cacheReadTokens',coalesce(sum(c),0),'cacheCreationTokens',coalesce(sum(w),0),
+        'totalTokens',coalesce(sum(i+o),0),'uncachedTokens',coalesce(sum(i+o-c),0))
+        FROM events {group}"
+            ),
+            params![from.unwrap_or_default() / 1000, now / 1000],
+        )
+    };
+    let totals = buckets("NULL", "")?.pop().ok_or(INTERNAL)?;
+    let daily = buckets(
+        "date(ended,'unixepoch')",
+        "GROUP BY date(ended,'unixepoch') ORDER BY date(ended,'unixepoch')",
+    )?;
+    let agents = buckets("agent", "GROUP BY agent ORDER BY sum(i+o) DESC")?;
+    let models = buckets(
+        "coalesce(model,'unknown')",
+        "GROUP BY coalesce(model,'unknown') ORDER BY sum(i+o) DESC",
+    )?;
+    Ok(Json(
+        json!({"range":{"from":from,"to":now},"totals":totals,"daily":daily,"byAgent":agents,"byModel":models,"updatedAt":now}),
+    ))
+}
