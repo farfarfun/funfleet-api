@@ -372,40 +372,78 @@ pub(super) async fn local_history(
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-    let mut summaries = std::collections::BTreeMap::new();
+    Ok(serde_json::to_string(&opencode_summaries(
+        &db, root, workspace,
+    )?)?)
+}
+
+fn opencode_summaries(
+    db: &rusqlite::Connection,
+    root: &Path,
+    workspace: &str,
+) -> Result<Vec<Value>, Error> {
+    let mut sources = Vec::new();
+    let mut previews = Vec::new();
     for table in ["session", "session_v2"] {
-        if !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-            [table],
-            |r| r.get::<_, bool>(0),
-        )? {
+        let mut columns = db.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = columns
+            .query_map([table], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        if names.is_empty() {
             continue;
         }
-        let archived = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='time_archived')",
-            [table],
-            |r| r.get::<_, bool>(0),
-        )?;
-        let filter = if archived {
-            "AND time_archived IS NULL"
+        let archived = if names.contains("time_archived") {
+            "time_archived IS NOT NULL"
         } else {
-            ""
+            "0"
         };
-        let mut stmt=db.prepare(&format!("SELECT id,substr(coalesce(title,''),1,100),time_updated FROM {table} WHERE directory=?1 {filter} ORDER BY time_updated DESC LIMIT 100"))?;
-        let mut rows = stmt.query([root.to_str().ok_or("invalid workspace")?])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            if opencode_id(&id) {
-                let title: String = row.get(1)?;
-                let modified: i64 = row.get(2)?;
-                summaries.insert(id.clone(),serde_json::json!({"id":id,"title":title,"modifiedAt":modified,"file":"opencode.db","cwd":workspace}));
+        let model = if table == "session_v2" && names.contains("model") {
+            "substr(CASE WHEN json_valid(model) THEN coalesce(model->>'id',model->>'modelID') ELSE model END,1,140)"
+        } else {
+            "NULL"
+        };
+        sources.push(format!("SELECT id,directory,substr(title,1,100) title,time_updated,{archived} archived,{model} model FROM {table}"));
+        previews.push(if table=="session_v2" {
+            "(SELECT substr(trim(data->>'text'),1,140) FROM session_message WHERE session_id=s.id AND type='user'
+              AND json_valid(data) AND trim(data->>'text') NOT LIKE '<%' AND trim(data->>'text')!='' ORDER BY seq DESC LIMIT 1)"
+        }else{
+            "(SELECT substr(trim(group_concat(p.data->>'text','' ORDER BY p.time_created,p.id)),1,140)
+              FROM message m JOIN part p ON p.message_id=m.id WHERE m.session_id=s.id AND json_valid(m.data)
+              AND m.data->>'role'='user' AND json_valid(p.data) AND p.data->>'type'='text'
+              AND trim(p.data->>'text') NOT LIKE '<%' AND trim(p.data->>'text')!=''
+              GROUP BY m.id ORDER BY m.time_created DESC,m.id DESC LIMIT 1)"
+        });
+    }
+    let Some(mut source) = sources.pop() else {
+        return Ok(vec![]);
+    };
+    if let Some(old) = sources.pop() {
+        // A migrated session can still be marked archived in just one table.
+        source=format!("SELECT coalesce(n.id,o.id) id,coalesce(n.directory,o.directory) directory,
+            coalesce(n.title,o.title) title,coalesce(n.time_updated,o.time_updated) time_updated,
+            coalesce(n.archived,0) OR coalesce(o.archived,0) OR (n.id IS NOT NULL AND o.id IS NOT NULL AND n.directory IS NOT o.directory) archived,
+            n.model FROM ({source}) n FULL JOIN ({old}) o ON n.id=o.id");
+    }
+    previews.reverse();
+    let preview = previews.join(",");
+    let mut stmt=db.prepare(&format!("WITH recent AS MATERIALIZED (
+        SELECT id,title,model,iif(time_updated<1000000000000,time_updated*1000,time_updated) modified FROM ({source})
+        WHERE directory=?1 AND NOT archived ORDER BY modified DESC,id LIMIT 100)
+        SELECT id,coalesce(title,''),modified,coalesce({preview},NULL),model FROM recent s ORDER BY modified DESC,id"))?;
+    let mut rows = stmt.query([root.to_str().ok_or("invalid workspace")?])?;
+    let mut summaries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if opencode_id(&id) {
+            let mut item = serde_json::json!({"id":id,"title":row.get::<_,String>(1)?,"modifiedAt":row.get::<_,i64>(2)?,
+              "lastUserMessage":row.get::<_,Option<String>>(3)?,"file":"opencode.db","cwd":workspace});
+            if let Some(model) = row.get::<_, Option<String>>(4)? {
+                item["model"] = Value::String(model)
             }
+            summaries.push(item);
         }
     }
-    let mut rows: Vec<_> = summaries.into_values().collect();
-    rows.sort_by_key(|row| std::cmp::Reverse(row["modifiedAt"].as_i64()));
-    rows.truncate(100);
-    Ok(serde_json::to_string(&rows)?)
+    Ok(summaries)
 }
 
 pub(super) fn opencode_id(id: &str) -> bool {
@@ -1056,6 +1094,38 @@ mod tests {
                 ('ses_test',3,'user','{"text":"second"}'),
                 ('ses_test',4,'assistant','{"content":[{"type":"reasoning","text":"private"},{"type":"text","text":"done"}]}');
         "#)?;
+        db.execute_batch("ALTER TABLE session ADD COLUMN title DEFAULT 'old';
+            ALTER TABLE session ADD COLUMN time_updated DEFAULT 123;
+            ALTER TABLE session ADD COLUMN time_archived;
+            ALTER TABLE session_v2 ADD COLUMN title DEFAULT 'new';
+            ALTER TABLE session_v2 ADD COLUMN time_updated DEFAULT 456;
+            ALTER TABLE session_v2 ADD COLUMN time_archived;
+            ALTER TABLE session_v2 ADD COLUMN model DEFAULT 'fixture';
+            INSERT INTO session_message VALUES('ses_test',5,'user',json_object('text','<internal>'));")?;
+        let list = || opencode_summaries(&db, &root, "default");
+        let rows = list()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "new");
+        assert_eq!(rows[0]["model"], "fixture");
+        assert_eq!(rows[0]["lastUserMessage"], "second");
+        assert_eq!(rows[0]["modifiedAt"], 456000);
+        db.execute(
+            "UPDATE session_v2 SET model=json_object('id','visible','other','private')",
+            [],
+        )?;
+        assert_eq!(list()?[0]["model"], "visible");
+        db.execute("UPDATE session_v2 SET directory='/other'", [])?;
+        assert!(list()?.is_empty());
+        db.execute(
+            "UPDATE session_v2 SET directory=?1",
+            [root.to_str().unwrap()],
+        )?;
+        for table in ["session", "session_v2"] {
+            db.execute(&format!("UPDATE {table} SET time_archived=1"), [])?;
+            assert!(list()?.is_empty());
+            db.execute(&format!("UPDATE {table} SET time_archived=NULL"), [])?;
+        }
+        db.execute("DELETE FROM session_message WHERE seq=5", [])?;
         let history = opencode(&root, &path, "ses_test", false)?;
         assert!(opencode(&root, &path, "ses_test", true).is_err());
         db.execute_batch(r#"
