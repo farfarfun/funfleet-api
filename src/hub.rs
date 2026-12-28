@@ -172,11 +172,35 @@ struct Filter {
     unread: Option<bool>,
     active: Option<bool>,
     exact: Option<String>,
+    next_after: Option<String>,
     before: Option<i64>,
     archived: Option<bool>,
 }
 
-async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) -> Reply {
+// Rank all visible sessions before pagination. Unread follows the sidebar order,
+// while the fallback ring uses the ten most recent threads regardless of pins.
+fn next_session(
+    db: &Connection,
+    current: &str,
+    archived: bool,
+    progress: i32,
+) -> Result<Option<String>, StatusCode> {
+    db.query_row("WITH latest AS (SELECT thread,max(rowid) AS last,max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread),
+        ordered AS (
+          SELECT r.id,(r.manual OR r.head>r.read_rev) unread,
+            row_number() OVER (ORDER BY (r.archived=0 AND ?3>0 AND ((?3=2 AND latest.active) OR EXISTS(
+                SELECT 1 FROM session_jobs WHERE thread=r.id AND body->>'status'='running'))) DESC,
+                r.pinned DESC,latest.last DESC) position,
+            row_number() OVER (ORDER BY latest.last DESC) recent
+          FROM latest JOIN sessions r ON r.id=latest.thread WHERE r.archived=?2
+        ), cursor AS (SELECT coalesce(max(position),0) pos,coalesce(max(recent),0) age FROM ordered WHERE id=?1)
+        SELECT id FROM ordered,cursor WHERE id!=?1 AND (unread OR recent<=10)
+        ORDER BY unread DESC, CASE WHEN unread THEN position<=pos ELSE recent<=age END,
+            CASE WHEN unread THEN position ELSE recent END LIMIT 1",
+        params![current,archived,progress],|r|r.get(0)).optional().map_err(|_|INTERNAL)
+}
+
+async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(mut f): Query<Filter>) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
     let limit = f.limit.unwrap_or(40);
@@ -189,6 +213,19 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         Some("all") => 2,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    if let Some(current) = f.next_after.as_deref() {
+        if f.exact.is_some()
+            || f.offset.is_some()
+            || f.q.is_some()
+            || f.unread.is_some()
+            || f.active.is_some()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        f.exact = Some(
+            next_session(&db, current, f.archived.unwrap_or(false), progress)?.unwrap_or_default(),
+        );
+    }
     let controlled: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM terminal_control WHERE thread=?1 AND expires>unixepoch())",
