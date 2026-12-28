@@ -231,12 +231,15 @@ pub(super) struct Fork {
     latest_completed: bool,
 }
 
-fn fork_source(db: &Connection, source: &str) -> Result<(String, String, String, i64), StatusCode> {
+pub(super) fn fork_source(
+    db: &Connection,
+    source: &str,
+) -> Result<(String, String, String, i64), StatusCode> {
     control::check(db, source, None)?;
     db.query_row("SELECT r.machine,r.workspace,r.native,(SELECT max(rowid) FROM sessions WHERE thread=r.id)
         FROM sessions r JOIN machines m ON m.name=r.machine
         WHERE r.id=?1 AND r.thread=r.id AND r.agent='codex' AND r.archived=0
-        AND r.worktree IS NULL AND r.native IS NOT NULL AND m.project AND m.seen>=unixepoch()-15
+        AND r.worktree IS NULL AND r.native IS NOT NULL AND m.project AND m.fork_snapshot AND m.seen>=unixepoch()-15
         AND r.workspace IN (SELECT value FROM json_each(m.workspaces))
         AND NOT EXISTS(SELECT 1 FROM imported WHERE thread=r.id)
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND
