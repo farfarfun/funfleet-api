@@ -582,12 +582,24 @@ pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Query(q): Query<List
     let updated = q.order.as_deref() == Some("updatedAt");
     let active = q.active.as_deref() == Some("true");
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-    let sessions = query(&db,"WITH stats AS (
+    let sessions = summaries(&db, active, updated, limit, None)?;
+    Ok(Json(json!({"serverTime":now,"sessions":sessions})))
+}
+
+fn summaries(
+    db: &Connection,
+    active: bool,
+    updated: bool,
+    limit: i64,
+    scope: Option<String>,
+) -> Result<Vec<Value>, StatusCode> {
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    query(db,"WITH stats AS (
         SELECT thread,max(created)*1000 last_input,max(coalesce(ended,started,created))*1000 updated,
           max(state IN ('queued','running')) active,max(state='running') thinking,
           count(*) FILTER (WHERE state='queued' AND scheduled*1000>?1) future,
           min(scheduled*1000) FILTER (WHERE state='queued' AND scheduled*1000>?1) next
-        FROM sessions GROUP BY thread),
+        FROM sessions WHERE ?5 IS NULL OR thread IN (SELECT value FROM json_each(?5)) GROUP BY thread),
       requests AS (
         SELECT s.thread,a.key,a.question,coalesce(s.started,s.created)*1000 since,0 optional
           FROM approvals a JOIN sessions s ON s.id=a.task WHERE a.allow IS NULL
@@ -614,8 +626,135 @@ pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Query(q): Query<List
       FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id
       WHERE r.archived=0 AND t.active>=?2
       ORDER BY iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
-      params![now,active,updated,limit])?;
-    Ok(Json(json!({"serverTime":now,"sessions":sessions})))
+      params![now,active,updated,limit,scope])
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Search {
+    #[serde(default)]
+    query: String,
+    limit: Option<f64>,
+    session_ids: Option<Vec<String>>,
+}
+
+impl Search {
+    fn parse(uri: axum::http::Uri) -> Result<Self, StatusCode> {
+        let mut input = Self::default();
+        let url = reqwest::Url::parse(&format!(
+            "http://localhost/?{}",
+            uri.query().unwrap_or_default()
+        ))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "query" => input.query = value.into_owned(),
+                "limit" => input.limit = value.parse().ok(),
+                "sessionId" => input
+                    .session_ids
+                    .get_or_insert_default()
+                    .push(value.into_owned()),
+                _ => {}
+            }
+        }
+        Ok(input)
+    }
+}
+
+pub(super) async fn search_get(Tenant(hub): Tenant, h: HeaderMap, uri: axum::http::Uri) -> Reply {
+    hub.authorize(&h)?;
+    search(&hub, Search::parse(uri)?, None)
+}
+
+pub(super) async fn search_post(Tenant(hub): Tenant, h: HeaderMap, Json(q): Json<Search>) -> Reply {
+    hub.authorize(&h)?;
+    search(&hub, q, None)
+}
+
+pub(super) async fn search_thread(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(thread): Path<String>,
+    uri: axum::http::Uri,
+) -> Reply {
+    hub.authorize(&h)?;
+    search(&hub, Search::parse(uri)?, Some(thread))
+}
+
+fn search(hub: &Hub, q: Search, thread: Option<String>) -> Reply {
+    let db = hub.lock()?;
+    let needle = q.query.trim();
+    let single = thread.is_some();
+    let ids = if let Some(id) = thread {
+        metadata(&db, &id)?;
+        Some(vec![id])
+    } else {
+        q.session_ids.map(|items| {
+            items
+                .into_iter()
+                .map(|id| id.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .collect()
+        })
+    };
+    if needle.chars().count() > 200 || needle.contains('\0') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = ids.map(|v| json!(v).to_string());
+    if scope.as_ref().is_some_and(|s| s.len() > 256 * 1024) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let max = if single { 1000. } else { 100. };
+    let limit = q
+        .limit
+        .filter(|n| n.is_finite())
+        .unwrap_or(max / 2.)
+        .clamp(1., max) as i64;
+    let mut rows = if needle.is_empty() {
+        Vec::new()
+    } else {
+        query(&db,"WITH texts AS (
+          SELECT t.thread,t.mid,t.seq,t.stamp,t.reply,
+            CASE t.reply WHEN 0 THEN s.prompt WHEN 1 THEN s.output ELSE a.body END body
+          FROM timeline t JOIN sessions s ON s.id=t.task JOIN sessions r ON r.id=t.thread
+          LEFT JOIN steering a ON a.task=t.task AND a.id=t.mid AND t.reply=4
+          WHERE t.reply IN (0,1,4) AND r.archived=0 AND t.mid NOT GLOB 'hapi-receipt:*' AND t.mid NOT GLOB 'job-wake:*'
+            AND (?1 IS NULL OR t.thread IN (SELECT value FROM json_each(?1)))),
+        hits AS (SELECT thread,mid,seq,stamp,reply,substr(body,max(1,instr(lower(body),lower(?2))-60),320) snippet,
+          count(*) OVER() total,row_number() OVER(PARTITION BY thread ORDER BY seq DESC) n
+          FROM texts WHERE instr(lower(body),lower(?2))>0)
+        SELECT json_object('messageId',mid,'seq',seq,'createdAt',stamp,'role',iif(reply=1,'assistant','user'),
+          'snippet',snippet,'truncated',json('false'),'thread',thread,'total',total)
+        FROM hits WHERE ?3 OR n=1 ORDER BY iif(?3,seq,stamp) DESC,seq DESC LIMIT ?4",params![scope,needle,single,limit])?
+    };
+    let total = rows.first().and_then(|r| r["total"].as_i64()).unwrap_or(0);
+    for row in &mut rows {
+        let map = row.as_object_mut().ok_or(INTERNAL)?;
+        map.remove("total");
+        if single {
+            map.remove("thread");
+        }
+    }
+    if single {
+        return Ok(Json(
+            json!({"matches":rows,"total":total,"hasPotentiallyIncompleteResults":false}),
+        ));
+    }
+    if !rows.is_empty() {
+        let keys: Vec<_> = rows.iter().map(|row| &row["thread"]).collect();
+        let mut summaries = summaries(&db, false, false, -1, Some(json!(keys).to_string()))?;
+        for row in &mut rows {
+            let index = summaries
+                .iter()
+                .position(|s| s["id"] == row["thread"])
+                .ok_or(INTERNAL)?;
+            row.as_object_mut().ok_or(INTERNAL)?.remove("thread");
+            *row = json!({"session":summaries.swap_remove(index),"match":row});
+        }
+    }
+    Ok(Json(
+        json!({"results":rows,"hasPotentiallyIncompleteResults":false}),
+    ))
 }
 
 pub(super) async fn scratch_status(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
