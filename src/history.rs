@@ -229,6 +229,8 @@ fn transcripts(
         return Err("invalid history directory".into());
     }
     let mut found = std::collections::BTreeMap::new();
+    let mut files = Vec::new();
+    let mut rollouts = std::collections::HashMap::new();
     let mut budget = 64 * 1024 * 1024u64;
     let mut options = std::fs::File::options();
     options.read(true);
@@ -257,10 +259,37 @@ fn transcripts(
         budget = budget
             .checked_sub(meta.len())
             .ok_or("history directory exceeds 64 MiB")?;
+        let Ok(input) = read_transcript(file) else {
+            continue;
+        };
+        if input.len() as u64 != meta.len() {
+            continue;
+        }
+        let modified = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        files.push((input, modified, entry.file_name()));
+    }
+    if agent == Agent::Codex {
+        for (input, _, _) in &files {
+            if let Ok(header) = codex_header(input)
+                && let Some(id) = header["payload"]["id"].as_str()
+                && local_id(agent, id)
+                && rollouts.insert(id.to_owned(), input.as_str()).is_some()
+            {
+                return Err("duplicate Codex rollout".into());
+            }
+        }
+    }
+    for (input, modified, name) in &files {
+        let Ok(input) = resolve_codex(agent, input, &rollouts, &mut budget) else {
+            continue;
+        };
         let Ok((body, mut summary)) = transcript(
             agent,
             root,
-            file,
+            input,
             (workspace != "default").then(|| workspace.to_owned()),
             false,
             false,
@@ -270,15 +299,11 @@ fn transcripts(
         if !body.valid() {
             continue;
         }
-        let modified = meta
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis() as u64;
-        summary["file"] = serde_json::json!(entry.file_name().to_string_lossy());
+        summary["file"] = serde_json::json!(name.to_string_lossy());
         summary["cwd"] = serde_json::json!(workspace);
         summary["modifiedAt"] = serde_json::json!(modified);
         if found
-            .insert(body.native.clone(), (body, modified, summary))
+            .insert(body.native.clone(), (body, *modified, summary))
             .is_some()
         {
             return Err("duplicate native session".into());
@@ -535,7 +560,7 @@ async fn import_at(
     let (body, _) = transcript(
         agent,
         root,
-        std::fs::File::open(path)?,
+        read_transcript(std::fs::File::open(path)?)?,
         workspace,
         images,
         tools,
@@ -588,22 +613,154 @@ fn pi_branch(input: &str) -> Result<String, Error> {
     Ok(selected.join("\n"))
 }
 
-fn transcript(
+fn codex_header(input: &str) -> Result<Value, Error> {
+    let first = input
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or("empty rollout")?;
+    let header: Value = serde_json::from_str(first)?;
+    if header["type"] != "session_meta" || header["payload"]["source"].get("subagent").is_some() {
+        return Err("expected top-level Codex rollout".into());
+    }
+    Ok(header)
+}
+
+// Only inherit records from the already vetted directory snapshot, never a path supplied by a fork.
+fn resolve_codex(
     agent: Agent,
-    root: &Path,
-    file: std::fs::File,
-    workspace: Option<String>,
-    images: bool,
-    tools: bool,
-) -> Result<(History, Value), Error> {
-    let root = root.canonicalize()?;
-    if !file.metadata()?.is_file() || !root.is_dir() {
-        return Err("expected workspace directory and transcript file".into());
+    input: &str,
+    rollouts: &std::collections::HashMap<String, &str>,
+    budget: &mut u64,
+) -> Result<String, Error> {
+    if agent != Agent::Codex {
+        return Ok(input.to_owned());
+    }
+    let header = codex_header(input)?;
+    let child = &header["payload"];
+    if child["history_base"].is_null() {
+        return Ok(input.to_owned());
+    }
+    let mut current = header.clone();
+    let mut seen = std::collections::HashSet::from([child["id"]
+        .as_str()
+        .ok_or("missing child id")?
+        .to_owned()]);
+    let mut cutoff = u64::MAX;
+    let mut prefixes = Vec::new();
+    let mut size = input.len();
+    while !current["payload"]["history_base"].is_null() {
+        let meta = &current["payload"];
+        let base = &meta["history_base"];
+        let id = base["thread_id"].as_str().ok_or("missing parent id")?;
+        let end = base["end_ordinal_exclusive"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid fork point")?;
+        let offset = usize::try_from(
+            base["end_byte_offset"]
+                .as_u64()
+                .ok_or("invalid fork offset")?,
+        )?;
+        if !seen.insert(id.to_owned())
+            || (!meta["forked_from_id"].is_null() && meta["forked_from_id"] != id)
+        {
+            return Err("invalid fork lineage".into());
+        }
+        let parent = rollouts.get(id).ok_or("missing parent rollout")?;
+        *budget = budget
+            .checked_sub(parent.len() as u64)
+            .ok_or("history expansion limit")?;
+        let ancestor = codex_header(parent)?;
+        if ancestor["payload"]["cwd"] != child["cwd"]
+            || ancestor["payload"]["history_mode"] != "paginated"
+        {
+            return Err("incompatible parent rollout".into());
+        }
+        let start = ancestor["ordinal"]
+            .as_u64()
+            .ok_or("missing parent ordinal")?;
+        let records = parent
+            .get(..offset)
+            .filter(|s| s.is_empty() || s.ends_with('\n'))
+            .ok_or("split parent record")?;
+        cutoff = cutoff.min(end);
+        let mut prefix = String::new();
+        let mut last = None;
+        let mut boundary = false;
+        for line in records.lines().filter(|s| !s.trim().is_empty()) {
+            let row: Value = serde_json::from_str(line)?;
+            let ordinal = row["ordinal"].as_u64().ok_or("missing record ordinal")?;
+            if last.is_some_and(|n| ordinal <= n)
+                || (last.is_some() && row["type"] == "session_meta")
+            {
+                return Err("invalid parent order".into());
+            }
+            boundary |= ordinal == end - 1;
+            last = Some(ordinal);
+            if ordinal < cutoff && row["type"] == "response_item" {
+                size += line.len() + 1;
+                if size > 16777216 {
+                    return Err("expanded transcript exceeds 16 MiB".into());
+                }
+                prefix.push_str(line);
+                prefix.push('\n');
+            }
+        }
+        if end > start && !boundary {
+            let next: Value = serde_json::from_str(
+                parent[offset..]
+                    .lines()
+                    .next()
+                    .ok_or("missing fork boundary")?,
+            )?;
+            if next["ordinal"] != end {
+                return Err("incomplete parent history".into());
+            }
+        }
+        prefixes.push(prefix);
+        current = ancestor;
+    }
+    if !current["payload"]["forked_from_id"].is_null() {
+        return Err("incomplete fork ancestry".into());
+    }
+    let mut resolved = child.clone();
+    resolved["history_base"] = Value::Null;
+    resolved["forked_from_id"] = Value::Null;
+    let mut result = serde_json::json!({"type":"session_meta","payload":resolved}).to_string();
+    result.push('\n');
+    for prefix in prefixes.iter().rev() {
+        result.push_str(prefix)
+    }
+    for line in input.lines().filter(|line| !line.trim().is_empty()).skip(1) {
+        result.push_str(line);
+        result.push('\n');
+    }
+    Ok(result)
+}
+
+fn read_transcript(file: std::fs::File) -> Result<String, Error> {
+    if !file.metadata()?.is_file() {
+        return Err("expected transcript file".into());
     }
     let mut input = String::new();
     file.take(16777217).read_to_string(&mut input)?;
     if input.len() > 16777216 {
         return Err("transcript exceeds 16 MiB".into());
+    }
+    Ok(input)
+}
+
+fn transcript(
+    agent: Agent,
+    root: &Path,
+    mut input: String,
+    workspace: Option<String>,
+    images: bool,
+    tools: bool,
+) -> Result<(History, Value), Error> {
+    let root = root.canonicalize()?;
+    if !root.is_dir() {
+        return Err("invalid workspace".into());
     }
     let mut native = None;
     let mut summary = serde_json::json!({});
@@ -615,6 +772,28 @@ fn transcript(
         let row: Value = serde_json::from_str(line)?;
         let kind = row["type"].as_str().unwrap_or_default();
         let payload = &row["payload"];
+        if agent == Agent::Codex && kind == "session_meta" {
+            for (key, field) in [
+                ("originator", "originator"),
+                ("cli_version", "cliVersion"),
+                ("source", "source"),
+                ("thread_source", "threadSource"),
+            ] {
+                if let Some(text) = payload[key].as_str().filter(|s| s.len() <= 256) {
+                    summary[field] = Value::String(text.to_owned());
+                }
+            }
+        }
+        if agent == Agent::Claude {
+            let text = match kind {
+                "ai-title" => row["aiTitle"].as_str(),
+                "summary" if summary["title"].is_null() => row["summary"].as_str(),
+                _ => None,
+            };
+            if let Some(text) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                summary["title"] = Value::String(text.chars().take(80).collect());
+            }
+        }
         if agent == Agent::Pi && kind != "session" {
             summary["leafEntryId"] = row["id"].clone();
             let field = match kind {
@@ -643,7 +822,11 @@ fn transcript(
                 Some((&row["id"], &row["cwd"]))
             }
             (Agent::Codex, "session_meta") => {
-                if !payload["forked_from_id"].is_null() {
+                if native.is_some()
+                    || !payload["history_base"].is_null()
+                    || !payload["forked_from_id"].is_null()
+                    || payload["source"].get("subagent").is_some()
+                {
                     return Err("fork history requires its parent transcript".into());
                 }
                 Some((&payload["id"], &payload["cwd"]))
@@ -727,9 +910,7 @@ fn transcript(
     {
         summary["title"] = Value::String(first.prompt.chars().take(80).collect());
     }
-    if agent == Agent::Pi
-        && let Some(last) = body.turns.last()
-    {
+    if let Some(last) = body.turns.last() {
         summary["lastUserMessage"] = Value::String(last.prompt.chars().take(140).collect());
     }
     summary["messageCount"] = serde_json::json!(
@@ -794,6 +975,44 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_fork_obeys_each_ancestor_boundary() -> Result<(), Error> {
+        use serde_json::json;
+        let header = |id: &str, ordinal: u64, base: Value| json!({"type":"session_meta","ordinal":ordinal,"payload":{"id":id,"cwd":"/repo","history_mode":"paginated","history_base":base}});
+        let base = |id: &str, end: u64, offset: usize| json!({"thread_id":id,"end_ordinal_exclusive":end,"end_byte_offset":offset});
+        let parent = format!(
+            "{}\n{}\n",
+            header("root", 0, Value::Null),
+            json!({"type":"response_item","ordinal":1,"payload":"inherited"})
+        );
+        let extended = format!(
+            "{parent}{}\n",
+            json!({"type":"response_item","ordinal":2,"payload":"excluded"})
+        );
+        let middle = format!("{}\n", header("middle", 2, base("root", 2, parent.len())));
+        let files = std::collections::HashMap::from([
+            ("root".to_owned(), extended.as_str()),
+            ("middle".to_owned(), middle.as_str()),
+        ]);
+        let resolve = |h: Value| resolve_codex(Agent::Codex, &h.to_string(), &files, &mut 65536);
+        let child = header("child", 3, base("middle", 3, middle.len()));
+        let result = resolve(child.clone())?;
+        assert!(result.contains("inherited") && !result.contains("excluded"));
+        let mut other = child;
+        other["payload"]["cwd"] = json!("/other");
+        assert!(resolve(other).is_err());
+        for invalid in [
+            base("missing", 2, 0),
+            base("root", 2, parent.len() - 1),
+            base("root", 4, parent.len()),
+            base("child", 2, 0),
+            base("root", 2, extended.len() + 1),
+        ] {
+            assert!(resolve(header("child", 3, invalid)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn opencode_migration_preserves_one_visible_prefix() -> Result<(), Error> {
