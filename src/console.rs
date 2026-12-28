@@ -65,11 +65,52 @@ impl Console {
         prompt: &str,
         receipt: bool,
     ) -> Result<String, Error> {
-        let mut args = json!({"name":title,"message":prompt});
-        if receipt {
-            args["replyVia"] = json!("hub");
+        self.spawn_receipt(title, prompt, receipt.then_some("hub"))
+            .await
+    }
+
+    pub async fn spawn_receipt(
+        &self,
+        title: &str,
+        prompt: &str,
+        receipt: Option<&str>,
+    ) -> Result<String, Error> {
+        self.peer_message(
+            "spawn_peer",
+            json!({"name":title,"message":prompt}),
+            receipt,
+        )
+        .await
+    }
+
+    async fn peer_message(
+        &self,
+        name: &str,
+        mut args: Value,
+        receipt: Option<&str>,
+    ) -> Result<String, Error> {
+        if let Some(via) = receipt {
+            args["replyVia"] = json!(via);
         }
-        Ok(self.peer_call("spawn_peer", args).await?.to_string())
+        let mut sent = self.peer_call(name, args).await?;
+        if let Some(task) = sent.as_object_mut().and_then(|m| m.remove("watchTask")) {
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(21600);
+            loop {
+                let reply = self
+                    .peer_call("collect_reply", json!({"task":task}))
+                    .await?;
+                if reply["waiting"] != true {
+                    sent["receipt"] = reply["receipt"].clone();
+                    sent["peerState"] = reply["peerState"].clone();
+                    break;
+                }
+                if tokio::time::Instant::now() >= end {
+                    return Err("reply wait expired, inspect the peer before retrying".into());
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        Ok(sent.to_string())
     }
 
     pub async fn usage(&self, since: Option<&str>, until: Option<&str>) -> Result<String, Error> {
@@ -212,17 +253,26 @@ impl Console {
         mode: &str,
         receipt: bool,
     ) -> Result<String, Error> {
+        self.deliver_receipt(id, prompt, wake, mode, receipt.then_some("hub"))
+            .await
+    }
+
+    pub async fn deliver_receipt(
+        &self,
+        id: &str,
+        prompt: &str,
+        wake: bool,
+        mode: &str,
+        receipt: Option<&str>,
+    ) -> Result<String, Error> {
         if !matches!(mode, "auto" | "steer" | "queue") {
             return Err("invalid delivery mode".into());
         }
         if self.peer {
-            let mut args = json!({"sessionId":id,"message":prompt,"wake":wake,"deliveryMode":mode});
-            if receipt {
-                args["replyVia"] = json!("hub");
-            }
-            return Ok(self.peer_call("ping_peer", args).await?.to_string());
+            let args = json!({"sessionId":id,"message":prompt,"wake":wake,"deliveryMode":mode});
+            return self.peer_message("ping_peer", args, receipt).await;
         }
-        if receipt {
+        if receipt.is_some() {
             return Err("receipt requires a task credential".into());
         }
         let info = self.lookup(id).await?;

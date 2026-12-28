@@ -85,6 +85,9 @@ pub(super) async fn tool(
             )?;
             json!({"id":target,"session":session,"messages":messages})
         }
+        Some("collect_reply") if parts[0] == "delegate" => {
+            return receipts::collect(&db, id, &caller, args["task"].as_str().ok_or(bad)?);
+        }
         Some(op @ ("ping_peer" | "spawn_peer")) if parts[0] == "delegate" => {
             let tx = db.transaction().map_err(|_| INTERNAL)?;
             if tx.execute("UPDATE sessions SET peer_sent=peer_sent+1 WHERE id=?1 AND peer_writes=1 AND peer_sent<4",[id]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::FORBIDDEN);}
@@ -98,7 +101,7 @@ pub(super) async fn tool(
                 "message" => false,
                 "name" => !spawning || !args["name"].is_string(),
                 "sessionId" => spawning,
-                "replyVia" => args["replyVia"] != "hub",
+                "replyVia" => !matches!(args["replyVia"].as_str(), Some("hub" | "caller")),
                 "deliveryMode" => {
                     spawning
                         || !matches!(
@@ -158,9 +161,14 @@ pub(super) async fn tool(
                     match steer::insert(&tx, &task, sid, text) {
                         Ok(()) => {
                             let mut result = json!({"sessionId":target,"id":sid,"task":task,"deliveryMode":"steer","state":"pending"});
-                            if args["replyVia"] == "hub" {
-                                result["receipt"] = receipts::add(&tx, target, &caller, &task)?;
-                            }
+                            receipts::request(
+                                &tx,
+                                id,
+                                &caller,
+                                &agent,
+                                &args["replyVia"],
+                                &mut result,
+                            )?;
                             tx.commit().map_err(|_| INTERNAL)?;
                             hub.notify();
                             return Ok(Json(result));
@@ -174,16 +182,9 @@ pub(super) async fn tool(
             }
             let Json(mut result) =
                 enqueue(hub, &tx, serde_json::from_value(input).map_err(|_| bad)?)?;
-            if args["replyVia"] == "hub" {
-                result["receipt"] = receipts::add(
-                    &tx,
-                    result["thread"].as_str().ok_or(INTERNAL)?,
-                    &caller,
-                    result["id"].as_str().ok_or(INTERNAL)?,
-                )?;
-            }
-            tx.commit().map_err(|_| INTERNAL)?;
             result["sessionId"] = result["thread"].clone();
+            receipts::request(&tx, id, &caller, &agent, &args["replyVia"], &mut result)?;
+            tx.commit().map_err(|_| INTERNAL)?;
             result["deliveryMode"] = json!("queue");
             result
         }

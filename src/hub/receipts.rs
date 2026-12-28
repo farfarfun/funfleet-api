@@ -2,7 +2,8 @@ use super::*;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS receipts(
+        "CREATE TEMP TABLE IF NOT EXISTS caller_watches(sender TEXT,task TEXT,PRIMARY KEY(sender,task));
+        CREATE TABLE IF NOT EXISTS receipts(
         id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
         task TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
         created INTEGER DEFAULT(unixepoch()*1000), delivered INTEGER, UNIQUE(parent,task));
@@ -54,6 +55,46 @@ pub(super) fn add(
         'state',CASE WHEN delivered IS NOT NULL THEN 'delivered' WHEN created<=(unixepoch()-604800)*1000 THEN 'expired' ELSE 'pending' END,
         'createdAt',created,'deliveredAt',delivered) FROM receipts WHERE parent=?2 AND task=?3",params![child,parent,task])?
         .pop().ok_or(StatusCode::TOO_MANY_REQUESTS)
+}
+
+pub(super) fn request(
+    db: &Connection,
+    sender: &str,
+    caller: &str,
+    agent: &str,
+    via: &Value,
+    result: &mut Value,
+) -> Result<(), StatusCode> {
+    if via.is_null() {
+        return Ok(());
+    }
+    let task = result["task"]
+        .as_str()
+        .or_else(|| result["id"].as_str())
+        .ok_or(INTERNAL)?;
+    if via == "caller" && agent != "pi" {
+        db.execute("DELETE FROM caller_watches WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=sender AND state='running')",[]).map_err(|_|INTERNAL)?;
+        db.execute(
+            "INSERT OR IGNORE INTO caller_watches(sender,task) VALUES(?1,?2)",
+            params![sender, task],
+        )
+        .map_err(|_| INTERNAL)?;
+        result["watchTask"] = json!(task);
+    } else {
+        let child = result["sessionId"].as_str().ok_or(INTERNAL)?;
+        result["receipt"] = add(db, child, caller, task)?;
+    }
+    Ok(())
+}
+
+// The caller must still be running when the watched task finishes.
+pub(super) fn collect(db: &Connection, sender: &str, parent: &str, task: &str) -> Reply {
+    let (child,state):(String,String)=db.query_row("SELECT s.thread,s.state FROM caller_watches w JOIN sessions s ON s.id=w.task WHERE w.sender=?1 AND w.task=?2",params![sender,task],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::FORBIDDEN)?;
+    if matches!(state.as_str(), "queued" | "running") {
+        return Ok(Json(json!({"waiting":true})));
+    }
+    let receipt = add(db, &child, parent, task)?;
+    Ok(Json(json!({"receipt":receipt,"peerState":state})))
 }
 
 // Queue only when the parent can resume, so offline time does not consume its queue timeout.
