@@ -379,12 +379,19 @@ impl Console {
         self.monitor_job(thread, key, &inferred, async {
             let mut command = tokio::process::Command::new(*program);
             if detached {
-                use std::io::{Write, stderr, stdout};
+                use std::io::{Read, Write, stderr, stdin, stdout};
                 // Only the supervisor may write to the registration pipe.
                 command.stdout(std::process::Stdio::from(stderr()));
                 eprintln!("[funfleet job run] registered");
                 stdout().write_all(b"registered\n")?;
                 stdout().flush()?;
+                // EOF before the parent's acknowledgement cancels the launch.
+                let mut ack = [0; 6];
+                stdin().read_exact(&mut ack)?;
+                if &ack != b"start\n" {
+                    return Err("job launch cancelled".into());
+                }
+                command.stdin(std::process::Stdio::null());
             }
             let mut child = command
                 .args(args)
