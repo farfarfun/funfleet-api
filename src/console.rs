@@ -1,7 +1,17 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[derive(Debug)]
+pub struct InactivePeer;
+impl std::fmt::Display for InactivePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inactive session, use --wake to resume")
+    }
+}
+impl std::error::Error for InactivePeer {}
+
 pub struct Console {
+    peer: bool,
     client: reqwest::Client,
     base: reqwest::Url,
     token: String,
@@ -10,11 +20,44 @@ pub struct Console {
 impl Console {
     pub fn connect() -> Result<Self, Error> {
         let (client, base) = runner::connection()?;
+        let peer = std::env::var_os("FUNFLEET_PEER_TOKEN").is_some();
         Ok(Self {
+            peer,
             client,
             base,
-            token: std::env::var("FUNFLEET_TOKEN")?,
+            token: std::env::var(if peer {
+                "FUNFLEET_PEER_TOKEN"
+            } else {
+                "FUNFLEET_TOKEN"
+            })?,
         })
+    }
+
+    async fn peer_call(&self, name: &str, args: Value) -> Result<Value, Error> {
+        if !self.peer {
+            return Err("requires a task credential".into());
+        }
+        let response = self
+            .client
+            .post(self.base.join("/api/v1/peer")?)
+            .bearer_auth(&self.token)
+            .json(&json!({"name":name,"arguments":args}))
+            .send()
+            .await?;
+        if name == "ping_peer"
+            && response.status() == reqwest::StatusCode::CONFLICT
+            && args["wake"] != true
+        {
+            return Err(InactivePeer.into());
+        }
+        Ok(response.error_for_status()?.json().await?)
+    }
+
+    pub async fn spawn_member(&self, title: &str, prompt: &str) -> Result<String, Error> {
+        Ok(self
+            .peer_call("spawn_peer", json!({"name":title,"message":prompt}))
+            .await?
+            .to_string())
     }
 
     pub async fn usage(&self, since: Option<&str>, until: Option<&str>) -> Result<String, Error> {
@@ -66,6 +109,16 @@ impl Console {
     }
 
     pub async fn list(&self, query: &str, active: bool) -> Result<String, Error> {
+        if self.peer {
+            let data = if query.is_empty() {
+                self.peer_call("list_peers", json!({"includeInactive":!active}))
+                    .await?
+            } else {
+                self.peer_call("search_peers", json!({"query":query}))
+                    .await?
+            };
+            return Ok(data["sessions"].to_string());
+        }
         let data = self
             .fleet(&[
                 ("q", query),
@@ -84,6 +137,12 @@ impl Console {
     }
 
     pub async fn inspect(&self, id: &str) -> Result<String, Error> {
+        if self.peer {
+            return Ok(self
+                .peer_call("inspect_peer", json!({"sessionId":id}))
+                .await?
+                .to_string());
+        }
         Ok(self.lookup(id).await?.to_string())
     }
 
@@ -103,10 +162,19 @@ impl Console {
     }
 
     pub async fn ping(&self, id: &str, prompt: &str, wake: bool) -> Result<String, Error> {
+        if self.peer {
+            return Ok(self
+                .peer_call(
+                    "ping_peer",
+                    json!({"sessionId":id,"message":prompt,"wake":wake}),
+                )
+                .await?
+                .to_string());
+        }
         let info = self.lookup(id).await?;
         let target = &info["session"];
         if !wake && target["active"] != 1 {
-            return Err("inactive session, use --wake to resume".into());
+            return Err(InactivePeer.into());
         }
         self.send(json!({"thread":id,"machine":target["machine"],"workspace":target["workspace"],"agent":target["agent"],"prompt":prompt})).await
     }

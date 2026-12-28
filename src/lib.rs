@@ -2,7 +2,7 @@ mod attachments;
 mod codex;
 mod console;
 mod project;
-pub use console::Console;
+pub use console::{Console, InactivePeer};
 mod acp;
 mod hub;
 mod mcp;
