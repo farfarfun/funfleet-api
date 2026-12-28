@@ -3,8 +3,9 @@ use axum::extract::State;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::hmac;
 
-pub(super) fn issue(hub: &Hub, id: &str, nonce: &str) -> String {
-    let input = format!("peer/{}/{id}/{nonce}", hub.namespace);
+pub(super) fn issue(hub: &Hub, id: &str, nonce: &str, writes: bool) -> String {
+    let scope = if writes { "delegate" } else { "peer" };
+    let input = format!("{scope}/{}/{id}/{nonce}", hub.namespace);
     format!(
         "{input}/{}",
         B64.encode(hmac::sign(&hub.signer, input.as_bytes()).as_ref())
@@ -20,7 +21,7 @@ pub(super) async fn tool(
     let token = credential(&h)?;
     let (input, signature) = token.rsplit_once('/').ok_or(unauthorized)?;
     let parts: Vec<_> = input.split('/').collect();
-    let ["peer", ns, id, _] = parts.as_slice() else {
+    let ["peer" | "delegate", ns, id, _] = parts.as_slice() else {
         return Err(unauthorized);
     };
     let hub = registry
@@ -33,7 +34,7 @@ pub(super) async fn tool(
         &B64.decode(signature).map_err(|_| unauthorized)?,
     )
     .map_err(|_| unauthorized)?;
-    let db = hub.lock()?;
+    let mut db = hub.lock()?;
     let (caller,group):(String,String)=db.query_row("SELECT r.id,coalesce(r.leader,r.id) FROM sessions t JOIN sessions r ON r.id=t.thread WHERE t.id=?1 AND t.state='running' AND t.peer_nonce=?2",params![id,parts[3]],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(unauthorized)?;
     let args = &req["arguments"];
     let bad = StatusCode::BAD_REQUEST;
@@ -64,6 +65,62 @@ pub(super) async fn tool(
                 [target],
             )?;
             json!({"id":target,"messages":messages})
+        }
+        Some(op @ ("ping_peer" | "spawn_peer")) if parts[0] == "delegate" => {
+            let tx = db.transaction().map_err(|_| INTERNAL)?;
+            if tx.execute("UPDATE sessions SET peer_sent=peer_sent+1 WHERE id=?1 AND peer_writes=1 AND peer_sent<4",[id]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::FORBIDDEN);}
+            let msg = args["message"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(bad)?;
+            let spawning = op == "spawn_peer";
+            let fields = args.as_object().ok_or(bad)?;
+            if fields.keys().any(|k| match k.as_str() {
+                "message" => false,
+                "name" => !spawning || !args["name"].is_string(),
+                "sessionId" => spawning,
+                "wake" => spawning || !args["wake"].is_boolean(),
+                _ => true,
+            }) {
+                return Err(bad);
+            }
+            let target = if spawning {
+                caller.as_str()
+            } else {
+                args["sessionId"]
+                    .as_str()
+                    .filter(|t| *t != caller)
+                    .ok_or(bad)?
+            };
+            let (machine,workspace,agent,active):(String,String,String,bool)=tx.query_row(
+                "SELECT machine,workspace,agent,EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND state IN ('queued','running'))
+                 FROM sessions r WHERE id=?1 AND thread=id AND archived=0 AND coalesce(leader,id)=?2
+                 AND (machine,workspace,agent)=(SELECT machine,workspace,agent FROM sessions WHERE id=?3)
+                 AND (?4=0 OR worktree IS NULL)",params![target,group,caller,spawning],
+                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::FORBIDDEN)?;
+            if !spawning && !active && args["wake"] != true {
+                return Err(StatusCode::CONFLICT);
+            }
+            let mut input = json!({"id":uuid::Uuid::new_v4().to_string(),"machine":machine,"workspace":workspace,"agent":agent,"prompt":msg});
+            if spawning {
+                input["parentSessionId"] = json!(caller);
+                input["title"] = args["name"].clone();
+            } else {
+                let from = format!("From: /sessions/{caller}");
+                if msg.starts_with("From: /sessions/") && msg.lines().next() != Some(from.as_str())
+                {
+                    return Err(bad);
+                }
+                input["thread"] = json!(target);
+                if !msg.starts_with(&from) {
+                    input["prompt"] = json!(format!("{from}\n\n{msg}"));
+                }
+            }
+            let Json(mut result) =
+                enqueue(hub, &tx, serde_json::from_value(input).map_err(|_| bad)?)?;
+            tx.commit().map_err(|_| INTERNAL)?;
+            result["sessionId"] = result["thread"].clone();
+            result
         }
         Some("change_title") => {
             let title = args["title"]

@@ -211,6 +211,8 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(default, rename = "allowPeerWrites")]
+    peer_writes: bool,
     #[serde(rename = "worktreeName")]
     worktree: Option<String>,
     #[serde(default)]
@@ -242,6 +244,35 @@ pub(super) fn valid_model(model: &str) -> bool {
 
 async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> Reply {
     hub.authorize(&h)?;
+    let db = hub.lock()?;
+    enqueue(&hub, &db, req)
+}
+
+fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
+    if let Some(parent) = &req.parent {
+        let link = format!("/sessions/{parent}");
+        if req.prompt.trim().is_empty()
+            || parent == &req.id
+            || uuid::Uuid::parse_str(parent).is_err()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=0)",
+                [parent],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        if !req.prompt.starts_with("## Parent\n")
+            || !req.prompt.lines().nth(1).is_some_and(|s| s.contains(&link))
+        {
+            req.prompt = format!("## Parent\n[Parent]({link})\n\n{}", req.prompt);
+        }
+    }
     if req
         .worktree
         .as_ref()
@@ -272,7 +303,6 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let db = hub.lock()?;
     let encoded = serde_json::to_string(&req.files).map_err(|_| INTERNAL)?;
     let thread = req.thread.as_ref().unwrap_or(&req.id);
     let args = params![
@@ -292,12 +322,13 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
         req.worktree.as_ref().map(|name| format!(
             "{name}-{}",
             uuid::Uuid::parse_str(&req.id).unwrap().simple()
-        ))
+        )),
+        req.peer_writes
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15
         WHERE EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
@@ -305,7 +336,7 @@ async fn create(Tenant(hub): Tenant, h: HeaderMap, Json(req): Json<Create>) -> R
             args,
         )
         .map_err(|_| INTERNAL)?;
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",args,|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -644,7 +675,12 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     if let Some(task) = &mut task {
         if let Some(nonce) = nonce {
             let id = task["id"].as_str().ok_or(INTERNAL)?;
-            task["peer_token"] = json!(peer::issue(hub, id, &nonce));
+            let writes = db
+                .query_row("SELECT peer_writes FROM sessions WHERE id=?1", [id], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(|_| INTERNAL)?;
+            task["peer_token"] = json!(peer::issue(hub, id, &nonce, writes));
         }
         hub.notify();
     }
@@ -811,6 +847,10 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     }
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 15 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN peer_nonce TEXT; PRAGMA user_version=16; COMMIT;")?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 16 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN peer_writes INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE sessions ADD COLUMN peer_sent INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=17; COMMIT;")?;
     }
     graph::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;

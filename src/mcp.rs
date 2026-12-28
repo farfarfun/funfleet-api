@@ -2,7 +2,7 @@ use super::{Error, runner};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
-fn tools() -> Value {
+fn tools(writes: bool) -> Value {
     let mut tools = Vec::new();
     for (name, description, field) in [
         (
@@ -27,6 +27,26 @@ fn tools() -> Value {
             "type":"object","properties":{(field):{"type":if optional {"boolean"} else {"string"}}},
             "required":if optional {vec![]} else {vec![field]}, "additionalProperties":false
         }}));
+    }
+    if writes {
+        for (name, description, properties, required) in [
+            (
+                "ping_peer",
+                "Queue a message for a different same-group peer. Set wake only with user consent.",
+                json!({"sessionId":{"type":"string"},"wake":{"type":"boolean"}}),
+                vec!["message", "sessionId"],
+            ),
+            (
+                "spawn_peer",
+                "Create a group member on this machine using the same agent and workspace.",
+                json!({"name":{"type":"string"}}),
+                vec!["message"],
+            ),
+        ] {
+            let mut fields = properties;
+            fields["message"] = json!({"type":"string"});
+            tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","required":required,"properties":fields,"additionalProperties":false}}));
+        }
     }
     json!({"tools":tools})
 }
@@ -69,7 +89,7 @@ pub async fn mcp() -> Result<(), Error> {
                         "serverInfo":{"name":"funfleet","version":env!("CARGO_PKG_VERSION")}});
                 }
                 Some("ping") => reply["result"] = json!({}),
-                Some("tools/list") => reply["result"] = tools(),
+                Some("tools/list") => reply["result"] = tools(token.starts_with("delegate/")),
                 Some("tools/call") => {
                     let response = client
                         .post(url.clone())
