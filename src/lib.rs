@@ -108,6 +108,8 @@ struct Usage {
 #[derive(Serialize, Deserialize)]
 struct Report {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolved_questions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<Ask>,
     usage: Option<Usage>,
     resume: Option<String>,

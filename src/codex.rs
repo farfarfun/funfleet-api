@@ -57,12 +57,62 @@ async fn call(io: &mut Lines, id: u32, method: &str, params: Value) -> io::Resul
 
 #[derive(Default)]
 struct Questions {
+    resolved: std::collections::HashSet<String>,
     seen: std::collections::HashSet<String>,
     pending: std::collections::VecDeque<Ask>,
     replies: std::collections::HashSet<String>,
 }
 
 impl Questions {
+    // Native replies can arrive before their question on thread replay.
+    // Only the identity is sent back to Hub, never the answer text.
+    fn observe_reply(&mut self, item: &Value) {
+        if item["type"] != "userMessage" {
+            return;
+        }
+        for part in item["content"].as_array().into_iter().flatten() {
+            if part["type"] != "text" {
+                continue;
+            }
+            let Some(body) = part["text"]
+                .as_str()
+                .map(str::trim)
+                .and_then(|text| text.strip_prefix("<send_user_message_question_reply>"))
+                .and_then(|text| text.strip_suffix("</send_user_message_question_reply>"))
+            else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(body) else {
+                continue;
+            };
+            for row in value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(&value))
+            {
+                if self.resolved.len() >= 128 {
+                    break;
+                }
+                if let Some(id) = row["questionItemId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 2048)
+                    && row["answer"].is_string()
+                {
+                    self.resolved.insert(id.to_owned());
+                }
+            }
+        }
+        self.pending.retain(|ask| {
+            serde_json::from_str::<Value>(&ask.details)
+                .ok()
+                .is_none_or(|v| {
+                    v["id"]
+                        .as_str()
+                        .is_none_or(|id| !self.resolved.contains(id))
+                })
+        });
+    }
+
     fn observe(&mut self, item: &Value) {
         if item["delivery"] != "async" {
             return;
@@ -84,7 +134,10 @@ impl Questions {
                 continue;
             };
             let native = json!(["request_user_input_async", id, index]).to_string();
-            if row["isSecret"] == true || !self.seen.insert(native.clone()) {
+            if row["isSecret"] == true
+                || self.resolved.contains(&native)
+                || !self.seen.insert(native.clone())
+            {
                 continue;
             }
             let options: Vec<_> = row["options"]
@@ -142,6 +195,21 @@ pub(super) async fn execute(
             })
             .ok_or_else(|| io::Error::other("invalid Codex thread"))?;
         resume = Some(thread.to_owned());
+        if task.resume.is_some() {
+            for turn in ready["thread"]["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+            {
+                for item in turn["items"].as_array().into_iter().flatten().rev() {
+                    questions.observe_reply(item);
+                }
+                if questions.resolved.len() >= 128 {
+                    break;
+                }
+            }
+        }
         let mut input = vec![json!({"type":"text","text":task.prompt})];
         input.extend(
             images
@@ -262,6 +330,15 @@ pub(super) async fn execute(
             }
             let item = &p["item"];
             match event["method"].as_str() {
+                Some("item/completed") if item["type"] == "userMessage" => {
+                    let before = questions.pending.front().map(|a| a.key.clone());
+                    questions.observe_reply(item);
+                    if before.is_some()
+                        && before.as_ref() != questions.pending.front().map(|a| &a.key)
+                    {
+                        approval.asks.send_replace(None);
+                    }
+                }
                 Some("item/agentMessage/delta" | "item/plan/delta") => {
                     if let Some(delta) = p["delta"].as_str() {
                         if progress.borrow().len() + delta.len() > 196608 {
@@ -352,6 +429,7 @@ pub(super) async fn execute(
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
     Report {
+        resolved_questions: questions.resolved.into_iter().collect(),
         questions: questions.pending.into(),
         id: task.id,
         success: result.is_ok(),
@@ -386,4 +464,23 @@ pub(super) async fn models(cmd: Command) -> io::Result<Vec<String>> {
         .take(100)
         .map(String::from)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_answers_retire_only_matching_questions_in_either_order() {
+        let mut q = Questions::default();
+        let ask = json!({"id":"a","delivery":"async","questions":[{"title":"First?"},{"title":"Second?"}]});
+        let reply = |index| {
+            let data = json!([{"answer":"yes","questionItemId":json!(["request_user_input_async","a",index]).to_string()}]);
+            json!({"type":"userMessage","content":[{"type":"text","text":format!("<send_user_message_question_reply>\n{data}\n</send_user_message_question_reply>")}]})
+        };
+        q.observe_reply(&reply(1));
+        q.observe(&ask);
+        assert_eq!(q.pending.len(), 1);
+        q.observe_reply(&reply(0));
+        assert!(q.pending.is_empty());
+    }
 }

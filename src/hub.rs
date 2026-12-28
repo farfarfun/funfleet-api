@@ -765,6 +765,24 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         )
         .map_err(|_| INTERNAL)?;
         if updated == 1 && report.success {
+            if !report.resolved_questions.is_empty()
+                && report.resolved_questions.len() <= 128
+                && let Some(native) = report.resume.as_deref()
+            {
+                tx.execute(
+                    "DELETE FROM optional_questions WHERE task IN (
+                    SELECT old.id FROM sessions old JOIN sessions active ON active.thread=old.thread
+                    JOIN sessions root ON root.id=old.thread
+                    WHERE active.id=?1 AND root.agent='codex' AND root.native=?2)
+                    AND details->>'id' IN (SELECT value FROM json_each(?3))",
+                    params![
+                        report.id,
+                        native,
+                        json!(report.resolved_questions).to_string()
+                    ],
+                )
+                .map_err(|_| INTERNAL)?;
+            }
             for ask in report.questions.iter().take(32) {
                 if !ask.question
                     || ask.details.len() > 16384

@@ -340,6 +340,7 @@ pub(super) async fn execute(
         ),
     };
     Report {
+        resolved_questions: vec![],
         questions: Vec::new(),
         usage,
         id: task.id,
