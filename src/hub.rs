@@ -178,7 +178,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         vec![]
     };
     let messages = query(&db,
-        "SELECT json_object('id',id,'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'output',output,'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     let receipt = if f.before.is_none()
@@ -468,6 +468,7 @@ async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) 
 }
 
 fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
+    let tools = tools::encode(&request.tools)?;
     let mut db = hub.lock()?;
     let roots = request
         .workspaces
@@ -502,13 +503,13 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                 .is_some_and(|n| n <= u.input_tokens)
         });
         let updated = tx.execute(
-            "UPDATE sessions SET state=?1,output=?2,unread=1,usage=?5 WHERE id=?3 AND machine=?4 AND state='running'",
+            "UPDATE sessions SET state=?1,output=?2,unread=1,usage=?5,tools=?6 WHERE id=?3 AND machine=?4 AND state='running'",
             params![
                 if report.success { "done" } else { "failed" },
                 report.output,
                 report.id,
                 name,
-                usage.as_ref().map(|u|json!(u).to_string())
+                usage.as_ref().map(|u|json!(u).to_string()),tools
             ],
         )
         .map_err(|_| INTERNAL)?;
@@ -533,8 +534,8 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         }
         if db
             .execute(
-                "UPDATE sessions SET output=?1 WHERE id=?2 AND machine=?3 AND state='running'",
-                params![progress.output, progress.id, name],
+                "UPDATE sessions SET output=?1,tools=?4 WHERE id=?2 AND machine=?3 AND state='running'",
+                params![progress.output, progress.id, name,tools],
             )
             .map_err(|_| INTERNAL)?
             == 0
@@ -719,6 +720,9 @@ fn open(path: &str, namespace: Namespace) -> Result<Arc<Hub>, Error> {
           CREATE INDEX sessions_leader ON sessions(leader);
           PRAGMA user_version=10; COMMIT;",
         )?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 10 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN tools TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version=11; COMMIT;")?;
     }
     if path == "funfleet.sqlite" {
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);

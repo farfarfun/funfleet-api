@@ -6,6 +6,7 @@ mod acp;
 mod hub;
 mod pi;
 mod runner;
+mod tools;
 pub use hub::hub;
 pub use runner::runner;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    tools: Vec<tools::Tool>,
     workspaces: Option<Vec<String>>,
     parallel: Option<u8>,
     #[serde(default)]

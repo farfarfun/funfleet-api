@@ -5,6 +5,7 @@ use std::{io, path::PathBuf, time::Duration};
 use tokio::{process::Command, sync::watch};
 
 pub(super) struct Approval {
+    pub tools: tools::Updates,
     pub asks: watch::Sender<Option<Ask>>,
     pub decisions: watch::Receiver<Option<(String, bool)>>,
 }
@@ -96,6 +97,17 @@ impl Session {
                 && event["params"]["sessionId"] == params["sessionId"]
             {
                 let update = &event["params"]["update"];
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    tools::record(
+                        &self.approval.tools,
+                        &update["toolCallId"],
+                        update["title"].as_str(),
+                        update["status"].as_str().unwrap_or("in_progress"),
+                    );
+                }
                 if update["sessionUpdate"] == "agent_message_chunk"
                     && let Some(text) = update["content"]["text"].as_str()
                 {

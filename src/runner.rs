@@ -13,7 +13,7 @@ struct Transcript {
 }
 
 impl Transcript {
-    fn accept(&mut self, line: &[u8]) {
+    fn accept(&mut self, line: &[u8], tools: &tools::Updates) {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             return;
         };
@@ -25,10 +25,54 @@ impl Transcript {
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
                 event["item"]["text"].as_str()
             }
-            Some("assistant") => {
+            Some("item.started" | "item.completed")
+                if matches!(
+                    event["item"]["type"].as_str(),
+                    Some("command_execution" | "mcp_tool_call" | "file_change" | "web_search")
+                ) =>
+            {
+                let item = &event["item"];
+                let status =
+                    item["status"]
+                        .as_str()
+                        .unwrap_or(if event["type"] == "item.completed" {
+                            "completed"
+                        } else {
+                            "in_progress"
+                        });
+                tools::record(
+                    tools,
+                    &item["id"],
+                    item["tool"].as_str().or_else(|| item["type"].as_str()),
+                    status,
+                );
+                None
+            }
+            Some("assistant" | "user") => {
                 if let Some(blocks) = event["message"]["content"].as_array() {
                     for block in blocks {
-                        if let Some(text) = block["text"].as_str() {
+                        if block["type"] == "tool_use" {
+                            tools::record(
+                                tools,
+                                &block["id"],
+                                block["name"].as_str(),
+                                "in_progress",
+                            );
+                        } else if block["type"] == "tool_result" {
+                            tools::record(
+                                tools,
+                                &block["tool_use_id"],
+                                None,
+                                if block["is_error"] == true {
+                                    "failed"
+                                } else {
+                                    "completed"
+                                },
+                            );
+                        }
+                        if event["type"] == "assistant"
+                            && let Some(text) = block["text"].as_str()
+                        {
                             self.output.push_str(text);
                         }
                     }
@@ -154,7 +198,7 @@ async fn execute(
             pending.extend_from_slice(chunk);
             if let Some(end) = pending.iter().rposition(|&b| b == b'\n') {
                 for line in pending[..end].split(|&b| b == b'\n') {
-                    transcript.accept(line);
+                    transcript.accept(line, &approval.tools);
                 }
                 pending.drain(..=end);
                 if transcript.output.len() <= 196608 {
@@ -170,7 +214,7 @@ async fn execute(
         },
     )
     .await;
-    transcript.accept(&pending);
+    transcript.accept(&pending, &approval.tools);
     let resume = transcript
         .resume
         .filter(|id| uuid::Uuid::parse_str(id).is_ok());
@@ -274,6 +318,7 @@ async fn run_slot(
     parallel: u8,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        tools: vec![],
         workspaces: Some(roots.keys().cloned().collect()),
         parallel: Some(parallel),
         project: env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
@@ -286,6 +331,7 @@ async fn run_slot(
     };
     let mut worker: Option<tokio::task::JoinHandle<Report>> = None;
     let mut updates = watch::channel(String::new()).1;
+    let (tools, tool_changes) = watch::channel(Vec::new());
     let (asks, requests) = watch::channel(None);
     let (decide, decisions) = watch::channel(None);
     loop {
@@ -296,6 +342,11 @@ async fn run_slot(
         } else if let Some(progress) = &mut pending.progress {
             progress.ask = requests.borrow().clone();
             progress.output.clone_from(&updates.borrow());
+        }
+        if pending.report.is_some() || pending.progress.is_some() {
+            pending.tools.clone_from(&tool_changes.borrow());
+        } else {
+            pending.tools.clear();
         }
         let response = client
             .post(endpoint.clone())
@@ -333,6 +384,7 @@ async fn run_slot(
                     if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()
                     {
+                        tools.send_replace(vec![]);
                         let Some(root) = roots.get(&task.workspace) else {
                             pending.report = Some(Report {
                                 usage: None,
@@ -354,6 +406,7 @@ async fn run_slot(
                         asks.send_replace(None);
                         decide.send_replace(None);
                         let approval = acp::Approval {
+                            tools: tools.clone(),
                             asks: asks.clone(),
                             decisions: decisions.clone(),
                         };
