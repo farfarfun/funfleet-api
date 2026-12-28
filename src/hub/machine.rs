@@ -317,44 +317,60 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     Ok(Json(json!({"type":"success","sessionId":id})))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ModelQuery {
+    cwd: Option<String>,
+}
+
 pub(super) async fn agent_models(
+    Query(query): Query<ModelQuery>,
     Tenant(hub): Tenant,
     h: HeaderMap,
     Path(id): Path<String>,
     uri: axum::http::Uri,
 ) -> Reply {
     hub.authorize(&h)?;
-    let claude = uri.path().ends_with("/claude-models");
-    let kind = if claude { "claude" } else { "pi" };
-    let name = {
+    let kind = match uri.path().rsplit('/').next() {
+        Some("claude-models") => "claude",
+        Some("pi-models") => "pi",
+        Some("opencode-models") => "opencode",
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    let (name, workspace) = {
         let db = hub.lock()?;
-        let name = if uri.path().starts_with("/api/sessions/") {
-            let (machine, agent): (String, String) = db
+        let (name, cwd) = if uri.path().starts_with("/api/sessions/") {
+            let (machine, agent, workspace, tree): (String, String, String, bool) = db
                 .query_row(
-                    "SELECT machine,agent FROM sessions WHERE id=?1 AND thread=id AND archived=0",
-                    [&id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|_| INTERNAL)?
-                .ok_or(StatusCode::NOT_FOUND)?;
-            if agent != "pi" {
+                    "SELECT machine,agent,workspace,worktree IS NOT NULL FROM sessions WHERE id=?1 AND thread=id AND archived=0",
+                    [&id], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)),
+                ).optional().map_err(|_| INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+            if agent != kind || (kind == "opencode" && tree) {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            machine
+            (machine, Some(workspace))
         } else {
-            id
+            (id, query.cwd)
         };
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value=?2 AND project AND iif(?2='pi',pi_models,claude_models) AND seen>=unixepoch()-15)",params![name,kind],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value=?2 AND project AND
+            CASE ?2 WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
+            AND seen>=unixepoch()-15)",params![name,kind],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
             return Err(StatusCode::CONFLICT);
         }
-        name
+        if kind=="opencode" && !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,cwd],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        (name, cwd.unwrap_or_default())
+    };
+    let cache_key = if kind == "opencode" {
+        format!("opencode:{workspace}")
+    } else {
+        kind.to_owned()
     };
     let cached: Option<String> = hub
         .lock()?
         .query_row(
             "SELECT models FROM agent_catalog WHERE machine=?1 AND agent=?2 AND fetched>unixepoch()-60",
-            params![name,kind],
+            params![name,cache_key],
             |r| r.get(0),
         )
         .optional()
@@ -367,32 +383,39 @@ pub(super) async fn agent_models(
     let Json(data) = request_inspection(
         &hub,
         name.clone(),
-        if claude {
-            project::View::ClaudeModels
-        } else {
-            project::View::PiModels
+        match kind {
+            "opencode" => project::View::OpencodeModels { workspace },
+            "claude" => project::View::ClaudeModels,
+            _ => project::View::PiModels,
         },
     )
     .await?;
     if !data.success {
         return Err(StatusCode::BAD_GATEWAY);
     }
-    let models: Vec<Value> =
-        serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let models = if claude {
-        runner::claude_catalog(&models)
+    let models: Vec<Value> = if kind == "opencode" {
+        project::opencode_ids(&data.output)
+            .into_iter()
+            .map(|id| json!({"modelId":id}))
+            .collect()
     } else {
-        let mut models = pi::catalog(&models);
-        for model in &mut models {
-            model["supportedReasoningEfforts"] = json!(pi::levels(model));
+        let models: Vec<Value> =
+            serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if kind == "claude" {
+            runner::claude_catalog(&models)
+        } else {
+            let mut models = pi::catalog(&models);
+            for model in &mut models {
+                model["supportedReasoningEfforts"] = json!(pi::levels(model));
+            }
+            models
         }
-        models
     };
     if !models.is_empty() {
         hub.lock()?
             .execute(
                 "INSERT OR REPLACE INTO agent_catalog VALUES(?1,?2,?3,unixepoch())",
-                params![name, kind, json!(models).to_string()],
+                params![name, cache_key, json!(models).to_string()],
             )
             .map_err(|_| INTERNAL)?;
     }

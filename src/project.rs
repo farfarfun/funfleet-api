@@ -8,6 +8,9 @@ pub(super) enum View {
     Quotas,
     PiModels,
     ClaudeModels,
+    OpencodeModels {
+        workspace: String,
+    },
     Paths {
         paths: Vec<String>,
     },
@@ -188,7 +191,8 @@ pub(super) async fn read(
         return result;
     }
     let alias = match &request.view {
-        View::ForkSnapshot { workspace, .. }
+        View::OpencodeModels { workspace }
+        | View::ForkSnapshot { workspace, .. }
         | View::LocalHistory { workspace, .. }
         | View::File { workspace, .. }
         | View::Git { workspace, .. }
@@ -212,6 +216,26 @@ pub(super) async fn read(
         {
             result.success = true;
             result.output = child;
+        }
+        return result;
+    }
+    if matches!(request.view, View::OpencodeModels { .. }) {
+        if agents.contains(&Agent::Opencode)
+            && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && std::env::var("FUNFLEET_OPENCODE_MODELS").as_deref() == Ok("1")
+        {
+            let mut cmd = runner::agent_command(Agent::Opencode);
+            cmd.current_dir(root)
+                .arg("models")
+                .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+                .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+                .env("NO_COLOR", "1");
+            if let Ok((true, output)) =
+                funfleet_core::capture(cmd, "", 196608, Duration::from_secs(8)).await
+            {
+                result.output = opencode_ids(&output).join("\n");
+                result.success = true;
+            }
         }
         return result;
     }
@@ -294,6 +318,7 @@ pub(super) async fn read(
     match &request.view {
         View::Paths { .. }
         | View::ForkSnapshot { .. }
+        | View::OpencodeModels { .. }
         | View::ClaudeModels
         | View::PiModels
         | View::Quotas
@@ -1013,5 +1038,24 @@ fn static_command_templates() {
         expand("check $ARGUMENTS", "$USER")
             .unwrap()
             .ends_with("check $USER")
+    );
+}
+
+pub(super) fn opencode_ids(raw: &str) -> Vec<&str> {
+    raw.lines()
+        .filter(|id| id.contains('/') && hub::valid_agent_model(Agent::Opencode, id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(512)
+        .collect()
+}
+
+#[test]
+fn opencode_models_only_include_provider_ids() {
+    assert_eq!(
+        opencode_ids(
+            "provider/model\nprovider/model\nwarning: x/y\n../bad\nhttps://example.com\nother"
+        ),
+        ["provider/model"]
     );
 }

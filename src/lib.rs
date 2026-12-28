@@ -159,6 +159,8 @@ struct Poll {
     #[serde(default)]
     claude_models: bool,
     #[serde(default)]
+    opencode_models: bool,
+    #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,
     version: Option<String>,

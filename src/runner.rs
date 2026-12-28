@@ -514,6 +514,8 @@ async fn run_slot(
         project_paths: cfg!(unix),
         pi_models: true,
         claude_models: true,
+        opencode_models: agents.contains(&Agent::Opencode)
+            && env::var("FUNFLEET_OPENCODE_MODELS").as_deref() == Ok("1"),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
         codex_models: catalog
