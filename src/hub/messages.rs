@@ -58,11 +58,15 @@ pub(super) async fn send(
         .ok_or(StatusCode::NOT_FOUND)?;
     let ok = || Ok(Json(json!({"ok":true})));
     let id = uuid::Uuid::new_v4().to_string();
-    if let Some(local) = &msg.local_id {
+    {
+        let local = msg
+            .local_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let hash = digest(&SHA256, &serde_json::to_vec(&msg).map_err(|_| bad)?);
         let changed = tx
             .execute(
-                "INSERT OR IGNORE INTO message_keys VALUES(?1,?2,?3,?4)",
+                "INSERT OR IGNORE INTO message_keys(thread,local,delivery,hash,received) VALUES(?1,?2,?3,?4,unixepoch()*1000)",
                 params![thread, local, id, hash.as_ref()],
             )
             .map_err(|_| INTERNAL)?;
@@ -346,7 +350,21 @@ fn modify(hub: &Hub, thread: &str, id: &str, action: Action) -> Reply {
 }
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS message_epochs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,epoch INTEGER NOT NULL);
+    db.execute_batch("CREATE TABLE IF NOT EXISTS message_epochs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,epoch INTEGER NOT NULL);")?;
+    if matches!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?,
+        20 | 21
+    ) {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+          ALTER TABLE message_keys ADD COLUMN received INTEGER;
+          INSERT INTO message_epochs SELECT id,1 FROM sessions WHERE id=thread
+            ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
+          PRAGMA user_version=22; COMMIT;",
+        )?;
+    }
+    // A turn reserves two positions per tool (at most 32) plus 16 steers and one final reply.
+    db.execute_batch("
         CREATE TRIGGER IF NOT EXISTS message_changed AFTER UPDATE OF state,output,prompt ON sessions
         WHEN (OLD.state='queued' AND NEW.state!='queued') OR NEW.output!=OLD.output OR NEW.prompt!=OLD.prompt
         BEGIN
@@ -374,7 +392,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         END;
         CREATE TEMP VIEW rest_steers AS
           SELECT s.thread, s.rowid*128+64+row_number() OVER (PARTITION BY t.task ORDER BY t.rowid) seq,
-            coalesce(t.accepted_at,s.started*1000) stamp,t.task,t.id,t.body,t.accepted_at,
+            coalesce(t.accepted_at,k.received,s.started*1000) stamp,t.task,t.id,t.body,t.accepted_at,
             CASE WHEN t.accepted_at IS NOT NULL THEN 'invoked'
                  WHEN t.state='pending' AND s.state='running' THEN 'dispatching'
                  ELSE 'indeterminate' END state
@@ -382,7 +400,8 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
           JOIN message_keys k ON k.thread=s.thread AND k.delivery=t.id
           WHERE NOT EXISTS(SELECT 1 FROM sessions other WHERE other.id=t.id);
         CREATE TEMP VIEW timeline AS
-        SELECT thread,rowid*128 seq,coalesce(started,created)*1000 stamp,id task,0 reply,state,id mid,NULL tool FROM sessions
+        SELECT s.thread,s.rowid*128 seq,coalesce(s.started*1000,k.received,s.created*1000) stamp,s.id task,0 reply,s.state,s.id mid,NULL tool
+        FROM sessions s LEFT JOIN message_keys k ON k.delivery=s.id AND k.thread=s.thread
         WHERE state!='cancelled' OR started IS NOT NULL
         UNION ALL SELECT thread,rowid*128+127,coalesce(ended,started,created)*1000,id,1,state,'reply:'||id,NULL FROM sessions WHERE output!=''
         UNION ALL SELECT s.thread,s.rowid*128+1+2*j.key+result,coalesce(s.started,s.created)*1000,s.id,2+result,s.state,
@@ -399,15 +418,6 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
               ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
           END;"
         ))?;
-    }
-    // A turn reserves two positions per tool (at most 32) plus 16 steers and one final reply.
-    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 20 {
-        db.execute_batch(
-            "BEGIN IMMEDIATE;
-          INSERT INTO message_epochs SELECT id,1 FROM sessions WHERE id=thread
-            ON CONFLICT(thread) DO UPDATE SET epoch=epoch+1;
-          PRAGMA user_version=21; COMMIT;",
-        )?;
     }
     Ok(())
 }
@@ -552,13 +562,13 @@ fn envelopes(
 ) -> Result<Vec<Value>, StatusCode> {
     let ids: Vec<_> = positions.iter().map(|p| p.1).collect();
     let rows=query(db,"SELECT CASE WHEN t.reply=4 THEN
-        json_patch(json_object('id',t.mid,'seq',t.seq,'localId',k.local,'createdAt',s.started*1000,
+        json_patch(json_object('id',t.mid,'seq',t.seq,'localId',k.local,'createdAt',coalesce(k.received,s.started*1000),'receivedAt',k.received,
             'invokedAt',a.accepted_at,'scheduledAt',NULL,'contentRevision',0,
-            'content',json_object('role','user','content',json_object('type','text','text',a.body))),
+            'content',json_object('role','user','meta',json_object('sentFrom','webapp','deliveryMode','steer'),'content',json_object('type','text','text',a.body))),
           CASE t.state WHEN 'dispatching' THEN json_object('deliveryPending',json('true'))
           WHEN 'indeterminate' THEN json_object('deliveryState','indeterminate') ELSE '{}' END)
         ELSE json_object('id',t.mid,'seq',t.seq,
-        'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,s.created*1000),
+        'localId',iif(t.reply,NULL,k.local),'createdAt',iif(t.reply,t.stamp,coalesce(k.received,s.created*1000)),'receivedAt',k.received,
         'invokedAt',iif(t.reply,NULL,s.started*1000),'scheduledAt',iif(t.reply,NULL,s.scheduled*1000),
         'contentRevision',iif(t.reply=1,s.revision,0),'content',json(iif(t.reply,
           json_object('role','agent','content',json_object('type','codex','data',json(CASE t.reply
@@ -567,7 +577,8 @@ fn envelopes(
               'input',json(iif(t.tool->>'command' IS NULL,'{}',json_object('command',t.tool->>'command'))))
             ELSE json_object('type','tool-call-result','callId',t.tool->>'id','output',coalesce(t.tool->>'output',''),
               'is_error',json(iif(t.tool->>'status'='failed','true','false'))) END))),
-          json_object('role','user','content',json_object('type','text','text',s.prompt))))) END
+          json_patch(json_object('role','user','content',json_object('type','text','text',s.prompt)),
+            iif(k.local IS NULL,'{}',json_object('meta',json_object('sentFrom','webapp','deliveryMode','queue'))))))) END
         FROM timeline t JOIN sessions s ON s.id=t.task LEFT JOIN message_keys k ON k.delivery=t.mid AND k.thread=t.thread
         LEFT JOIN steering a ON t.reply=4 AND a.task=t.task AND a.id=t.mid
         WHERE t.thread=?1 AND (t.seq IN (SELECT value FROM json_each(?2)) OR (?3 AND t.state IN ('queued','dispatching','indeterminate') AND k.local IS NOT NULL))
