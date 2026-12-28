@@ -111,6 +111,7 @@ pub(super) async fn send(
         if let Some(task) = task {
             match steer::insert(&tx, &task, &id, &msg.text) {
                 Ok(()) => {
+                    received(&tx, &thread, &id)?;
                     tx.commit().map_err(|_| INTERNAL)?;
                     hub.notify();
                     return ok();
@@ -143,8 +144,33 @@ pub(super) async fn send(
         )
         .map_err(|_| INTERNAL)?;
     }
+    received(&tx, &thread, &id)?;
     tx.commit().map_err(|_| INTERNAL)?;
     ok()
+}
+
+fn received(db: &Connection, thread: &str, id: &str) -> Result<(), StatusCode> {
+    let position = db
+        .query_row(
+            "SELECT stamp,seq FROM timeline WHERE thread=?1 AND mid=?2 AND reply IN (0,4)",
+            params![thread, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| INTERNAL)?;
+    let message = envelopes(db, thread, &[position], false)?
+        .pop()
+        .ok_or(INTERNAL)?;
+    let event = json!({"type":"message-received","sessionId":thread,"message":message});
+    publish(db, thread, event)
+}
+
+fn publish(db: &Connection, thread: &str, event: Value) -> Result<(), StatusCode> {
+    db.execute(
+        "INSERT INTO broadcast(kind,target,payload) VALUES(json_extract(?2,'$.type'),?1,?2)",
+        params![thread, event.to_string()],
+    )
+    .map_err(|_| INTERNAL)?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -373,6 +399,19 @@ fn modify(hub: &Hub, thread: &str, id: &str, action: Action) -> Reply {
             "pending"
         }
     };
+    match action {
+        Action::Cancel => publish(
+            &tx,
+            thread,
+            json!({"type":"message-cancelled","sessionId":thread,"messageId":id,"localId":local}),
+        )?,
+        Action::Retry => publish(
+            &tx,
+            thread,
+            json!({"type":"messages-requeued","sessionId":thread,"localIds":[local]}),
+        )?,
+        Action::Steer => received(&tx, thread, id)?,
+    }
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
     status(outcome)

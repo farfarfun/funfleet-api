@@ -3,19 +3,52 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    // The journal rolls back with the originating transaction. It contains IDs only.
+    // The journal rolls back with the originating transaction.
     db.execute_batch("
-        CREATE TEMP TABLE broadcast(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,target TEXT NOT NULL);
+        CREATE TEMP TABLE broadcast(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,target TEXT NOT NULL,
+          payload TEXT,bytes INTEGER GENERATED ALWAYS AS (length(cast(payload AS BLOB))) STORED);
         CREATE TEMP TRIGGER trim_broadcast AFTER INSERT ON broadcast BEGIN
           DELETE FROM broadcast WHERE seq<=NEW.seq-256;
+          DELETE FROM broadcast WHERE seq<NEW.seq AND seq<=(
+            SELECT max(seq) FROM (
+              SELECT seq,sum(coalesce(bytes,length(kind)+length(target)+30)) OVER (ORDER BY seq DESC) total FROM broadcast
+            ) WHERE total>2097152
+          );
         END;
         CREATE TEMP TRIGGER session_created AFTER INSERT ON sessions WHEN NEW.thread IS NOT NULL BEGIN
           INSERT INTO broadcast(kind,target) VALUES(iif(NEW.id=NEW.thread,'session-added','messages-invalidated'),NEW.thread);
         END;
-        CREATE TEMP TRIGGER session_changed AFTER UPDATE OF state,output,prompt,tools,title,pinned,archived,manual_summary,title_locked,translate_input ON sessions WHEN NEW.thread IS NOT NULL BEGIN
+        CREATE TEMP TRIGGER session_changed AFTER UPDATE OF state,output,prompt,tools,title,pinned,archived,manual_summary,title_locked,translate_input ON sessions
+        WHEN NEW.thread IS NOT NULL AND (NEW.state,NEW.output,NEW.prompt,NEW.tools,NEW.title,NEW.pinned,NEW.archived,NEW.manual_summary,NEW.title_locked,NEW.translate_input)
+          IS NOT (OLD.state,OLD.output,OLD.prompt,OLD.tools,OLD.title,OLD.pinned,OLD.archived,OLD.manual_summary,OLD.title_locked,OLD.translate_input) BEGIN
           INSERT INTO broadcast(kind,target) VALUES('session-updated',NEW.thread);
         END;
+        CREATE TEMP TRIGGER queue_consumed AFTER UPDATE OF started ON sessions
+        WHEN OLD.started IS NULL AND NEW.started IS NOT NULL BEGIN
+          INSERT INTO broadcast(kind,target,payload)
+          SELECT 'messages-consumed',thread,json_object('type','messages-consumed','sessionId',thread,'localIds',json_array(local),'invokedAt',NEW.started*1000)
+          FROM message_keys WHERE delivery=NEW.id AND thread=NEW.thread;
+        END;
+        CREATE TEMP TRIGGER steer_consumed AFTER UPDATE OF accepted_at ON steering
+        WHEN OLD.accepted_at IS NULL AND NEW.accepted_at IS NOT NULL BEGIN
+          INSERT INTO broadcast(kind,target,payload)
+          SELECT 'messages-consumed',thread,json_object('type','messages-consumed','sessionId',thread,'localIds',json_array(local),'invokedAt',NEW.accepted_at)
+          FROM message_keys WHERE delivery=NEW.id;
+        END;
+        CREATE TEMP TRIGGER steer_uncertain AFTER UPDATE OF state ON sessions
+        WHEN OLD.state='running' AND NEW.state!='running' BEGIN
+          INSERT INTO broadcast(kind,target,payload)
+          SELECT 'messages-indeterminate',k.thread,json_object('type','messages-indeterminate','sessionId',k.thread,'localIds',json_array(k.local))
+          FROM message_keys k JOIN steering t ON t.id=k.delivery WHERE t.task=NEW.id AND t.state='pending' AND k.thread=NEW.thread;
+        END;
+        CREATE TEMP TRIGGER steer_rejected AFTER UPDATE OF state ON steering
+        WHEN OLD.state='pending' AND NEW.state='rejected' BEGIN
+          INSERT INTO broadcast(kind,target,payload)
+          SELECT 'messages-indeterminate',thread,json_object('type','messages-indeterminate','sessionId',thread,'localIds',json_array(local))
+          FROM message_keys WHERE delivery=NEW.id;
+        END;
         CREATE TEMP TRIGGER session_deleted AFTER DELETE ON sessions WHEN OLD.id=OLD.thread BEGIN
+          UPDATE broadcast SET kind='messages-invalidated',payload=NULL WHERE target=OLD.id AND payload IS NOT NULL;
           INSERT INTO broadcast(kind,target) VALUES('session-removed',OLD.id);
         END;
         CREATE TEMP TRIGGER machine_label_insert AFTER INSERT ON machine_labels BEGIN
@@ -88,7 +121,7 @@ impl Subscription {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut stmt =
-            db.prepare("SELECT seq,kind,target FROM broadcast WHERE seq>?1 ORDER BY seq")?;
+            db.prepare("SELECT seq,kind,target,payload FROM broadcast WHERE seq>?1 ORDER BY seq")?;
         let mut rows = stmt.query([self.cursor])?;
         while let Some(row) = rows.next()? {
             let seq: i64 = row.get(0)?;
@@ -113,7 +146,10 @@ impl Subscription {
             return Ok(Some(
                 Event::default()
                     .id(format!("{}:{seq}:{}", self.epoch, self.tag))
-                    .data(json!({"type":kind,(key):target}).to_string()),
+                    .data(
+                        row.get::<_, Option<String>>(3)?
+                            .unwrap_or_else(|| json!({"type":kind,(key):target}).to_string()),
+                    ),
             ));
         }
         Ok(None)
@@ -127,7 +163,7 @@ pub(super) async fn events(
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     hub.authorize(&h)?;
     let changes = hub.changes.subscribe();
-    let head: i64 = {
+    let (floor, head): (i64, i64) = {
         let db = hub.lock()?;
         for (target, sql) in [
             (
@@ -145,9 +181,11 @@ pub(super) async fn events(
                 return Err(StatusCode::NOT_FOUND);
             }
         }
-        db.query_row("SELECT coalesce(max(seq),0) FROM broadcast", [], |r| {
-            r.get(0)
-        })
+        db.query_row(
+            "SELECT coalesce(min(seq)-1,0),coalesce(max(seq),0) FROM broadcast",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .map_err(|_| INTERNAL)?
     };
     let epoch = hub.generation.to_string()[..8].to_owned();
@@ -169,7 +207,7 @@ pub(super) async fn events(
                 .parse::<i64>()
                 .ok()
         })
-        .filter(|n| *n >= 0 && *n <= head && head - *n <= 256);
+        .filter(|n| *n >= floor && *n <= head);
     let id = Uuid::new_v4().to_string();
     {
         let mut entries = hub.subscriptions.lock().map_err(|_| INTERNAL)?;
