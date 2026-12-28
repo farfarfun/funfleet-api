@@ -122,9 +122,23 @@ impl Session {
                         update["status"].as_str().unwrap_or("in_progress"),
                     );
                 }
-                if update["sessionUpdate"] == "agent_message_chunk"
-                    && let Some(text) = update["content"]["text"].as_str()
-                {
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    let content = &update["content"];
+                    let image = if content["type"] == "image" {
+                        Some(
+                            if content["mimeType"] == "image/png" {
+                                content["data"].as_str().and_then(attachments::inline_png)
+                            } else {
+                                None
+                            }
+                            .unwrap_or_else(|| "[图片格式或尺寸不支持]".to_owned()),
+                        )
+                    } else {
+                        None
+                    };
+                    let Some(text) = image.as_deref().or_else(|| content["text"].as_str()) else {
+                        continue;
+                    };
                     if self.progress.borrow().len() + text.len() > 196608 {
                         return Err(io::Error::other("output limit exceeded"));
                     }

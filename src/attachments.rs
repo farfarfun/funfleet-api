@@ -113,3 +113,21 @@ pub(super) fn prepare(task: &mut super::Task) -> io::Result<Vec<ImagePath>> {
     }
     Ok(paths)
 }
+
+pub(super) fn inline_png(data: &str) -> Option<String> {
+    if data.len() > 180_000 {
+        return None;
+    }
+    let bytes = STANDARD.decode(data).ok()?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") || bytes.len() < 33 {
+        return None;
+    }
+    for chunk in bytes[16..24].chunks_exact(4) {
+        if !(1..=2048).contains(&u32::from_be_bytes(chunk.try_into().ok()?)) {
+            return None;
+        }
+    }
+    Some(format!(
+        "\n\n![Agent 图片](data:image/png;base64,{data})\n\n"
+    ))
+}

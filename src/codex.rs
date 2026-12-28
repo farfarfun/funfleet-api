@@ -172,6 +172,17 @@ pub(super) async fn execute(
                         progress.send_modify(|text| text.push_str(delta));
                     }
                 }
+                Some("item/completed") if item["type"] == "imageGeneration" => {
+                    let image = item["result"]
+                        .as_str()
+                        .and_then(attachments::inline_png)
+                        .unwrap_or_else(|| "[图片格式或尺寸不支持]".into());
+                    if finished.len() + image.len() > 196608 {
+                        return Err(io::Error::other("output limit exceeded"));
+                    }
+                    finished.push_str(&image);
+                    progress.send_replace(finished.clone());
+                }
                 Some("item/completed") if item["type"] == "agentMessage" => {
                     if let Some(text) = item["text"].as_str() {
                         if !finished.is_empty() {
