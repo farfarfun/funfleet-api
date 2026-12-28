@@ -478,3 +478,54 @@ impl History {
             })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_migration_preserves_one_visible_prefix() -> Result<(), Error> {
+        let root = std::env::temp_dir().canonicalize()?;
+        let path = root.join(uuid::Uuid::new_v4().to_string());
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(r#"
+            CREATE TABLE session(id,directory);
+            CREATE TABLE message(id,session_id,time_created,data);
+            CREATE TABLE part(id,message_id,time_created,data);
+            INSERT INTO message VALUES('m1','ses_test',1,'{"role":"user"}'),('m2','ses_test',2,'{"role":"assistant"}');
+            INSERT INTO part VALUES('p1','m1',1,'{"type":"text","text":"first"}'),
+                ('p2','m2',2,'{"type":"text","text":"partial"}'),
+                ('p3','m2',3,'{"type":"reasoning","text":"private","time":{"end":1}}'),
+                ('p4','m2',4,'{"type":"text","text":"answer","time":{"end":1}}');
+        "#)?;
+        db.execute(
+            "INSERT INTO session VALUES('ses_test',?1)",
+            [root.to_str().unwrap()],
+        )?;
+        let first = opencode(&root, &path, "ses_test")?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].output, "answer");
+        db.execute_batch(r#"
+            CREATE TABLE session_v2 AS SELECT * FROM session;
+            CREATE TABLE session_message(session_id,seq,type,data);
+            INSERT INTO session_message VALUES
+                ('ses_test',0,'system','{"text":"private"}'),
+                ('ses_test',1,'user','{"text":"first"}'),
+                ('ses_test',2,'assistant','{"content":[{"type":"text","text":"answer"}]}'),
+                ('ses_test',3,'user','{"text":"second"}'),
+                ('ses_test',4,'assistant','{"content":[{"type":"reasoning","text":"private"},{"type":"text","text":"done"}]}');
+        "#)?;
+        let history = opencode(&root, &path, "ses_test")?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].prompt, "second");
+        assert_eq!(history[1].output, "done");
+        db.execute(
+            "UPDATE session_message SET data=json_object('text','edited') WHERE seq=1",
+            [],
+        )?;
+        assert!(opencode(&root, &path, "ses_test").is_err());
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}
