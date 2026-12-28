@@ -30,6 +30,7 @@ pub struct SpawnOptions<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub worktree: bool,
+    pub wait: Option<std::time::Duration>,
 }
 
 pub struct Console {
@@ -562,12 +563,48 @@ impl Console {
             .or_else(|| defaults["agent"].as_str())
             .ok_or("no default agent")?;
         let model = options.model.or_else(|| defaults["models"][agent].as_str());
-        self.send(
+        let result=self.send(
             json!({"parentSessionId":options.parent,"model":model,"machine":machine,"agent":agent,
             "title":title,"prompt":prompt,"effort":options.effort,"workspace":options.workspace,
             "worktreeName":options.worktree.then_some("peer")}),
         )
+        .await?;
+        let response: Value = serde_json::from_str(&result)?;
+        let id = response["thread"]
+            .as_str()
+            .ok_or("missing spawned session id")?;
+        let linked = options
+            .parent
+            .map(|parent| format!("## Parent\n[Parent](/sessions/{parent})\n\n{prompt}"));
+        let verify = async {
+            loop {
+                if let Ok(view) = self.lookup(id).await
+                    && view["messages"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            row["id"] == id
+                                && row["prompt"].as_str().is_some_and(|body| {
+                                    body == prompt || linked.as_deref() == Some(body)
+                                })
+                        })
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
+        tokio::time::timeout(
+            options.wait.unwrap_or(std::time::Duration::from_secs(60)),
+            verify,
+        )
         .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("could not verify first message, inspect session {id} before retrying"),
+            )
+        })?;
+        Ok(result)
     }
 }
 
