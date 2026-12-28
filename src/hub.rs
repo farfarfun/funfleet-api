@@ -588,7 +588,16 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         req.model = req.model.or(model);
         req.effort = req.effort.or(effort);
     }
-    if let Some(effort) = req.effort.as_deref()
+    if req.agent == Agent::Pi
+        && let Some(effort) = req.effort.as_deref()
+    {
+        let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.supportedReasoningEfforts') WHERE value=?3)
+            FROM pi_catalog,json_each(models) model WHERE machine=?1 AND (model.value->>'provider') || '/' || (model.value->>'modelId')=?2",
+            params![req.machine,req.model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+        if !supported.unwrap_or_else(|| pi::levels(&Value::Null).contains(&effort)) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    } else if let Some(effort) = req.effort.as_deref()
         && !matches!(effort, "low" | "medium" | "high")
         && !(req.agent == Agent::Codex && effort == "xhigh")
     {
@@ -1751,6 +1760,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+        db.execute("DELETE FROM pi_catalog WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
@@ -2055,6 +2065,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
+        CREATE TEMP TABLE pi_catalog(machine TEXT PRIMARY KEY,models TEXT NOT NULL,fetched INTEGER NOT NULL);
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);

@@ -348,13 +348,37 @@ pub(super) async fn pi_models(
         }
         name
     };
-    let Json(data) = request_inspection(&hub, name, project::View::PiModels).await?;
+    let cached: Option<String> = hub
+        .lock()?
+        .query_row(
+            "SELECT models FROM pi_catalog WHERE machine=?1 AND fetched>unixepoch()-60",
+            [&name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    if let Some(data) = cached {
+        return Ok(Json(
+            json!({"success":true,"availableModels":serde_json::from_str::<Value>(&data).map_err(|_|INTERNAL)?}),
+        ));
+    }
+    let Json(data) = request_inspection(&hub, name.clone(), project::View::PiModels).await?;
     if !data.success {
         return Err(StatusCode::BAD_GATEWAY);
     }
     let models: Vec<Value> =
         serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    Ok(Json(
-        json!({"success":true,"availableModels":pi::catalog(&models)}),
-    ))
+    let mut models = pi::catalog(&models);
+    for model in &mut models {
+        model["supportedReasoningEfforts"] = json!(pi::levels(model));
+    }
+    if !models.is_empty() {
+        hub.lock()?
+            .execute(
+                "INSERT OR REPLACE INTO pi_catalog VALUES(?1,?2,unixepoch())",
+                params![name, json!(models).to_string()],
+            )
+            .map_err(|_| INTERNAL)?;
+    }
+    Ok(Json(json!({"success":true,"availableModels":models})))
 }

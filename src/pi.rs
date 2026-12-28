@@ -151,6 +151,18 @@ pub(super) async fn models(root: &std::path::Path) -> io::Result<String> {
     }
 }
 
+const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub(super) fn levels(model: &Value) -> Vec<&'static str> {
+    LEVELS
+        .into_iter()
+        .filter(|level| match model["thinkingLevelMap"].get(*level) {
+            Some(v) => v.is_string(),
+            None => !matches!(*level, "xhigh" | "max"),
+        })
+        .collect()
+}
+
 // Pi model records can include provider endpoints and headers. Forward only picker fields.
 pub(super) fn catalog(models: &[Value]) -> Vec<Value> {
     models
@@ -173,6 +185,13 @@ pub(super) fn catalog(models: &[Value]) -> Vec<Value> {
             {
                 row["contextWindow"] = json!(size);
             }
+            for level in LEVELS {
+                if let Some(mapping) = model["thinkingLevelMap"].get(level)
+                    && (mapping.is_null() || mapping.as_str().is_some_and(hub::valid_model))
+                {
+                    row["thinkingLevelMap"][level] = mapping.clone();
+                }
+            }
             Some(row)
         })
         .take(512)
@@ -194,4 +213,19 @@ fn catalog_drops_provider_configuration() {
         ]
     );
     assert_eq!(catalog(&safe), safe);
+}
+
+#[test]
+fn thinking_levels_require_explicit_opt_in() {
+    let record = json!({"id":"demo","provider":"local","thinkingLevelMap":{"low":null,"max":"max","custom":"private"}});
+    let safe = catalog(&[record]);
+    assert_eq!(
+        levels(&safe[0]),
+        ["off", "minimal", "medium", "high", "max"]
+    );
+    assert!(!safe[0].to_string().contains("private"));
+    assert_eq!(
+        levels(&Value::Null),
+        ["off", "minimal", "low", "medium", "high"]
+    );
 }
