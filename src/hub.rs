@@ -2118,6 +2118,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE telegram_reviews(chat INTEGER PRIMARY KEY,nonce TEXT NOT NULL,task TEXT NOT NULL,key TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
+        CREATE TEMP TRIGGER revoke_terminal_reviews AFTER INSERT ON terminal_control BEGIN
+            DELETE FROM telegram_reviews WHERE task IN (SELECT id FROM sessions WHERE thread=NEW.thread);
+        END;
         CREATE TEMP TRIGGER clear_review AFTER DELETE ON approvals BEGIN DELETE FROM telegram_reviews WHERE task=OLD.task; END;
         CREATE TEMP TRIGGER replace_review AFTER UPDATE ON approvals BEGIN DELETE FROM telegram_reviews WHERE task=OLD.task; END;
         CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));

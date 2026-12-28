@@ -271,11 +271,18 @@ fn review(hub: &Hub, chat: i64) -> Reply {
     let db = hub.lock()?;
     let pending:Option<(String,String,String,String,String)>=db.query_row(
         "SELECT a.task,a.key,s.machine,s.thread,a.details FROM approvals a JOIN sessions s ON s.id=a.task
-         WHERE s.state='running' AND a.allow IS NULL AND a.question=0 ORDER BY s.started,a.task LIMIT 1",
+         WHERE s.state='running' AND a.allow IS NULL AND a.question=0
+         AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=s.thread AND expires>unixepoch())
+         ORDER BY s.started,a.task LIMIT 1",
         [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|_|INTERNAL)?;
     let mut result = json!({"method":"sendMessage","chat_id":chat,"protect_content":true,
         "link_preview_options":{"is_disabled":true},"text":"暂无待审批操作。"});
     if let Some((task, key, machine, thread, details)) = pending {
+        if serde_json::from_str::<Value>(&details).is_ok_and(|v| v["targetUnspecified"] == true) {
+            result["text"] =
+                json!("Agent 未提供读取路径，请在小程序中核对。无法确认目标时请拒绝。");
+            return Ok(Json(result));
+        }
         result["text"] = json!("请在小程序中核对此请求。");
         let text = format!(
             "执行机 {machine} · 会话 {thread}\n按钮 2 分钟内有效。以下内容来自工具，请核对后操作。\n{details}"
