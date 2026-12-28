@@ -4,7 +4,8 @@ use axum::extract::State;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Patch {
-    peer_spawn_defaults: Defaults,
+    peer_spawn_defaults: Option<Defaults>,
+    agent_title_policy: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -13,6 +14,13 @@ struct Defaults {
     agent: Option<Agent>,
     #[serde(default)]
     models: HashMap<String, String>,
+}
+
+pub(super) fn policy(db: &Connection) -> Result<String, StatusCode> {
+    db.query_row("SELECT policy FROM title_settings WHERE id=1", [], |r| {
+        r.get(0)
+    })
+    .map_err(|_| INTERNAL)
 }
 
 fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
@@ -25,7 +33,7 @@ fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
     Ok(
         json!({"sessionSummaryContract":false,"sessionSummaryInChat":false,
         "autoBridgeTransientModelErrors":false,"translateInputByDefault":false,
-        "followUpDefault":"queue","agentTitlePolicy":"allow_rename",
+        "followUpDefault":"queue","agentTitlePolicy":policy(db)?,
         "peerSpawnDefaults":defaults,"canEdit":owner}),
     )
 }
@@ -46,36 +54,52 @@ pub(super) async fn put(Tenant(hub): Tenant, h: HeaderMap, Json(patch): Json<Pat
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
     }
-    let patch = patch.peer_spawn_defaults;
-    if patch.agent.is_none() && patch.models.is_empty() {
+    if patch
+        .agent_title_policy
+        .as_deref()
+        .is_some_and(|p| !matches!(p, "allow_rename" | "name_once"))
+        || (patch.agent_title_policy.is_none()
+            && patch
+                .peer_spawn_defaults
+                .as_ref()
+                .is_none_or(|d| d.agent.is_none() && d.models.is_empty()))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let db = hub.lock()?;
-    let mut result = settings(&db, true)?;
-    let defaults = &mut result["peerSpawnDefaults"];
-    if let Some(agent) = patch.agent {
-        defaults["agent"] = json!(agent);
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    if let Some(policy) = patch.agent_title_policy {
+        tx.execute("UPDATE title_settings SET policy=?1 WHERE id=1", [policy])
+            .map_err(|_| INTERNAL)?;
     }
-    for (key, model) in patch.models {
-        if serde_json::from_value::<Agent>(json!(key)).is_err() {
-            return Err(StatusCode::BAD_REQUEST);
+    let mut result = settings(&tx, true)?;
+    if let Some(patch) = patch.peer_spawn_defaults {
+        let defaults = &mut result["peerSpawnDefaults"];
+        if let Some(agent) = patch.agent {
+            defaults["agent"] = json!(agent);
         }
-        let model = model.trim();
-        if model.is_empty() {
-            defaults["models"]
-                .as_object_mut()
-                .ok_or(INTERNAL)?
-                .remove(&key);
-        } else if valid_model(model) {
-            defaults["models"][key] = json!(model);
-        } else {
-            return Err(StatusCode::BAD_REQUEST);
+        for (key, model) in patch.models {
+            if serde_json::from_value::<Agent>(json!(key)).is_err() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let model = model.trim();
+            if model.is_empty() {
+                defaults["models"]
+                    .as_object_mut()
+                    .ok_or(INTERNAL)?
+                    .remove(&key);
+            } else if valid_model(model) {
+                defaults["models"][key] = json!(model);
+            } else {
+                return Err(StatusCode::BAD_REQUEST);
+            }
         }
+        tx.execute(
+            "UPDATE hub_settings SET defaults=?1 WHERE id=1",
+            [defaults.to_string()],
+        )
+        .map_err(|_| INTERNAL)?;
     }
-    db.execute(
-        "UPDATE hub_settings SET defaults=?1 WHERE id=1",
-        [defaults.to_string()],
-    )
-    .map_err(|_| INTERNAL)?;
+    tx.commit().map_err(|_| INTERNAL)?;
     Ok(Json(result))
 }

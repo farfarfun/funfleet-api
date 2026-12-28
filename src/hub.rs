@@ -178,7 +178,7 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
     let sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('titleLocked',json(iif(r.title_locked,'true','false')),'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,substr(r.prompt,1,100)),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'pinned',r.pinned,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
         'prompt',iif(?6,'',s.prompt),'state',s.state,'output',iif(?6,'',s.output),'created',s.created,'resumable',r.native IS NOT NULL)
@@ -350,10 +350,48 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    #[serde(rename = "titleLocked")]
+    title_locked: Option<bool>,
     title: Option<String>,
     pinned: Option<bool>,
     unread: Option<bool>,
     archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Rename {
+    name: Option<String>,
+    title_locked: Option<bool>,
+}
+
+async fn patch_title(
+    tenant: Tenant,
+    h: HeaderMap,
+    path: Path<String>,
+    Json(value): Json<Value>,
+) -> Reply {
+    let bad = StatusCode::BAD_REQUEST;
+    let patch: Rename = serde_json::from_value(value).map_err(|_| bad)?;
+    if patch.name.is_none() && patch.title_locked.is_none()
+        || patch.name.as_ref().is_some_and(|s| s.chars().count() > 255)
+    {
+        return Err(bad);
+    }
+    let _ = edit(
+        tenant,
+        h,
+        path,
+        Json(Edit {
+            title: patch.name,
+            title_locked: patch.title_locked,
+            pinned: None,
+            unread: None,
+            archived: None,
+        }),
+    )
+    .await?;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn edit(
@@ -366,14 +404,14 @@ async fn edit(
     if edit
         .title
         .as_ref()
-        .is_some_and(|s| s.trim().is_empty() || s.len() > 512)
+        .is_some_and(|s| s.trim().is_empty() || s.chars().count() > 512)
     {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = hub.lock()?;
-    if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived)
+    if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived),title_locked=coalesce(?5,title_locked)
         WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
-        params![id,edit.title,edit.pinned,edit.archived]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
+        params![id,edit.title,edit.pinned,edit.archived,edit.title_locked]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
     if let Some(unread) = edit.unread {
         db.execute(
             "UPDATE sessions SET manual=?2,read_rev=iif(?2,read_rev,head),read_version=read_version+1 WHERE id=?1",
@@ -859,12 +897,17 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN peer_writes INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE sessions ADD COLUMN peer_sent INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=17; COMMIT;")?;
     }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 17 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=18; COMMIT;")?;
+    }
     graph::init(&db)?;
     receipts::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
         github::init(&db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS title_settings(id INTEGER PRIMARY KEY, policy TEXT NOT NULL);
+            INSERT OR IGNORE INTO title_settings VALUES(1,'allow_rename');")?;
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
             INSERT OR IGNORE INTO hub_settings VALUES(1,'{"agent":"claude","models":{},"permissionMode":"default"}');"#)?;
     }
@@ -975,6 +1018,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/health",
             get(|| async { Json(json!({"status":"ok","protocolVersion":1,"capabilities":{}})) }),
         )
+        .route("/api/sessions/{id}", axum::routing::patch(patch_title))
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
         .route(
