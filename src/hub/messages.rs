@@ -594,12 +594,12 @@ fn summaries(
     scope: Option<String>,
 ) -> Result<Vec<Value>, StatusCode> {
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-    query(db,"WITH stats AS (
+    query(db,"WITH scope AS (SELECT key id,value score FROM json_each(?5)),stats AS (
         SELECT thread,max(created)*1000 last_input,max(coalesce(ended,started,created))*1000 updated,
           max(state IN ('queued','running')) active,max(state='running') thinking,
           count(*) FILTER (WHERE state='queued' AND scheduled*1000>?1) future,
           min(scheduled*1000) FILTER (WHERE state='queued' AND scheduled*1000>?1) next
-        FROM sessions WHERE ?5 IS NULL OR thread IN (SELECT value FROM json_each(?5)) GROUP BY thread),
+        FROM sessions WHERE ?5 IS NULL OR thread IN (SELECT id FROM scope) GROUP BY thread),
       requests AS (
         SELECT s.thread,a.key,a.question,coalesce(s.started,s.created)*1000 since,0 optional
           FROM approvals a JOIN sessions s ON s.id=a.task WHERE a.allow IS NULL
@@ -623,9 +623,9 @@ fn summaries(
         'backgroundTaskCount',(SELECT count(*) FROM session_jobs WHERE thread=r.id AND body->>'status'='running'),
         'attachedJob',json((SELECT body FROM session_jobs WHERE thread=r.id ORDER BY (body->>'status'='running') DESC,rowid DESC LIMIT 1)),
         'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next)
-      FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id
+      FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id LEFT JOIN scope ON scope.id=r.id
       WHERE r.archived=0 AND t.active>=?2
-      ORDER BY iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
+      ORDER BY scope.score DESC,iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
       params![now,active,updated,limit,scope])
 }
 
@@ -741,7 +741,10 @@ fn search(hub: &Hub, q: Search, thread: Option<String>) -> Reply {
         ));
     }
     if !rows.is_empty() {
-        let keys: Vec<_> = rows.iter().map(|row| &row["thread"]).collect();
+        let keys: HashMap<_, _> = rows
+            .iter()
+            .map(|row| row["thread"].as_str().map(|id| (id, 0)).ok_or(INTERNAL))
+            .collect::<Result<_, _>>()?;
         let mut summaries = summaries(&db, false, false, -1, Some(json!(keys).to_string()))?;
         for row in &mut rows {
             let index = summaries
@@ -775,7 +778,7 @@ pub(super) async fn inventory(Tenant(hub): Tenant, h: HeaderMap, Json(body): Jso
     }
     .filter(|n| n.is_finite())
     .unwrap_or(30.)
-    .clamp(1., 500.) as usize;
+    .clamp(1., 500.) as i64;
     let db = hub.lock()?;
     let mut ranked = HashMap::new();
     let mut stmt=db.prepare("SELECT r.id,coalesce(r.title,substr(r.prompt,1,100)),r.workspace,coalesce(r.native,''),
@@ -810,12 +813,7 @@ pub(super) async fn inventory(Tenant(hub): Tenant, h: HeaderMap, Json(body): Jso
             ranked.insert(id, score);
         }
     }
-    let ids = ranked.keys().collect::<Vec<_>>();
-    let mut sessions = summaries(&db, false, true, -1, Some(json!(ids).to_string()))?;
-    sessions.sort_by_key(|s| {
-        std::cmp::Reverse(ranked.get(s["id"].as_str().unwrap_or_default()).copied())
-    });
-    sessions.truncate(limit);
+    let sessions = summaries(&db, false, true, limit, Some(json!(ranked).to_string()))?;
     Ok(Json(json!({"sessions":sessions,"q":q})))
 }
 
