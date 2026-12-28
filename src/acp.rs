@@ -59,7 +59,27 @@ impl Approval {
     }
 }
 
+fn add_call(mut usage: Usage, call: &Value) -> Option<Usage> {
+    let count = |key: &str| u32::try_from(call[key].as_u64()?).ok();
+    let input = count("inputTokens")?;
+    let output = count("outputTokens")?;
+    let read = count("cachedReadTokens").unwrap_or_default();
+    let write = count("cachedWriteTokens").unwrap_or_default();
+    if input.checked_add(output)? != count("totalTokens")? || read.checked_add(write)? > input {
+        return None;
+    }
+    usage.input_tokens = usage.input_tokens.checked_add(input)?;
+    usage.output_tokens = usage.output_tokens.checked_add(output)?;
+    usage.cache_read_tokens = usage.cache_read_tokens.checked_add(read)?;
+    usage.cache_creation_tokens = usage.cache_creation_tokens.checked_add(write)?;
+    usage.turns = Some(usage.turns.unwrap_or_default().checked_add(1)?);
+    Some(usage)
+}
+
 struct Session {
+    clock: tools::GenerationClock,
+    usage: Option<Usage>,
+    context: Option<(u64, u64)>,
     io: Lines,
     progress: watch::Sender<String>,
     approval: Approval,
@@ -100,7 +120,9 @@ impl Session {
                     && event["method"] == "session/request_permission"
                     && event["params"]["sessionId"] == params["sessionId"]
                 {
+                    let started = std::time::Instant::now();
                     let outcome = self.approval.request(&event["params"]).await;
+                    self.clock.waited(started.elapsed());
                     json!({"jsonrpc":"2.0","id":key,"result":{"outcome":outcome}})
                 } else {
                     json!({"jsonrpc":"2.0","id":key,"error":{"code":-32601,"message":"Unsupported request"}})
@@ -111,10 +133,25 @@ impl Session {
                 && event["params"]["sessionId"] == params["sessionId"]
             {
                 let update = &event["params"]["update"];
+                if update["sessionUpdate"] == "token_usage" {
+                    self.usage = self
+                        .usage
+                        .take()
+                        .and_then(|u| add_call(u, &update["usage"]));
+                } else if update["sessionUpdate"] == "usage_update" {
+                    self.context = update["used"]
+                        .as_u64()
+                        .zip(update["size"].as_u64())
+                        .filter(|(_, size)| *size > 0);
+                }
                 if matches!(
                     update["sessionUpdate"].as_str(),
                     Some("tool_call" | "tool_call_update")
                 ) {
+                    self.clock.tool(
+                        &update["toolCallId"],
+                        !matches!(update["status"].as_str(), Some("completed" | "failed")),
+                    );
                     tools::record(
                         &self.approval.tools,
                         &update["toolCallId"],
@@ -213,7 +250,7 @@ impl Session {
             .call(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
+                json!({"protocolVersion":1,"clientCapabilities":{"session":{"tokenUsage":{}}}}),
             )
             .await?;
         if init["protocolVersion"] != 1 {
@@ -244,6 +281,7 @@ impl Session {
             self.configure(&session, &mut config, "thought_level", effort, 5)
                 .await?;
         }
+        self.clock = tools::GenerationClock::start();
         let mut prompt = vec![json!({"type":"text","text":task.prompt})];
         prompt.extend(task.files.iter().map(attachments::File::image));
         let result = self
@@ -273,20 +311,37 @@ pub(super) async fn execute(
     let result = tokio::time::timeout(Duration::from_secs(300), async {
         let mut session = Session {
             io: Lines::spawn(cmd, 1048576)?,
+            clock: tools::GenerationClock::start(),
+            usage: Some(Usage::default()),
+            context: None,
             progress: progress.clone(),
             approval,
         };
-        session.run(root, &task).await
+        let id = session.run(root, &task).await?;
+        let mut usage = session.usage.filter(|u| u.turns.is_some());
+        if let Some(u) = usage.as_mut() {
+            u.generation_ms = session.clock.millis();
+            if let Some((used, size)) = session.context {
+                u.context_used = Some(used);
+                u.context_window = Some(size);
+            }
+        }
+        Ok::<_, io::Error>((id, usage))
     })
     .await
     .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-    let (success, output, resume) = match result {
-        Ok(id) => (true, progress.borrow().clone(), id),
-        Err(e) => (false, e.to_string().chars().take(4096).collect(), None),
+    let (success, output, resume, usage) = match result {
+        Ok((id, usage)) => (true, progress.borrow().clone(), id, usage),
+        Err(e) => (
+            false,
+            e.to_string().chars().take(4096).collect(),
+            None,
+            None,
+        ),
     };
     Report {
         questions: Vec::new(),
-        usage: None,
+        usage,
         id: task.id,
         success,
         output,

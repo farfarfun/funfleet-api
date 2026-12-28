@@ -91,6 +91,7 @@ struct Task {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 struct Usage {
     generation_ms: Option<u32>,
     turns: Option<u32>,
