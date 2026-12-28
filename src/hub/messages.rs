@@ -563,6 +563,72 @@ fn positions(
     Ok((positions, more))
 }
 
+#[derive(Deserialize)]
+pub(super) struct List {
+    limit: Option<String>,
+    order: Option<String>,
+    active: Option<String>,
+}
+
+pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Query(q): Query<List>) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let limit = q
+        .limit
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .map_or(-1, |n| n.clamp(1., 500.) as i64);
+    let updated = q.order.as_deref() == Some("updatedAt");
+    let active = q.active.as_deref() == Some("true");
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let sessions = query(&db,"WITH stats AS (
+        SELECT thread,max(created)*1000 last_input,max(coalesce(ended,started,created))*1000 updated,
+          max(state IN ('queued','running')) active,max(state='running') thinking,
+          count(*) FILTER (WHERE state='queued' AND scheduled*1000>?1) future,
+          min(scheduled*1000) FILTER (WHERE state='queued' AND scheduled*1000>?1) next
+        FROM sessions GROUP BY thread),
+      requests AS (
+        SELECT s.thread,a.key,a.question,coalesce(s.started,s.created)*1000 since,0 optional
+          FROM approvals a JOIN sessions s ON s.id=a.task WHERE a.allow IS NULL
+        UNION ALL SELECT s.thread,q.key,1,coalesce(s.ended,s.created)*1000,1
+          FROM optional_questions q JOIN sessions s ON s.id=q.task JOIN sessions r ON r.id=s.thread
+          JOIN stats t ON t.thread=s.thread WHERE r.native IS NOT NULL AND NOT t.thinking),
+      pending AS (
+        SELECT thread,count(*) total,json_group_array(json_object('id',key,'kind',iif(question,'input','permission'),
+          'tool',iif(question,'request_user_input','tool'),'since',since,'nonBlocking',json(iif(optional,'true','false')))) FILTER (WHERE n<=5) items,
+          json_group_array(DISTINCT iif(question,'input','permission')) kinds
+        FROM (SELECT *,row_number() OVER(PARTITION BY thread ORDER BY since,key) n FROM requests) GROUP BY thread)
+      SELECT json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
+        'createdAt',r.created*1000,'lastUserMessageAt',t.last_input,'updatedAt',t.updated,'activeAt',t.updated,
+        'metadata',json_object('name',coalesce(r.title,substr(r.prompt,1,100)),'path',r.workspace,
+          'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
+        'pinned',json(iif(r.pinned,'true','false')),'metadataVersion',r.head,'contentRevision',r.head,
+        'agentStateVersion',0,'todoProgress',NULL,'todosUpdatedAt',0,
+        'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),
+        'pendingRequestsCount',coalesce(p.total,0),'pendingRequests',json(coalesce(p.items,'[]')),
+        'pendingRequestKinds',json(coalesce(p.kinds,'[]')),
+        'backgroundTaskCount',(SELECT count(*) FROM session_jobs WHERE thread=r.id AND body->>'status'='running'),
+        'attachedJob',json((SELECT body FROM session_jobs WHERE thread=r.id ORDER BY (body->>'status'='running') DESC,rowid DESC LIMIT 1)),
+        'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next)
+      FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id
+      WHERE r.archived=0 AND t.active>=?2
+      ORDER BY iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
+      params![now,active,updated,limit])?;
+    Ok(Json(json!({"serverTime":now,"sessions":sessions})))
+}
+
+pub(super) async fn scratch_status(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let ids = query(
+        &db,
+        "SELECT json_quote(r.id) FROM sessions r WHERE r.id=r.thread AND r.archived=0 AND EXISTS(SELECT 1 FROM scratch WHERE thread=r.id) ORDER BY r.id",
+        [],
+    )?;
+    Ok(Json(json!({"sessionIds":ids})))
+}
+
 fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, StatusCode> {
     query(db, "WITH stats AS (
       SELECT max(rowid) last,max(coalesce(ended,started,created))*1000 updated,

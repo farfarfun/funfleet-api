@@ -1469,6 +1469,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id.to_string(),"capabilities":{}}))
             }),
         )
+        .route("/api/sessions",get(messages::list))
+        .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
         .route("/api/sessions/{id}", get(messages::detail).patch(patch_title))
         .route("/api/sessions/{id}/export", get(messages::export))
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
