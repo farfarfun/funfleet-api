@@ -117,6 +117,7 @@ pub(super) async fn execute(
     progress: watch::Sender<String>,
     mut approval: acp::Approval,
 ) -> Report {
+    let mut questions = Questions::default();
     let mut usage = None;
     let mut resume = None;
     let run = async {
@@ -163,7 +164,7 @@ pub(super) async fn execute(
             .ok_or_else(|| io::Error::other("missing Codex turn"))?;
         let mut finished = String::new();
         let mut inflight = None::<String>;
-        let mut questions = Questions::default();
+
         loop {
             let available = approval.asks.borrow().is_none();
             if let Some(ask) = questions.pending.front()
@@ -356,6 +357,7 @@ pub(super) async fn execute(
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
     Report {
+        questions: questions.pending.into(),
         id: task.id,
         success: result.is_ok(),
         output: result.unwrap_or_else(|e| e.to_string().chars().take(4096).collect()),

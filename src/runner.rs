@@ -140,6 +140,7 @@ async fn execute(
             Ok(path) => path,
             Err(error) => {
                 return Report {
+                    questions: Vec::new(),
                     id: task.id,
                     success: false,
                     output: error.to_string(),
@@ -155,6 +156,7 @@ async fn execute(
         Ok(images) => images,
         Err(err) => {
             return Report {
+                questions: Vec::new(),
                 usage: None,
                 id: task.id,
                 success: false,
@@ -188,6 +190,7 @@ async fn execute(
             || env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() != Ok("1"))
     {
         return Report {
+            questions: Vec::new(),
             id: task.id,
             success: false,
             resume: None,
@@ -297,6 +300,7 @@ async fn execute(
         Ok((ok, _)) => (ok && !transcript.failed, transcript.output),
     };
     Report {
+        questions: Vec::new(),
         usage: transcript.usage,
         id: task.id,
         success,
@@ -500,6 +504,7 @@ async fn run_slot(
                         ack.send_replace(None);
                         let Some(root) = roots.get(&task.workspace) else {
                             pending.report = Some(Report {
+                                questions: Vec::new(),
                                 usage: None,
                                 id: task.id,
                                 success: false,
@@ -772,6 +777,7 @@ async fn claude_control(
     let success =
         result.is_ok() && !transcript.failed && resume.is_some() && !transcript.output.is_empty();
     Report {
+        questions: Vec::new(),
         id: task.id,
         success,
         resume,

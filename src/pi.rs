@@ -103,6 +103,7 @@ pub(super) async fn execute(
         Err(e) => (false, e.to_string().chars().take(4096).collect(), None),
     };
     Report {
+        questions: Vec::new(),
         usage,
         id: task.id,
         success,

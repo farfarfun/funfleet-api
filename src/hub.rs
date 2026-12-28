@@ -228,7 +228,10 @@ async fn snapshot(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Filter>) ->
         None
     };
     let approvals=query(&db,"SELECT json_object('task',task,'key',key,'question',question,'details',details,'machine',machine,'agent',agent,'thread',thread)
-        FROM approvals JOIN sessions ON task=id WHERE allow IS NULL",[])?;
+        FROM approvals JOIN sessions ON task=id WHERE allow IS NULL
+        UNION ALL SELECT json_object('task',q.task,'key',q.key,'question',1,'details',q.details,'machine',s.machine,'agent',s.agent,'thread',s.thread,'afterTurn',1)
+        FROM optional_questions q JOIN sessions s ON q.task=s.id JOIN sessions r ON s.thread=r.id
+        WHERE r.archived=0 AND r.native IS NOT NULL LIMIT 64",[])?;
     Ok(Json(
         json!({"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
@@ -519,7 +522,7 @@ async fn decide(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let db = hub.lock()?;
+    let mut db = hub.lock()?;
     if db
         .execute(
             "UPDATE approvals SET allow=?3,answer=?4 WHERE task=?1 AND key=?2 AND allow IS NULL AND (?3=0 OR question=(?4 IS NOT NULL))",
@@ -528,7 +531,27 @@ async fn decide(
         .map_err(|_| INTERNAL)?
         != 1
     {
-        return Err(StatusCode::CONFLICT);
+        let tx = db.transaction().map_err(|_| INTERNAL)?;
+        let details:String=tx.query_row(
+            "DELETE FROM optional_questions WHERE task=?1 AND key=?2 RETURNING details",
+            params![id,req.key],|r|r.get(0)
+        ).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)?;
+        if req.allow{
+            let answer=req.answer.ok_or(StatusCode::BAD_REQUEST)?;
+            let item:Value=serde_json::from_str(&details).map_err(|_|INTERNAL)?;
+            let body=json!([{"questionItemId":item["id"],"question":item["question"],"answer":answer}]);
+            let prompt=format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>");
+            if prompt.len()>16384{return Err(StatusCode::PAYLOAD_TOO_LARGE);}
+            let inserted=tx.execute("INSERT INTO sessions(id,thread,machine,workspace,agent,prompt)
+                SELECT ?2,r.id,r.machine,r.workspace,r.agent,?3 FROM sessions t JOIN sessions r ON r.id=t.thread
+                WHERE t.id=?1 AND r.agent='codex' AND r.archived=0 AND r.native IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch())",
+                params![id,uuid::Uuid::new_v4().to_string(),prompt]).map_err(|_|INTERNAL)?;
+            if inserted!=1{return Err(StatusCode::CONFLICT);}
+        }
+        tx.commit().map_err(|_|INTERNAL)?;
+        hub.notify();
+        return Ok(Json(json!({"id":id})));
     }
     db.execute(
         "UPDATE waits SET finish=unixepoch()*1000 WHERE task=?1 AND key=?2",
@@ -661,6 +684,39 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             ],
         )
         .map_err(|_| INTERNAL)?;
+        if updated == 1 && report.success {
+            for ask in report.questions.iter().take(32) {
+                if !ask.question
+                    || ask.details.len() > 16384
+                    || uuid::Uuid::parse_str(&ask.key).is_err()
+                {
+                    continue;
+                }
+                let Ok(item) = serde_json::from_str::<Value>(&ask.details) else {
+                    continue;
+                };
+                if item["isBlocking"] != false
+                    || !item["id"].is_string()
+                    || !item["question"].is_string()
+                    || item["isSecret"] == true
+                {
+                    continue;
+                }
+                // A stale running-turn dialog must never authorize starting a new turn.
+                tx.execute(
+                    "INSERT OR IGNORE INTO optional_questions(task,key,details)
+                    SELECT id,?4,?3 FROM sessions WHERE id=?1 AND agent='codex'
+                    AND NOT EXISTS(SELECT 1 FROM approvals WHERE task=?1 AND key=?2 AND allow=0)",
+                    params![
+                        report.id,
+                        ask.key,
+                        ask.details,
+                        uuid::Uuid::new_v4().to_string()
+                    ],
+                )
+                .map_err(|_| INTERNAL)?;
+            }
+        }
         if updated == 1 {
             steer::settle(&tx, &report.id, request.steer_ack.as_ref())?;
             graph::ingest(hub, &tx, &report.id, &report.output)?;
@@ -945,6 +1001,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     graph::init(&db)?;
     receipts::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
