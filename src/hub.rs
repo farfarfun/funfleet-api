@@ -505,14 +505,12 @@ async fn create(
 }
 
 fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
-    if req.launch_plan {
-        if req.thread.is_some()
+    if req.launch_plan
+        && (req.thread.is_some()
             || req.peer_writes
-            || !matches!(req.agent, Agent::Claude | Agent::Opencode)
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND iif(?2,claude_modes,opencode_modes))",params![req.machine,req.agent==Agent::Claude],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {return Err(StatusCode::CONFLICT);}
+            || !matches!(req.agent, Agent::Claude | Agent::Opencode))
+    {
+        return Err(StatusCode::BAD_REQUEST);
     }
     if req.agent == Agent::Codex
         && let Some(thread) = &req.thread
@@ -652,14 +650,15 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         req.peer_writes,
         req.deny_tools,
         req.plan,
+        req.launch_plan,
         req.translated
     ];
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes,deny_tools,plan,translated)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15,?16,?17,?18
+            "INSERT OR IGNORE INTO sessions(id,machine,agent,prompt,thread,scheduled,model,effort,title,files,workspace,leader,fast,worktree,peer_writes,deny_tools,plan,launch_plan,translated)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0),?13,?14,?15,?16,?17,?18,?19
         WHERE NOT EXISTS(SELECT 1 FROM steering WHERE id=?1) AND EXISTS(SELECT 1 FROM machines,json_each(agents)
-        WHERE name=?2 AND (?17=0 OR codex_plan=1) AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
+        WHERE name=?2 AND (?18=0 OR iif(?3='claude',claude_modes,opencode_modes)) AND (?17=0 OR codex_plan=1) AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
         AND agent=?3 AND workspace=?11 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running','waiting'))))",
             args,
@@ -669,7 +668,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         db.execute("INSERT INTO opencode_modes VALUES(?1,'plan')", [&req.id])
             .map_err(|_| INTERNAL)?;
     }
-    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND deny_tools=?16 AND plan=?17 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",&args[..17],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if inserted==0 && !db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND machine=?2 AND agent=?3 AND prompt=?4 AND thread=?5 AND scheduled IS ?6 AND model IS ?7 AND effort IS ?8 AND (?9 IS NULL OR title=?9) AND files=?10 AND workspace=?11 AND fast=?13 AND worktree IS ?14 AND peer_writes=?15 AND deny_tools=?16 AND plan=?17 AND launch_plan=?18 AND leader IS (SELECT coalesce(leader,id) FROM sessions WHERE id=?12 AND thread=id AND archived=0 AND id!=?1))",&args[..18],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::CONFLICT)
     }
     hub.notify();
@@ -2159,6 +2158,9 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
             UPDATE codex_turns SET total=(SELECT r.codex_total FROM sessions t JOIN sessions r ON r.id=t.thread
                 WHERE t.id=codex_turns.task AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=t.thread AND rowid>t.rowid));
             PRAGMA user_version=29; COMMIT;")?;
+    }
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 29 {
+        db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN launch_plan INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=30; COMMIT;")?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_continuations(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
