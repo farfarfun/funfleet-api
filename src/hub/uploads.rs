@@ -48,12 +48,8 @@ pub(super) async fn upload(
 ) -> Reply {
     hub.authorize(&h)?;
     let file = input.file();
-    let size = file
-        .bytes()
-        .filter(|b| !b.is_empty())
-        .ok_or(StatusCode::BAD_REQUEST)?
-        .len();
-    if size > max_bytes().min(1048576) {
+    let size = file.bytes().ok_or(StatusCode::BAD_REQUEST)?.len();
+    if size > max_bytes() {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let db = hub.lock()?;
@@ -193,7 +189,7 @@ pub(super) async fn start(
     if input.size > max_bytes() as i64 {
         return Err(failure("upload_too_large"));
     }
-    if input.size <= 0
+    if input.size < 0
         || !attachments::valid_name(&input.filename)
         || !matches!(
             input.mime_type.as_str(),

@@ -1424,7 +1424,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)))
         .route("/api/sessions/{id}/uploads/{upload}/finalize",post(uploads::finalize))
         .route("/api/sessions/{id}/uploads/{upload}/abort",post(uploads::abort))
-        .route("/api/sessions/{id}/upload",post(uploads::upload))
+        .route("/api/sessions/{id}/upload",post(uploads::upload).layer(axum::extract::DefaultBodyLimit::max(4*uploads::max_bytes().div_ceil(3)+4096)))
         .route("/api/sessions/{id}/upload/delete",post(uploads::remove))
         .route("/api/sessions/{id}/messages",get(messages::history).post(messages::send))
         .route("/api/sessions/{id}/messages/{message}/retry",post(messages::retry))

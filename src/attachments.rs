@@ -47,7 +47,7 @@ pub(super) fn valid_with_limit(files: &[File], limit: usize) -> bool {
             .iter()
             .try_fold(0usize, |size, f| {
                 let bytes = f.bytes()?;
-                (!bytes.is_empty()).then_some(size + bytes.len())
+                Some(size + bytes.len())
             })
             .is_some_and(|n| n <= limit)
 }
