@@ -667,15 +667,26 @@ async fn catalog(
 ) -> Reply {
     use project::Origin::*;
     hub.authorize(&h)?;
-    let (machine,workspace,agent):(String,String,String)=hub.lock()?.query_row(
-        "SELECT machine,workspace,agent FROM sessions WHERE thread=id AND id=?1 AND worktree IS NULL",
-        [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
+    let (machine, workspace, agent, worktree): (String, String, String, Option<String>) = hub
+        .lock()?
+        .query_row(
+            "SELECT machine,workspace,agent,worktree FROM sessions WHERE thread=id AND id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     let agent = serde_json::from_value(json!(agent)).map_err(|_| INTERNAL)?;
     let Json(data) = inspect(
         Tenant(hub),
         h,
         Path(machine),
-        Json(project::View::Suggestions { workspace, agent }),
+        Json(project::View::Suggestions {
+            workspace,
+            agent,
+            worktree,
+        }),
     )
     .await?;
     let Some(choices) = data.suggestions.filter(|_| data.success) else {
@@ -727,7 +738,7 @@ async fn inspect(
         return Err(StatusCode::BAD_REQUEST);
     }
     if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND (CASE WHEN ?2 THEN quotas ELSE project END) AND seen>=unixepoch()-15)",params![name,matches!(view,project::View::Quotas)],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
-    if let project::View::References{workspace}|project::View::Suggestions{workspace,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if let project::View::References{workspace,worktree}|project::View::Suggestions{workspace,worktree,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=thread AND machine=?1 AND workspace=?2 AND worktree=?3)))",params![name,workspace,worktree],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
     let (reply, rx) = tokio::sync::oneshot::channel();

@@ -9,17 +9,40 @@ pub(super) enum View {
     Status,
     Diff,
     Files,
-    References { workspace: String },
-    Suggestions { workspace: String, agent: Agent },
-    Show { path: String },
-    Search { query: String },
+    References {
+        workspace: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
+    Suggestions {
+        workspace: String,
+        agent: Agent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
+    Show {
+        path: String,
+    },
+    Search {
+        query: String,
+    },
 }
 
 impl View {
     pub fn valid(&self) -> bool {
         match self {
-            View::References { workspace } | View::Suggestions { workspace, .. } => {
-                !workspace.is_empty() && workspace.len() <= 64
+            View::References {
+                workspace,
+                worktree,
+            }
+            | View::Suggestions {
+                workspace,
+                worktree,
+                ..
+            } => {
+                !workspace.is_empty()
+                    && workspace.len() <= 64
+                    && worktree.as_deref().is_none_or(worktree::valid)
             }
             View::Show { path } => {
                 !path.is_empty()
@@ -72,7 +95,9 @@ pub(super) async fn read(
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
-        View::References { workspace } | View::Suggestions { workspace, .. } => workspace.as_str(),
+        View::References { workspace, .. } | View::Suggestions { workspace, .. } => {
+            workspace.as_str()
+        }
         _ => "default",
     };
     let Some(root) = roots.get(alias) else {
@@ -92,6 +117,24 @@ pub(super) async fn read(
     {
         return result;
     }
+    let checkout;
+    let root = match &request.view {
+        View::References {
+            worktree: Some(name),
+            ..
+        }
+        | View::Suggestions {
+            worktree: Some(name),
+            ..
+        } => {
+            let Ok(path) = worktree::prepare(root, name, true).await else {
+                return result;
+            };
+            checkout = path;
+            &checkout
+        }
+        _ => root,
+    };
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .env_clear()
