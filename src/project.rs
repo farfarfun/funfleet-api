@@ -9,6 +9,7 @@ pub(super) enum View {
     Diff,
     Files,
     References { workspace: String },
+    Suggestions { workspace: String, agent: Agent },
     Show { path: String },
     Search { query: String },
 }
@@ -16,7 +17,9 @@ pub(super) enum View {
 impl View {
     pub fn valid(&self) -> bool {
         match self {
-            View::References { workspace } => !workspace.is_empty() && workspace.len() <= 64,
+            View::References { workspace } | View::Suggestions { workspace, .. } => {
+                !workspace.is_empty() && workspace.len() <= 64
+            }
             View::Show { path } => {
                 !path.is_empty()
                     && path.len() <= 1024
@@ -56,7 +59,7 @@ pub(super) async fn read(
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
-        View::References { workspace } => workspace.as_str(),
+        View::References { workspace } | View::Suggestions { workspace, .. } => workspace.as_str(),
         _ => "default",
     };
     let Some(root) = roots.get(alias) else {
@@ -92,6 +95,19 @@ pub(super) async fn read(
             "HEAD",
             "--",
         ]),
+        View::Suggestions { .. } => cmd.args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".agents/skills",
+            ".claude/skills",
+            ".claude/commands",
+            ".codex/skills",
+            ".github/prompts",
+        ]),
         View::References { .. } => cmd.args([
             "ls-files",
             "-z",
@@ -117,9 +133,36 @@ pub(super) async fn read(
         Ok((ok, output)) => {
             result.success =
                 ok || (matches!(request.view, View::Search { .. }) && output.is_empty());
-            result.output = output;
+            result.output = match request.view {
+                View::Suggestions { agent, .. } if ok => suggestions(&output, agent),
+                _ => output,
+            };
         }
         Err(e) => result.output = e.to_string(),
     }
     result
+}
+
+fn suggestions(paths: &str, agent: Agent) -> String {
+    let mut choices = std::collections::BTreeSet::new();
+    for path in paths.split_terminator('\0') {
+        let parts = path.split('/').collect::<Vec<_>>();
+        let (prefix, name) = match parts.as_slice() {
+            [".agents" | ".codex", "skills", name, "SKILL.md"] if agent == Agent::Codex => {
+                ("$", Some(*name))
+            }
+            [".claude", "skills", name, "SKILL.md"] if agent == Agent::Claude => ("/", Some(*name)),
+            [".claude", "commands", file] if agent == Agent::Claude => {
+                ("/", file.strip_suffix(".md"))
+            }
+            [".github", "prompts", file] if agent == Agent::Copilot => {
+                ("/", file.strip_suffix(".prompt.md"))
+            }
+            _ => continue,
+        };
+        if let Some(name) = name.filter(|name| hub::valid_model(name) && !name.starts_with('.')) {
+            choices.insert(format!("{prefix}{name}"));
+        }
+    }
+    choices.into_iter().collect::<Vec<_>>().join("\0")
 }
