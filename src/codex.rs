@@ -347,6 +347,9 @@ pub(super) async fn execute(
                         progress.send_modify(|text| text.push_str(delta));
                     }
                 }
+                Some("item/commandExecution/outputDelta") if p["turnId"] == turn => {
+                    tools::command_delta(&approval.tools, p);
+                }
                 Some("item/completed") if item["type"] == "imageGeneration" => {
                     let image = item["result"]
                         .as_str()

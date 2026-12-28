@@ -31,6 +31,36 @@ fn excerpt(text: &str) -> String {
     format!("{}…", &text[..cap])
 }
 
+pub(super) fn command_delta(updates: &Updates, params: &Value) {
+    if std::env::var("FUNFLEET_TOOL_DETAILS").as_deref() != Ok("1") {
+        return;
+    }
+    let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) else {
+        return;
+    };
+    if delta.is_empty() {
+        return;
+    }
+    updates.send_if_modified(|items| {
+        let Some(item) = items
+            .iter_mut()
+            .find(|t| t.id == id && t.command.is_some() && t.status == "in_progress")
+        else {
+            return false;
+        };
+        let output = item.output.get_or_insert_with(String::new);
+        if output.len() >= 2048 || output.len() >= 2045 && output.ends_with('…') {
+            return false;
+        }
+        let preview = excerpt(&format!("{}{}", output, excerpt(delta)));
+        if *output == preview {
+            return false;
+        }
+        *output = preview;
+        true
+    });
+}
+
 pub(super) fn record(
     updates: &Updates,
     id: &Value,
