@@ -730,8 +730,19 @@ async fn catalog(
         let Some(name) = label.strip_prefix(['/', '$']) else {
             continue;
         };
+        let command_path = if matches!(origin, PluginCommand) {
+            let Some((plugin, path)) = name.split_once(':') else {
+                continue;
+            };
+            if !project::valid_plugin(plugin) {
+                continue;
+            }
+            path
+        } else {
+            name
+        };
         if name.len() > 1024
-            || !name
+            || !command_path
                 .split(':')
                 .all(|s| valid_model(s) && !s.starts_with('.'))
         {

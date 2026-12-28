@@ -420,6 +420,16 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
     choices
 }
 
+pub(super) fn valid_plugin(name: &str) -> bool {
+    let valid = |s: &str| hub::valid_model(s) && !s.contains(':') && !s.starts_with('.');
+    match name.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, plugin)| valid(scope) && valid(plugin)),
+        None => valid(name),
+    }
+}
+
 fn scan_plugins(
     config: &std::path::Path,
     agent: Agent,
@@ -451,8 +461,11 @@ fn scan_plugins(
             break;
         }
         *remaining -= 1;
-        let name = key.rsplit_once('@').map_or(key.as_str(), |(name, _)| name);
-        if !hub::valid_model(name) || name.contains(':') || name.starts_with('.') {
+        let name = key
+            .rsplit_once('@')
+            .filter(|(name, _)| !name.is_empty())
+            .map_or(key.as_str(), |(name, _)| name);
+        if !valid_plugin(name) {
             continue;
         }
         let latest = versions.as_array().into_iter().flatten().max_by_key(|v| {
