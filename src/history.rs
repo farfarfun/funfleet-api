@@ -93,7 +93,7 @@ pub async fn import_options(
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ToolSummary {
     id: String,
@@ -392,9 +392,10 @@ fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>
             (p.data->>'type'='text' AND (m.data->>'role'='user' OR p.data->>'synthetic'=1 OR json_type(p.data,'$.time.end') IN ('integer','real')))
             OR (?2 AND m.data->>'role'='assistant' AND p.data->>'type'='tool'))
           ORDER BY m.time_created,m.id,p.time_created,p.id"),
-        ("session_v2","SELECT m.type,CASE WHEN m.type='assistant' THEN p.value->>'text' ELSE m.data->>'text' END
+        ("session_v2","SELECT m.type,CASE WHEN m.type='assistant' THEN p.value->>'text' ELSE m.data->>'text' END,
+            coalesce(p.value->>'type','text'),p.value->>'id',p.value->>'name',json_extract(p.value,'$.state.status')
           FROM session_message m LEFT JOIN json_each(m.data,'$.content') p ON m.type='assistant'
-          WHERE m.session_id=?1 AND (m.type IN ('user','synthetic') OR (m.type='assistant' AND p.value->>'type'='text'))
+          WHERE m.session_id=?1 AND (m.type IN ('user','synthetic') OR (m.type='assistant' AND (p.value->>'type'='text' OR (?2 AND p.value->>'type'='tool'))))
           ORDER BY m.seq,p.key")
     ];
     for (table, sql) in queries {
@@ -420,21 +421,14 @@ fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>
         }
         let mut turns = Vec::<Turn>::new();
         let mut stmt = tx.prepare(sql)?;
-        let mut rows = if table == "session" {
-            stmt.query(rusqlite::params![id, tools])?
-        } else {
-            if tools {
-                return Err("tool summaries require the OpenCode v1 database format".into());
-            }
-            stmt.query([id])?
-        };
+        let mut rows = stmt.query(rusqlite::params![id, tools])?;
         while let Some(row) = rows.next()? {
             if tools && row.get::<_, String>(2)? == "tool" {
                 let turn = turns.last_mut().ok_or("missing OpenCode user prompt")?;
                 let status = match row.get::<_, String>(5)?.as_str() {
                     "completed" => "completed",
                     "error" => "failed",
-                    "running" | "pending" => "pending",
+                    "running" | "pending" | "streaming" => "pending",
                     _ => return Err("unknown OpenCode tool status".into()),
                 };
                 turn.tools.push(ToolSummary {
@@ -477,11 +471,9 @@ fn opencode(root: &Path, path: &Path, id: &str, tools: bool) -> Result<Vec<Turn>
         if turns.is_empty() {
             continue;
         }
-        if !history
-            .iter()
-            .zip(&turns)
-            .all(|(a, b): (&Turn, &Turn)| a.prompt == b.prompt && a.output == b.output)
-        {
+        if !history.iter().zip(&turns).all(|(a, b): (&Turn, &Turn)| {
+            a.prompt == b.prompt && a.output == b.output && a.tools == b.tools
+        }) {
             return Err("divergent OpenCode database versions".into());
         }
         if turns.len() > history.len() {
@@ -728,6 +720,19 @@ mod tests {
         "#)?;
         let history = opencode(&root, &path, "ses_test", false)?;
         assert!(opencode(&root, &path, "ses_test", true).is_err());
+        db.execute_batch(r#"
+            UPDATE session_message SET data='{"content":[
+              {"type":"tool","id":"a","name":"read","state":{"status":"completed","content":["private"]}},
+              {"type":"tool","id":"b","name":"edit","state":{"status":"error","error":"private"}},
+              {"type":"text","text":"answer"}]}' WHERE seq=2;
+            UPDATE session_message SET data='{"content":[
+              {"type":"tool","id":"c","name":"search","state":{"status":"streaming","input":"private"}},
+              {"type":"text","text":"done"}]}' WHERE seq=4;
+        "#)?;
+        let migrated = opencode(&root, &path, "ses_test", true)?;
+        assert!(migrated[0].tools == with_tools[0].tools);
+        assert_eq!(migrated[1].tools[0].status, "pending");
+        assert!(!serde_json::to_string(&migrated)?.contains("private"));
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].prompt, "second");
         assert_eq!(history[1].output, "done");
