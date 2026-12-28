@@ -164,6 +164,9 @@ async fn fetch(
         if agent == "codex" {
             if raw["signedOut"] == true {
                 account["status"] = json!("unauthenticated");
+            } else if raw["accountReadFailed"] == true {
+                account["status"] = json!("error");
+                ttl = 30;
             } else if raw["apiKeyAuth"] == true && buckets.is_empty() {
                 account["status"] = json!("custom_provider");
                 account["accountLabel"] = json!("OpenAI API Key");

@@ -545,9 +545,6 @@ pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
     if account["account"].is_null() && account["requiresOpenaiAuth"] == true {
         return Ok(json!({"signedOut":true}));
     }
-    if limits.is_err() && account["account"]["type"] == "apiKey" {
-        return Ok(json!({"apiKeyAuth":true}));
-    }
     let reply = limits?;
     let windows = |entry: &Value| {
         let mut out = json!({});
@@ -566,6 +563,9 @@ pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
         out
     };
     let mut out = windows(&reply["rateLimits"]);
+    if !account.is_object() {
+        out["accountReadFailed"] = json!(true);
+    }
     if account["account"]["type"] == "apiKey" {
         out["apiKeyAuth"] = json!(true);
     }
