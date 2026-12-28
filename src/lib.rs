@@ -3,7 +3,7 @@ mod codex;
 #[cfg(unix)]
 mod desktop;
 #[cfg(unix)]
-pub use desktop::desktop_threads;
+pub use desktop::{attach_desktop, desktop_threads};
 mod console;
 mod project;
 pub use console::{Console, InactivePeer, SpawnOptions};

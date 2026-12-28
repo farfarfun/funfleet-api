@@ -83,7 +83,7 @@ impl Engine {
         Err("external engine disconnected".into())
     }
 
-    async fn list(&mut self) -> Result<Vec<Value>, Error> {
+    async fn list(&mut self, only: Option<&str>) -> Result<Vec<Value>, Error> {
         let mut seen = HashSet::new();
         let mut cursor = Value::Null;
         let mut result = Vec::new();
@@ -93,6 +93,9 @@ impl Engine {
                 .await?;
             for id in page["data"].as_array().ok_or("invalid loaded threads")? {
                 let id = id.as_str().ok_or("invalid thread id")?;
+                if only.is_some_and(|target| target != id) {
+                    continue;
+                }
                 uuid::Uuid::parse_str(id)?;
                 let info = self
                     .call("thread/read", json!({"threadId":id,"includeTurns":false}))
@@ -129,16 +132,149 @@ impl Engine {
 pub async fn desktop_threads(path: &Path) -> Result<String, Error> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut engine = Engine::connect(path).await?;
-        let threads = engine.list().await?;
+        let threads = engine.list(None).await?;
         Ok(serde_json::to_string(&threads)?)
     })
     .await?
+}
+
+fn visible_turns(thread: &Value) -> Vec<crate::history::Turn> {
+    let mut turns = vec![];
+    for turn in thread["turns"].as_array().into_iter().flatten() {
+        if turn["status"] != "completed" {
+            continue;
+        }
+        let mut input = vec![];
+        let mut output = vec![];
+        for item in turn["items"].as_array().into_iter().flatten() {
+            match item["type"].as_str() {
+                Some("userMessage") => {
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        if part["type"] == "text"
+                            && let Some(text) = part["text"].as_str()
+                        {
+                            input.push(text);
+                        }
+                    }
+                }
+                Some("agentMessage") => {
+                    if let Some(text) = item["text"].as_str() {
+                        output.push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prompt = input.join("\n");
+        let output = output.join("\n");
+        if !prompt.trim().is_empty() && !output.trim().is_empty() {
+            turns.push(crate::history::Turn {
+                prompt,
+                output,
+                files: vec![],
+                tools: vec![],
+            });
+        }
+    }
+    turns
+}
+
+pub async fn attach_desktop(path: &Path, id: &str) -> Result<(), Error> {
+    uuid::Uuid::parse_str(id)?;
+    let token = std::env::var("FUNFLEET_RUNNER_TOKEN")?;
+    let (client, base) = crate::runner::connection()?;
+    let endpoint = base.join("/api/v1/runner/import-desktop")?;
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let mut engine = tokio::time::timeout(Duration::from_secs(15), Engine::connect(path)).await??;
+    let mut last = None;
+    let mut view: Option<String> = None;
+    let sync = async {
+        loop {
+            let info = tokio::time::timeout(Duration::from_secs(15), async {
+                let loaded = engine.list(Some(id)).await?;
+                if !loaded.iter().any(|t| t["id"] == id) {
+                    return Err::<Value, Error>(
+                        "thread not loaded or not a persistent root".into(),
+                    );
+                }
+                engine
+                    .call("thread/read", json!({"threadId":id,"includeTurns":true}))
+                    .await
+            })
+            .await??;
+            let t = &info["thread"];
+            if t["id"] != id
+                || Path::new(t["cwd"].as_str().ok_or("missing working directory")?)
+                    .canonicalize()?
+                    != cwd
+            {
+                return Err::<(), Error>(
+                    "run attach from the external thread working directory".into(),
+                );
+            }
+            let turns = visible_turns(t);
+            if !turns.is_empty() {
+                let body = crate::history::History {
+                    workspace: None,
+                    native: id.to_string(),
+                    agent: crate::Agent::Codex,
+                    turns,
+                };
+                if !body.valid() {
+                    return Err("invalid or oversized desktop history".into());
+                }
+                let encoded = serde_json::to_vec(&body)?;
+                if last.as_ref() != Some(&encoded) {
+                    let mut req = client
+                        .post(endpoint.clone())
+                        .bearer_auth(&token)
+                        .header("content-type", "application/json");
+                    if let Some(current) = &view {
+                        req = req.header("x-funfleet-view", current);
+                    }
+                    let result: Value = req
+                        .body(encoded.clone())
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    view = Some(
+                        result["sessionId"]
+                            .as_str()
+                            .ok_or("missing Hub view")?
+                            .to_owned(),
+                    );
+                    println!("{result}");
+                    last = Some(encoded);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    };
+    tokio::select! {result=sync=>result, stopped=tokio::signal::ctrl_c()=>{stopped?;Ok(())}}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn share_completed_text_only() {
+        let items = json!([
+            {"type":"userMessage","content":[{"type":"text","text":"explain"},{"type":"image","url":"private"}]},
+            {"type":"reasoning","text":"private"},
+            {"type":"commandExecution","output":"private"},
+            {"type":"agentMessage","text":"visible"}]);
+        let turns = visible_turns(
+            &json!({"turns":[{"status":"completed","items":items},{"status":"inProgress","items":items}]}),
+        );
+        assert_eq!(
+            serde_json::to_value(turns).unwrap(),
+            json!([{"prompt":"explain","output":"visible"}])
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires the pinned Codex CLI from GitHub Actions"]

@@ -11,7 +11,9 @@ pub(super) async fn ingest(
         .runners
         .get(credential(&h)?)
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    let desktop = uri.path().ends_with("/import-desktop");
     if !history.valid()
+        || desktop && history.agent != Agent::Codex
         || !uri.path().ends_with("/import-tools")
             && history.turns.iter().any(|t| !t.tools.is_empty())
         || !uri.path().ends_with("/import-tools")
@@ -30,7 +32,17 @@ pub(super) async fn ingest(
     if history.workspace.is_some() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND seen>=unixepoch()-15 AND ?2 IN(SELECT value FROM json_each(workspaces)) AND ?3 IN(SELECT value FROM json_each(agents)))",params![machine,workspace,agent],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(conflict)
     }
-    let existing: Option<(String, bool)> = tx
+    let existing: Option<(String, bool)> = if desktop {
+        tx.query_row(
+            "SELECT s.id,s.workspace=?3 FROM desktop_views d JOIN sessions s ON s.id=d.thread
+            WHERE d.machine=?1 AND d.native=?2",
+            params![machine, history.native, workspace],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+    } else {
+        tx
         .query_row(
             "SELECT id,workspace=?4 AND EXISTS(SELECT 1 FROM imported WHERE thread=sessions.id) FROM sessions
         WHERE machine=?1 AND agent=?2 AND native=?3 AND id=thread ORDER BY rowid LIMIT 1",
@@ -38,7 +50,14 @@ pub(super) async fn ingest(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|_| INTERNAL)?;
+        .map_err(|_| INTERNAL)?
+    };
+    if desktop
+        && let Some(expected) = h.get("x-funfleet-view")
+        && existing.as_ref().map(|(id, _)| id.as_bytes()) != Some(expected.as_bytes())
+    {
+        return Err(conflict);
+    }
     let mut count = 0;
     let thread = match existing {
         Some((_, false)) => return Err(conflict),
@@ -85,15 +104,31 @@ pub(super) async fn ingest(
                 thread,
                 machine,
                 agent,
-                root.then_some(&history.native),
+                (root && !desktop).then_some(&history.native),
                 turn.prompt,
                 turn.output,
                 root && history.agent != Agent::Codex,workspace,serde_json::to_string(&turn.files).map_err(|_|INTERNAL)?,serde_json::to_string(&turn.tools).map_err(|_|INTERNAL)?
             ],
         )
         .map_err(|_| INTERNAL)?;
+        if desktop && count > 0 {
+            tx.execute("UPDATE sessions SET head=head+1 WHERE id=?1", [&thread])
+                .map_err(|_| INTERNAL)?;
+            tx.execute(
+                "UPDATE sessions SET revision=(SELECT head FROM sessions WHERE id=?1) WHERE id=?2",
+                params![thread, id],
+            )
+            .map_err(|_| INTERNAL)?;
+        }
     }
     if count == 0 {
+        if desktop {
+            tx.execute(
+                "INSERT INTO desktop_views(thread,machine,native) VALUES(?1,?2,?3)",
+                params![thread, machine, history.native],
+            )
+            .map_err(|_| INTERNAL)?;
+        }
         tx.execute("INSERT INTO imported(thread) VALUES(?1)", [&thread])
             .map_err(|_| INTERNAL)?;
     }
