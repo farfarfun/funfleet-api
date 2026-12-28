@@ -313,6 +313,12 @@ pub(super) fn connection() -> Result<(Client, Url), Error> {
     Ok((client, base))
 }
 pub async fn runner(root: PathBuf) -> Result<(), Error> {
+    run(root, None).await
+}
+pub async fn managed_runner(root: PathBuf, ready: PathBuf) -> Result<(), Error> {
+    run(root, Some(ready)).await
+}
+async fn run(root: PathBuf, ready: Option<PathBuf>) -> Result<(), Error> {
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
     let (client, base) = connection()?;
     let endpoint = base.join("/api/v1/poll")?;
@@ -357,6 +363,10 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
     } else {
         None
     };
+    if let Some(path) = &ready {
+        std::fs::File::create_new(path)?;
+        eprintln!("runner ready (pid {})", std::process::id());
+    }
     futures_util::future::try_join_all((0..parallel).map(|_| {
         run_slot(
             &roots,
@@ -366,6 +376,7 @@ pub async fn runner(root: PathBuf) -> Result<(), Error> {
             agents.clone(),
             parallel,
             models.clone(),
+            ready.as_deref(),
         )
     }))
     .await?;
@@ -380,6 +391,7 @@ async fn run_slot(
     agents: Vec<Agent>,
     parallel: u8,
     codex_models: Option<Vec<String>>,
+    ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
@@ -405,6 +417,13 @@ async fn run_slot(
     let (ack, acks) = watch::channel(None::<SteerAck>);
     let (decide, decisions) = watch::channel(None);
     loop {
+        if ready.is_some_and(|path| !path.exists()) {
+            if worker.is_none() && pending.report.is_none() && pending.result.is_none() {
+                return Ok(());
+            }
+            pending.project = false;
+            pending.busy = true;
+        }
         if worker.as_ref().is_some_and(|w| w.is_finished()) {
             pending.report = Some(worker.take().unwrap().await?);
             pending.busy = false;

@@ -14,7 +14,7 @@ mod runner;
 mod tools;
 mod worktree;
 pub use hub::hub;
-pub use runner::{doctor, runner, runner_control};
+pub use runner::{doctor, managed_runner, runner, runner_control};
 use serde::{Deserialize, Serialize};
 
 type Error = Box<dyn std::error::Error>;
