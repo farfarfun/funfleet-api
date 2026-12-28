@@ -134,7 +134,7 @@ pub(super) async fn read(
             result.success =
                 ok || (matches!(request.view, View::Search { .. }) && output.is_empty());
             result.output = match request.view {
-                View::Suggestions { agent, .. } if ok => suggestions(&output, agent),
+                View::Suggestions { agent, .. } if ok => suggestions(root, &output, agent),
                 _ => output,
             };
         }
@@ -143,17 +143,37 @@ pub(super) async fn read(
     result
 }
 
-fn suggestions(paths: &str, agent: Agent) -> String {
+fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> String {
     let mut choices = std::collections::BTreeSet::new();
     for path in paths.split_terminator('\0') {
         let parts = path.split('/').collect::<Vec<_>>();
+        let mut entry = root.to_path_buf();
+        if parts.iter().any(|part| {
+            if part.contains([':', '\\']) || matches!(*part, "" | "." | "..") {
+                return true;
+            }
+            entry.push(part);
+            entry.is_symlink()
+        }) || !entry.is_file()
+        {
+            continue;
+        }
         let (prefix, name) = match parts.as_slice() {
             [".agents" | ".codex", "skills", name, "SKILL.md"] if agent == Agent::Codex => {
                 ("$", Some(*name))
             }
             [".claude", "skills", name, "SKILL.md"] if agent == Agent::Claude => ("/", Some(*name)),
-            [".claude", "commands", file] if agent == Agent::Claude => {
-                ("/", file.strip_suffix(".md"))
+            [".claude", "commands", folders @ .., file] if agent == Agent::Claude => {
+                if let Some(name) = file.strip_suffix(".md") {
+                    let segments = folders.iter().copied().chain(std::iter::once(name));
+                    if segments
+                        .clone()
+                        .all(|s| hub::valid_model(s) && !s.starts_with('.'))
+                    {
+                        choices.insert(format!("/{}", segments.collect::<Vec<_>>().join(":")));
+                    }
+                }
+                continue;
             }
             [".github", "prompts", file] if agent == Agent::Copilot => {
                 ("/", file.strip_suffix(".prompt.md"))
