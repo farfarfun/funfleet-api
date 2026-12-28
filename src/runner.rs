@@ -432,7 +432,7 @@ async fn run_slot(
     ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
-        quotas: agents.contains(&Agent::Codex)
+        quotas: (agents.contains(&Agent::Codex) || agents.contains(&Agent::Claude))
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         codex_plan: codex_models.is_some(),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
@@ -526,7 +526,7 @@ async fn run_slot(
                         && let Ok(job) =
                             serde_json::from_value::<project::Request>(next["project"].clone())
                     {
-                        pending.result = Some(project::read(roots, job).await);
+                        pending.result = Some(project::read(roots, job, &pending.agents).await);
                     }
                     if let Ok(task) = serde_json::from_value::<Task>(next)
                         && worker.is_none()
@@ -685,7 +685,7 @@ async fn discover() -> Result<Vec<Agent>, Error> {
     Ok(agents)
 }
 
-pub(super) fn agent_command(agent: Agent) -> Command {
+fn agent_command(agent: Agent) -> Command {
     let mut cmd = Command::new(agent.binary());
 
     for key in [
@@ -700,6 +700,90 @@ pub(super) fn agent_command(agent: Agent) -> Command {
         cmd.env_remove(key);
     }
     cmd
+}
+
+async fn claude_quotas(mut cmd: Command) -> std::io::Result<Value> {
+    use serde_json::json;
+    cmd.args([
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--setting-sources",
+        "user",
+        "--strict-mcp-config",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+    ]);
+    let mut io = funfleet_core::Lines::spawn(cmd, 1024 * 1024)?;
+    for (id, body) in [
+        ("init", json!({"subtype":"initialize"})),
+        (
+            "quota",
+            json!({"subtype":"get_usage","skip_behaviors":true}),
+        ),
+    ] {
+        io.send(&serde_json::to_vec(
+            &json!({"type":"control_request","request_id":id,"request":body}),
+        )?)
+        .await?;
+    }
+    loop {
+        let msg: Value = serde_json::from_slice(&io.receive().await?)?;
+        if msg["type"] != "control_response" || msg["response"]["request_id"] != "quota" {
+            continue;
+        }
+        let limits = &msg["response"]["response"]["rate_limits"];
+        let mut out = json!({});
+        for (name, key, minutes) in [
+            ("five_hour", "primary", 300),
+            ("seven_day", "secondary", 10080),
+        ] {
+            if let Some(used) = limits[name]["utilization"].as_f64() {
+                let reset = &limits[name]["resets_at"];
+                let stamp = reset.as_u64().or_else(|| {
+                    time::OffsetDateTime::parse(
+                        reset.as_str()?,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()?
+                    .unix_timestamp()
+                    .try_into()
+                    .ok()
+                });
+                out[key] = json!({"used":used,"minutes":minutes,"reset":stamp});
+            }
+        }
+        return Ok(out);
+    }
+}
+
+pub(super) async fn quotas(agents: &[Agent], root: &std::path::Path) -> Value {
+    let read = |agent: Agent| async move {
+        if !agents.contains(&agent) {
+            return None;
+        }
+        let mut cmd = agent_command(agent);
+        cmd.current_dir(env::home_dir().unwrap_or_else(|| root.to_owned()));
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            if agent == Agent::Codex {
+                codex::quotas(cmd).await
+            } else {
+                claude_quotas(cmd).await
+            }
+        })
+        .await;
+        Some(
+            result
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+    };
+    let (codex, claude) = tokio::join!(read(Agent::Codex), read(Agent::Claude));
+    serde_json::json!({"codex":codex,"claude":claude})
 }
 
 async fn claude_decision(request: &Value, approval: &mut acp::Approval) -> Value {

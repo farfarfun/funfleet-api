@@ -63,6 +63,7 @@ pub(super) struct ResultData {
 pub(super) async fn read(
     roots: &std::collections::BTreeMap<String, PathBuf>,
     request: Request,
+    agents: &[Agent],
 ) -> ResultData {
     let mut result = ResultData {
         id: request.id,
@@ -80,14 +81,8 @@ pub(super) async fn read(
     if matches!(request.view, View::Quotas) {
         result.output.clear();
         if std::env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1") {
-            let mut cmd = runner::agent_command(Agent::Codex);
-            cmd.current_dir(root);
-            if let Ok(Ok(windows)) =
-                tokio::time::timeout(Duration::from_secs(6), codex::quotas(cmd)).await
-            {
-                result.success = true;
-                result.output = windows.to_string();
-            }
+            result.output = runner::quotas(agents, root).await.to_string();
+            result.success = true;
         }
         return result;
     }

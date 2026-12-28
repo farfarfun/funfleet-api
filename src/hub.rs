@@ -810,7 +810,9 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             models,
             request.worktrees,
             plan,
-            request.quotas && request.agents.contains(&Agent::Codex)
+            request.quotas
+                && (request.agents.contains(&Agent::Codex)
+                    || request.agents.contains(&Agent::Claude))
         ],
     )
     .map_err(|_| INTERNAL)?;

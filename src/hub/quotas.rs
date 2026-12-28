@@ -18,31 +18,40 @@ async fn fetch(hub: Arc<Hub>, headers: HeaderMap, name: String) -> Result<Value,
     } else {
         Value::Null
     };
-    let mut buckets = vec![];
-    for key in ["primary", "secondary"] {
-        let window = &raw[key];
-        let Some(used) = window["used"]
-            .as_f64()
-            .filter(|v| (0.0..=100.0).contains(v))
-        else {
+    let time = now();
+    let mut accounts = Vec::new();
+    for agent in ["codex", "claude"] {
+        let raw = if raw[agent].is_object() {
+            &raw[agent]
+        } else if agent == "codex" && raw.get("codex").is_none() {
+            &raw
+        } else {
             continue;
         };
-        let label = match window["minutes"].as_u64() {
-            Some(10080) => "7d".to_owned(),
-            Some(n) if n > 0 && n % 60 == 0 => format!("{}h", n / 60),
-            Some(n) if n > 0 => format!("{n}m"),
-            _ => key.to_owned(),
-        };
-        let reset = window["reset"]
-            .as_u64()
-            .map(|n| if n < 100000000000 { n * 1000 } else { n })
-            .filter(|n| *n <= 253402300799999);
-        buckets.push(json!({"id":format!("codex-{key}"),"label":label,"usedPercent":used,"remainingPercent":100.0-used,"resetsAt":reset}));
+        let mut buckets = vec![];
+        for key in ["primary", "secondary"] {
+            let window = &raw[key];
+            let Some(used) = window["used"]
+                .as_f64()
+                .filter(|v| (0.0..=100.0).contains(v))
+            else {
+                continue;
+            };
+            let label = match window["minutes"].as_u64() {
+                Some(10080) => "7d".to_owned(),
+                Some(n) if n > 0 && n % 60 == 0 => format!("{}h", n / 60),
+                Some(n) if n > 0 => format!("{n}m"),
+                _ => key.to_owned(),
+            };
+            let reset = window["reset"]
+                .as_u64()
+                .map(|n| if n < 100000000000 { n * 1000 } else { n })
+                .filter(|n| *n <= 253402300799999);
+            buckets.push(json!({"id":format!("{agent}-{key}"),"label":label,"usedPercent":used,"remainingPercent":100.0-used,"resetsAt":reset}));
+        }
+        accounts.push(json!({"agent":agent,"available":true,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}));
     }
-    let time = now();
-    Ok(
-        json!({"accounts":[{"agent":"codex","available":true,"status":if buckets.is_empty() {"unavailable"} else {"ok"},"buckets":buckets,"updatedAt":time}],"fetchedAt":time}),
-    )
+    Ok(json!({"accounts":accounts,"fetchedAt":time}))
 }
 
 pub(super) async fn one(
