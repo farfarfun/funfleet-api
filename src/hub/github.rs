@@ -425,7 +425,7 @@ mod tests {
         let app = Router::new()
             .route(
                 "/user",
-                get(|h: HeaderMap| async move {
+                axum::routing::get(|h: HeaderMap| async move {
                     match h["authorization"].to_str().unwrap() {
                         "Bearer fixture-valid-1234" => (
                             [
@@ -447,7 +447,7 @@ mod tests {
             )
             .route(
                 "/user/repos",
-                get(|h: HeaderMap| async move {
+                axum::routing::get(|h: HeaderMap| async move {
                     assert_eq!(h["authorization"], "Bearer fixture-valid-1234");
                     Json(json!([{"full_name":"alice/example","description":"private"}]))
                 }),
