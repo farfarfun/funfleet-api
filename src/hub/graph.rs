@@ -308,7 +308,7 @@ async fn open_loops(Tenant(hub): Tenant, h: HeaderMap, Query(f): Query<Loops>) -
         SELECT json_object('sessionId',id,'eventId',eid,'lastTs',ts,'summary',summary,'status',p->>'status',
             'action',p->>'action','project',p->>'project','ageMs',age,'ageDays',round(age/86400000.0,1),'bucket',bucket)
         FROM pending WHERE age>=?3 AND (?4 IS NULL OR bucket=?4)
-        ORDER BY bucket DESC,age DESC,id",params![now()? as i64,f.project.filter(|s|!s.is_empty()),f.min_age_ms.unwrap_or(0).min(i64::MAX as u64),f.bucket])?;
+        ORDER BY bucket DESC,age DESC,id",params![now()? as i64,f.project.filter(|s|!s.is_empty()),f.min_age_ms.unwrap_or(0).min(i64::MAX as u64) as i64,f.bucket])?;
     let total = rows.len();
     let waiting = rows
         .iter()
