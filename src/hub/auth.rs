@@ -16,23 +16,34 @@ struct Claims {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Login {
     #[serde(rename = "accessToken")]
-    access_token: String,
+    access_token: Option<String>,
+    #[serde(rename = "cloudflareAccess")]
+    cloudflare: Option<bool>,
 }
 
-fn now() -> Option<u64> {
+pub(super) fn now() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 pub(super) async fn exchange(
     State(registry): State<Registry>,
+    h: HeaderMap,
     Json(login): Json<Login>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    let hub = registry
-        .get(&login.access_token)
-        .filter(|hub| hub.token == login.access_token)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let hub = match (login.access_token, login.cloudflare) {
+        (Some(token), None) => registry
+            .get(&token)
+            .filter(|hub| hub.token == token)
+            .ok_or(StatusCode::UNAUTHORIZED)?,
+        (None, Some(true)) => {
+            cloudflare::verify(&h).await?;
+            registry.values().find(|hub| hub.owner).ok_or(INTERNAL)?
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     let iat = now().ok_or(INTERNAL)?;
     let claims = Claims {
         uid: 1,

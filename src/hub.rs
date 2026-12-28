@@ -1,6 +1,7 @@
 mod activity;
 mod auth;
 mod branch;
+mod cloudflare;
 mod graph;
 mod groups;
 mod import;
