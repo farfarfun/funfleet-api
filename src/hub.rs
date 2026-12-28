@@ -13,6 +13,7 @@ mod machine;
 mod messages;
 mod passkeys;
 mod peer;
+mod quotas;
 mod read;
 mod receipts;
 mod scratch;
@@ -711,10 +712,13 @@ async fn inspect(
     Json(view): Json<project::View>,
 ) -> Result<Json<project::ResultData>, StatusCode> {
     hub.authorize(&h)?;
+    if matches!(view, project::View::Quotas) && !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if !view.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND project AND seen>=unixepoch()-15)",[&name],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
+    if !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND (CASE WHEN ?2 THEN quotas ELSE project END) AND seen>=unixepoch()-15)",params![name,matches!(view,project::View::Quotas)],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{return Err(StatusCode::CONFLICT)}
     if let project::View::References{workspace}|project::View::Suggestions{workspace,..}=&view && !hub.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,workspace],|row|row.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -742,7 +746,7 @@ async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) 
         .runners
         .get(credential(&h)?)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let job = if request.project {
+    let job = if request.project || request.quotas {
         let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
         if let Some(result) = request.result.take()
             && result.output.len() <= 196608
@@ -797,7 +801,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8)",
         params![
             name,
             agents,
@@ -805,7 +809,8 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             workspaces,
             models,
             request.worktrees,
-            plan
+            plan,
+            request.quotas && request.agents.contains(&Agent::Codex)
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -1031,7 +1036,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     let db = Connection::open(path)?;
     db.execute_batch("CREATE TEMP TABLE terminal_control(thread TEXT PRIMARY KEY,ticket TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE approvals(task TEXT PRIMARY KEY,key TEXT NOT NULL,details TEXT NOT NULL,allow INTEGER,question INTEGER NOT NULL,answer TEXT);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 0 {
@@ -1361,6 +1366,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             axum::routing::put(read::acknowledge),
         )
         .route("/api/activity", get(activity::activity))
+        .route("/api/usage/quotas",get(quotas::all))
+        .route("/api/machines/{id}/agent-quotas",get(quotas::one))
         .route("/api/usage/summary", get(activity::usage))
         .route("/api/storage/sqlite", get(activity::storage))
         .route(

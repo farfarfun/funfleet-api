@@ -432,6 +432,8 @@ async fn run_slot(
     ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        quotas: agents.contains(&Agent::Codex)
+            && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         codex_plan: codex_models.is_some(),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
         worktrees: worktree::pool().is_some(),
@@ -461,6 +463,7 @@ async fn run_slot(
                 return Ok(());
             }
             pending.project = false;
+            pending.quotas = false;
             pending.busy = true;
         }
         if worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -519,7 +522,7 @@ async fn run_slot(
                     }
                     pending.report = None;
                     pending.result = None;
-                    if pending.project
+                    if (pending.project || pending.quotas)
                         && let Ok(job) =
                             serde_json::from_value::<project::Request>(next["project"].clone())
                     {
@@ -682,7 +685,7 @@ async fn discover() -> Result<Vec<Agent>, Error> {
     Ok(agents)
 }
 
-fn agent_command(agent: Agent) -> Command {
+pub(super) fn agent_command(agent: Agent) -> Command {
     let mut cmd = Command::new(agent.binary());
 
     for key in [

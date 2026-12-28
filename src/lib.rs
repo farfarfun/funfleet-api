@@ -121,6 +121,8 @@ struct Report {
 #[derive(Serialize, Deserialize)]
 struct Poll {
     #[serde(default)]
+    quotas: bool,
+    #[serde(default)]
     codex_plan: bool,
     #[serde(default)]
     peers: bool,

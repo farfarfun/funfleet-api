@@ -451,6 +451,19 @@ async fn initialize(mut cmd: Command, plan: bool) -> io::Result<Lines> {
     Ok(io)
 }
 
+pub(super) async fn quotas(cmd: Command) -> io::Result<Value> {
+    let mut io = initialize(cmd, false).await?;
+    let reply = call(&mut io, 2, "account/rateLimits/read", json!({})).await?;
+    let mut out = json!({});
+    for key in ["primary", "secondary"] {
+        let window = &reply["rateLimits"][key];
+        if let Some(used) = window["usedPercent"].as_f64() {
+            out[key] = json!({"used":used,"minutes":window["windowDurationMins"].as_u64(),"reset":window["resetsAt"].as_u64()});
+        }
+    }
+    Ok(out)
+}
+
 pub(super) async fn models(cmd: Command) -> io::Result<Vec<String>> {
     let mut io = initialize(cmd, false).await?;
     let result = call(&mut io, 2, "model/list", json!({"limit":100})).await?;

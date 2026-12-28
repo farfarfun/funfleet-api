@@ -5,6 +5,7 @@ use tokio::process::Command;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
+    Quotas,
     Status,
     Diff,
     Files,
@@ -76,6 +77,20 @@ pub(super) async fn read(
     let Some(root) = roots.get(alias) else {
         return result;
     };
+    if matches!(request.view, View::Quotas) {
+        result.output.clear();
+        if std::env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1") {
+            let mut cmd = runner::agent_command(Agent::Codex);
+            cmd.current_dir(root);
+            if let Ok(Ok(windows)) =
+                tokio::time::timeout(Duration::from_secs(6), codex::quotas(cmd)).await
+            {
+                result.success = true;
+                result.output = windows.to_string();
+            }
+        }
+        return result;
+    }
     if !root.join(".git").exists()
         || std::env::var("FUNFLEET_PROJECT").as_deref() != Ok("1")
         || !request.view.valid()
@@ -97,6 +112,7 @@ pub(super) async fn read(
             "core.quotePath=false",
         ]);
     match &request.view {
+        View::Quotas => unreachable!(),
         View::Status => cmd.args(["status", "--short", "--branch", "--ignore-submodules=all"]),
         View::Diff => cmd.args([
             "diff",
