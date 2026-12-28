@@ -1908,7 +1908,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS pr_awareness(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO pr_awareness VALUES(1,0);")?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_updates(id INTEGER PRIMARY KEY,received INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS title_settings(id INTEGER PRIMARY KEY, policy TEXT NOT NULL);
             INSERT OR IGNORE INTO title_settings VALUES(1,'allow_rename');")?;
         db.execute_batch(r#"CREATE TABLE IF NOT EXISTS hub_settings(id INTEGER PRIMARY KEY,defaults TEXT NOT NULL);
@@ -2066,6 +2066,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             post(devices::register).delete(devices::unregister),
         )
         .route("/api/bind", post(telegram::bind))
+        .route("/api/telegram/webhook",post(telegram::webhook).layer(axum::extract::DefaultBodyLimit::max(65536)))
         .route("/api/sessions/{id}/uploads",post(uploads::start))
         .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)))
         .route("/api/sessions/{id}/uploads/{upload}/finalize",post(uploads::finalize))

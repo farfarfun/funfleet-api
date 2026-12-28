@@ -120,3 +120,92 @@ pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&str>) -> auth:
     }
     auth::issue(hub, user)
 }
+
+// Telegram executes the method in the webhook response. No outbound bot client is needed.
+pub(super) async fn webhook(
+    State(registry): State<Registry>,
+    h: HeaderMap,
+    Json(update): Json<Value>,
+) -> Reply {
+    let disabled = StatusCode::SERVICE_UNAVAILABLE;
+    let secret = env::var("FUNFLEET_TELEGRAM_WEBHOOK_SECRET")
+        .ok()
+        .filter(|s| {
+            (32..=256).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        .ok_or(disabled)?;
+    if h.get("x-telegram-bot-api-secret-token")
+        .and_then(|v| v.to_str().ok())
+        != Some(secret.as_str())
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let url = env::var("FUNFLEET_TELEGRAM_WEBAPP_URL")
+        .ok()
+        .and_then(|v| reqwest::Url::parse(&v).ok())
+        .filter(|u| {
+            u.scheme() == "https"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.path() == "/"
+                && u.query().is_none()
+                && u.fragment().is_none()
+        })
+        .ok_or(disabled)?;
+    if env::var("TELEGRAM_BOT_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return Err(disabled);
+    }
+    let ignore = Json(json!({}));
+    let message = &update["message"];
+    let Some(chat) = message["chat"]["id"]
+        .as_i64()
+        .filter(|n| (1..=9007199254740991).contains(n))
+    else {
+        return Ok(ignore);
+    };
+    if message["chat"]["type"] != "private"
+        || message["from"]["id"] != chat
+        || message["from"]["is_bot"] != false
+    {
+        return Ok(ignore);
+    }
+    let text = match message["text"]
+        .as_str()
+        .and_then(|s| s.split_whitespace().next())
+    {
+        Some("/start") => "欢迎使用 FunFleet。打开小程序管理会话。",
+        Some("/app") => "打开 FunFleet 小程序",
+        _ => return Ok(ignore),
+    };
+    let id = update["update_id"]
+        .as_i64()
+        .filter(|n| *n >= 0)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let owner = registry.values().find(|h| h.owner).ok_or(INTERNAL)?;
+    let db = owner.lock()?;
+    db.execute(
+        "DELETE FROM telegram_updates WHERE received<unixepoch()-172800",
+        [],
+    )
+    .map_err(|_| INTERNAL)?;
+    if db
+        .execute(
+            "INSERT OR IGNORE INTO telegram_updates VALUES(?1,unixepoch())",
+            [id],
+        )
+        .map_err(|_| INTERNAL)?
+        == 0
+    {
+        return Ok(ignore);
+    }
+    Ok(Json(
+        json!({"method":"sendMessage","chat_id":chat,"text":text,
+        "reply_markup":{"inline_keyboard":[[{"text":"打开应用","web_app":{"url":url.as_str()}}]]}}),
+    ))
+}

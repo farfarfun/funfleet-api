@@ -753,6 +753,7 @@ pub(super) fn clear_hub_credentials(cmd: &mut Command) {
         "FUNFLEET_DEEPGRAM_TRANSCRIPTION_KEY",
         "FUNFLEET_TRANSLATION_KEY",
         "TELEGRAM_BOT_TOKEN",
+        "FUNFLEET_TELEGRAM_WEBHOOK_SECRET",
         "FUNFLEET_TOKEN",
         "FUNFLEET_RUNNERS",
         "FUNFLEET_NAMESPACES",
