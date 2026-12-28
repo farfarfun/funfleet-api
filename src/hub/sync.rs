@@ -6,12 +6,14 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     // The journal rolls back with the originating transaction.
     db.execute_batch("
         CREATE TEMP TABLE broadcast(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,target TEXT NOT NULL,
-          payload TEXT,bytes INTEGER GENERATED ALWAYS AS (length(cast(payload AS BLOB))) STORED);
+          payload TEXT,
+          body TEXT AS (coalesce(payload,json_object('type',kind,iif(kind='machine-updated','machineId','sessionId'),target))),
+          bytes INTEGER AS (length(cast(body AS BLOB))) STORED);
         CREATE TEMP TRIGGER trim_broadcast AFTER INSERT ON broadcast BEGIN
           DELETE FROM broadcast WHERE seq<=NEW.seq-256;
           DELETE FROM broadcast WHERE seq<NEW.seq AND seq<=(
             SELECT max(seq) FROM (
-              SELECT seq,sum(coalesce(bytes,length(kind)+length(target)+30)) OVER (ORDER BY seq DESC) total FROM broadcast
+              SELECT seq,sum(bytes) OVER (ORDER BY seq DESC) total FROM broadcast
             ) WHERE total>2097152
           );
         END;
@@ -124,7 +126,7 @@ impl Subscription {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut stmt =
-            db.prepare("SELECT seq,kind,target,payload FROM broadcast WHERE seq>?1 ORDER BY seq")?;
+            db.prepare("SELECT seq,kind,target,body FROM broadcast WHERE seq>?1 ORDER BY seq")?;
         let mut rows = stmt.query([self.cursor])?;
         while let Some(row) = rows.next()? {
             let seq: i64 = row.get(0)?;
@@ -145,14 +147,10 @@ impl Subscription {
             {
                 continue;
             }
-            let key = if machine { "machineId" } else { "sessionId" };
             return Ok(Some(
                 Event::default()
                     .id(format!("{}:{seq}:{}", self.epoch, self.tag))
-                    .data(
-                        row.get::<_, Option<String>>(3)?
-                            .unwrap_or_else(|| json!({"type":kind,(key):target}).to_string()),
-                    ),
+                    .data(row.get::<_, String>(3)?),
             ));
         }
         Ok(None)
@@ -249,4 +247,37 @@ pub(super) async fn events(
         Some((Ok::<_, std::convert::Infallible>(event), s))
     });
     Ok(Sse::new(stream.take_until(expiry)))
+}
+
+#[test]
+fn replay_limits_rollback_and_redaction() -> rusqlite::Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE sessions(id,thread); CREATE TABLE steering(id); CREATE TABLE machine_labels(machine);")?;
+    init(&db)?;
+    let bounds = || {
+        db.query_row("SELECT min(seq),max(seq) FROM broadcast", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+    };
+    db.execute_batch(
+        "BEGIN; INSERT INTO sessions VALUES('rolled','rolled'); ROLLBACK;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<257)
+        INSERT INTO machine_labels SELECT x FROM n;",
+    )?;
+    assert_eq!(bounds()?, (2, 257));
+    db.execute_batch("INSERT INTO sessions VALUES('s','s');")?;
+    let insert = "INSERT INTO broadcast(kind,target,payload) VALUES('message-received','s',?1)";
+    let payload = "中".repeat(350000);
+    db.execute(insert, [&payload])?;
+    assert_eq!(bounds()?, (4, 259));
+    db.execute(insert, [&payload])?;
+    assert_eq!(bounds()?, (260, 260));
+    db.execute(insert, [payload.repeat(2)])?;
+    assert_eq!(bounds()?, (261, 261));
+    db.execute_batch("DELETE FROM sessions;")?;
+    assert_eq!(bounds()?, (261, 262));
+    let event: String =
+        db.query_row("SELECT body FROM broadcast WHERE seq=261", [], |r| r.get(0))?;
+    assert_eq!(event, r#"{"type":"messages-invalidated","sessionId":"s"}"#);
+    Ok(())
 }
