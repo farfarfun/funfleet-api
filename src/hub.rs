@@ -757,15 +757,23 @@ async fn catalog(
         {
             continue;
         }
+        let mut command = json!({"name":name});
+        if let Some(text) = data
+            .descriptions
+            .get(&label)
+            .filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+        {
+            command["description"] = json!(text);
+        }
         if skills && matches!(origin, ProjectSkill | UserSkill) {
-            items.push(json!({"name":name}));
+            items.push(command);
         } else if !skills && label.starts_with('/') {
             let source = match origin {
                 ProjectCommand | ProjectSkill => "project",
                 UserCommand | UserSkill => "user",
                 PluginCommand => "plugin",
             };
-            let mut command = json!({"name":name,"source":source});
+            command["source"] = json!(source);
             if matches!(origin, PluginCommand) {
                 command["pluginName"] = json!(name.split(':').next());
             }

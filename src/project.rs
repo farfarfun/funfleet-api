@@ -102,6 +102,8 @@ pub(super) struct ResultData {
     pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestions: Option<BTreeMap<String, Origin>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub descriptions: BTreeMap<String, String>,
 }
 
 pub(super) async fn read(
@@ -113,6 +115,7 @@ pub(super) async fn read(
         id: request.id,
         success: false,
         suggestions: None,
+        descriptions: BTreeMap::new(),
         output: "Project inspection disabled or invalid".into(),
     };
     let alias = match &request.view {
@@ -248,7 +251,19 @@ pub(super) async fn read(
                 View::Suggestions { agent, .. } if ok => {
                     let choices = suggestions(root, &output, agent);
                     let names = choices.keys().cloned().collect::<Vec<_>>().join("\0");
-                    result.suggestions = Some(choices);
+                    if std::env::var("FUNFLEET_SUGGESTION_DESCRIPTIONS").as_deref() == Ok("1") {
+                        for (name, (_, path)) in choices.iter().take(256) {
+                            if let Some(text) = description(path) {
+                                result.descriptions.insert(name.clone(), text);
+                            }
+                        }
+                    }
+                    result.suggestions = Some(
+                        choices
+                            .into_iter()
+                            .map(|(key, (origin, _))| (key, origin))
+                            .collect(),
+                    );
                     names
                 }
                 _ => output,
@@ -259,7 +274,56 @@ pub(super) async fn read(
     result
 }
 
-fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<String, Origin> {
+type Choices = BTreeMap<String, (Origin, PathBuf)>;
+
+fn description(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if path.is_symlink() || !path.is_file() {
+        return None;
+    }
+    std::fs::File::open(path)
+        .ok()?
+        .take(8192)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut lines = bytes
+        .split(|b| *b == b'\n')
+        .map(|s| s.strip_suffix(b"\r").unwrap_or(s));
+    if lines.next()? != b"---" {
+        return None;
+    }
+    let mut desc = None;
+    for line in lines {
+        if line == b"---" {
+            return desc;
+        }
+        if let Some(value) = line.strip_prefix(b"description:") {
+            let value = std::str::from_utf8(value).ok()?.trim();
+            // shortcut: accept single-line frontmatter only until multiline YAML is needed.
+            let text = match value.chars().next()? {
+                '"' => serde_json::from_str::<String>(value).ok()?,
+                '\'' => value
+                    .strip_prefix('\'')?
+                    .strip_suffix('\'')?
+                    .replace("''", "'"),
+                '|' | '>' | '[' | '{' | '&' | '*' | '!' | '#' => return None,
+                _ => value.split(" #").next()?.trim().to_owned(),
+            };
+            if desc.is_some()
+                || text.is_empty()
+                || text.len() > 512
+                || text.chars().any(char::is_control)
+            {
+                return None;
+            }
+            desc = Some(text);
+        }
+    }
+    None
+}
+
+fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> Choices {
     let mut choices = BTreeMap::new();
     for path in paths.split_terminator('\0') {
         let parts = path.split('/').collect::<Vec<_>>();
@@ -305,7 +369,7 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
                     {
                         choices.insert(
                             format!("/{}", segments.collect::<Vec<_>>().join(":")),
-                            Origin::ProjectCommand,
+                            (Origin::ProjectCommand, entry),
                         );
                     }
                 }
@@ -319,11 +383,14 @@ fn suggestions(root: &std::path::Path, paths: &str, agent: Agent) -> BTreeMap<St
         if let Some(name) = name.filter(|name| hub::valid_model(name) && !name.starts_with('.')) {
             choices.insert(
                 format!("{prefix}{name}"),
-                if agent == Agent::Copilot && prefix == "/" {
-                    Origin::ProjectCommand
-                } else {
-                    Origin::ProjectSkill
-                },
+                (
+                    if agent == Agent::Copilot && prefix == "/" {
+                        Origin::ProjectCommand
+                    } else {
+                        Origin::ProjectSkill
+                    },
+                    entry,
+                ),
             );
         }
     }
@@ -433,7 +500,7 @@ pub(super) fn valid_plugin(name: &str) -> bool {
 fn scan_plugins(
     config: &std::path::Path,
     agent: Agent,
-    choices: &mut BTreeMap<String, Origin>,
+    choices: &mut Choices,
     remaining: &mut usize,
 ) {
     use std::io::Read;
@@ -515,11 +582,14 @@ fn scan_plugins(
                 remaining,
             );
         }
-        for (label, origin) in found {
-            choices.entry(label).or_insert(match origin {
-                Origin::UserCommand => Origin::PluginCommand,
-                _ => origin,
-            });
+        for (label, (origin, path)) in found {
+            choices.entry(label).or_insert((
+                match origin {
+                    Origin::UserCommand => Origin::PluginCommand,
+                    _ => origin,
+                },
+                path,
+            ));
         }
     }
 }
@@ -528,7 +598,7 @@ fn scan_user(
     dir: &std::path::Path,
     prefix: &str,
     skills: bool,
-    choices: &mut BTreeMap<String, Origin>,
+    choices: &mut Choices,
     remaining: &mut usize,
 ) {
     if dir.is_symlink() || prefix.len() > 100 || *remaining == 0 {
@@ -554,7 +624,7 @@ fn scan_user(
             if !file.is_symlink() && file.is_file() {
                 choices
                     .entry(format!("{prefix}{name}"))
-                    .or_insert(Origin::UserSkill);
+                    .or_insert((Origin::UserSkill, file));
             }
         } else if !skills && kind.is_dir() {
             scan_user(
@@ -570,7 +640,7 @@ fn scan_user(
         {
             choices
                 .entry(format!("{prefix}{command}"))
-                .or_insert(Origin::UserCommand);
+                .or_insert((Origin::UserCommand, entry.path()));
         }
     }
 }
