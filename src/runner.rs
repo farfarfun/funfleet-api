@@ -280,6 +280,10 @@ async fn execute(
             cmd.arg("-");
         }
         Agent::Claude => {
+            if task.summary_contract {
+                cmd.args(["--append-system-prompt",r#"When a brief status would help, end your final reply with one extra line in this format. Use the user's language for the summary. Do not include secrets. Choose one status from done, blocked, needs_review, needs_decision, failed or stalled.
+AGENT_NOTIFY_SUMMARY {"version":1,"agent":"claude","status":"done","summary":"one short sentence"}"#]);
+            }
             let control = env::var("FUNFLEET_CLAUDE_CONTROL").as_deref() == Ok("1");
             if control || !task.files.is_empty() {
                 cmd.args(["--input-format", "stream-json"]);

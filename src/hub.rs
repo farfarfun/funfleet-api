@@ -211,7 +211,7 @@ async fn snapshot(
     hub.authorize(&h)?;
     let show_summary = if f.thread.is_some() {
         let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
-        let db = owner.lock()?;
+        let db = owner.db.lock().map_err(|_| INTERNAL)?;
         settings::show_summary(&db)?
     } else {
         false
@@ -1158,11 +1158,23 @@ async fn inspect(
     Ok(Json(data))
 }
 
-async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) -> Reply {
+async fn poll(
+    Tenant(hub): Tenant,
+    axum::extract::State(registry): axum::extract::State<Registry>,
+    h: HeaderMap,
+    Json(mut request): Json<Poll>,
+) -> Reply {
     let name = hub
         .runners
         .get(credential(&h)?)
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    let contract = if !request.busy && request.progress.is_none() {
+        let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
+        let db = owner.db.lock().map_err(|_| INTERNAL)?;
+        settings::contract(&db)?
+    } else {
+        false
+    };
     let job = if request.project || request.quotas {
         let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
         if let Some(result) = request.result.take()
@@ -1190,6 +1202,9 @@ async fn poll(Tenant(hub): Tenant, h: HeaderMap, Json(mut request): Json<Poll>) 
         None
     };
     let Json(mut response) = dispatch(&hub, name, request)?;
+    if contract && response["agent"] == "claude" {
+        response["summary_contract"] = json!(true);
+    }
     if let Some(job) = job {
         response["project"] = json!(job);
     }
@@ -1661,6 +1676,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     db.execute_batch("CREATE TABLE IF NOT EXISTS job_wakes(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,run TEXT,prompt TEXT,settled INTEGER,PRIMARY KEY(thread,name,run));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS session_jobs(thread TEXT REFERENCES sessions(id) ON DELETE CASCADE,name TEXT,body TEXT NOT NULL,PRIMARY KEY(thread,name));")?;
     if path == "funfleet.sqlite" {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS summary_contract(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO summary_contract VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO chat_summary VALUES(1,0);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;

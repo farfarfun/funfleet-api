@@ -75,6 +75,8 @@ impl Agent {
 #[derive(Serialize, Deserialize)]
 struct Task {
     #[serde(default)]
+    summary_contract: bool,
+    #[serde(default)]
     plan: bool,
     peer_token: Option<String>,
     worktree: Option<String>,
