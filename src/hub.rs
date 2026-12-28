@@ -210,12 +210,16 @@ async fn snapshot(
     Query(mut f): Query<Filter>,
 ) -> Reply {
     hub.authorize(&h)?;
-    let show_summary = if f.thread.is_some() {
+    let available = translation::available();
+    let (show_summary, translate_default) = if f.thread.is_some() || available {
         let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
         let db = owner.db.lock().map_err(|_| INTERNAL)?;
-        settings::show_summary(&db)?
+        (
+            settings::show_summary(&db)?,
+            available && translation::default_enabled(&db)?,
+        )
     } else {
-        false
+        (false, false)
     };
     let db = hub.lock()?;
     let limit = f.limit.unwrap_or(40);
@@ -315,7 +319,7 @@ async fn snapshot(
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"translationAvailable":translation::available(),"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
