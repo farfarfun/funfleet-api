@@ -153,7 +153,7 @@ impl Hub {
         let db = self.db.lock().map_err(|_| INTERNAL)?;
         db.execute("UPDATE sessions SET state='interrupted' WHERE (state='running' AND started<unixepoch()-330) OR (state='queued' AND max(created,coalesce(scheduled,0))<unixepoch()-600)",[]).map_err(|_|INTERNAL)?;
         db.execute("UPDATE sessions SET state='interrupted' WHERE state='queued' AND thread!=id AND thread IN
-        (SELECT id FROM sessions WHERE id=thread AND native IS NULL AND state NOT IN ('queued','running'))",[]).map_err(|_|INTERNAL)?;
+        (SELECT id FROM sessions WHERE id=thread AND native IS NULL AND state NOT IN ('queued','running','waiting'))",[]).map_err(|_|INTERNAL)?;
         db.execute("DELETE FROM approvals WHERE task NOT IN(SELECT id FROM sessions WHERE state='running')",[]).map_err(|_|INTERNAL)?;
         Ok(db)
     }
@@ -283,7 +283,7 @@ async fn snapshot(
     let mut sessions = query(&db,
         "WITH latest AS (SELECT thread,max(rowid) AS last,
         max(state IN ('running','queued')) AS active FROM sessions GROUP BY thread)
-        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'titleLockSource',CASE r.title_locked WHEN 1 THEN 'user' WHEN 2 THEN 'name_once' END,'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),
+        SELECT json_object('id',s.id,'thread',r.id,'worktree',r.worktree,'attachedJob',json((SELECT json_set(body,'$.stale',unixepoch()*1000-(body->>'heartbeatAt')>900000) FROM session_jobs WHERE thread=r.id AND body->>'status'='running' ORDER BY body->>'heartbeatAt' DESC LIMIT 1)),'metadata',json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'translateInput',json(CASE r.translate_input WHEN 0 THEN 'false' WHEN 1 THEN 'true' END),'summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),'desktopView',json(iif(EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id),'true','false')),'titleLocked',json(iif(r.title_locked,'true','false')),'titleLockSource',CASE r.title_locked WHEN 1 THEN 'user' WHEN 2 THEN 'name_once' END,'groupLeaderId',r.leader,'forkedFrom',r.branch->>'source','conversationBranch',r.branch->'options'),'members',(SELECT count(*) FROM sessions WHERE leader=r.id),'title',coalesce(r.title,r.manual_summary,nullif(substr(r.prompt,1,100),''),r.workspace),
         'blocker',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'note',n.note,'status',n.status))),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
@@ -315,7 +315,7 @@ async fn snapshot(
     };
     let mut messages = query(&db,
         "SELECT json_object('id',id,'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'translatedPrompt',translated,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
-        FROM sessions WHERE thread=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
+        FROM sessions WHERE thread=?1 AND state NOT IN ('waiting','anchor') AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     if let Some(source) = &f.thread
         && let Some(latest) = messages.first_mut()
@@ -370,6 +370,8 @@ async fn snapshot(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    #[serde(skip)]
+    waiting: bool,
     #[serde(skip)]
     translated: Option<String>,
     #[serde(default, rename = "planMode")]
@@ -592,7 +594,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
             .title
             .as_ref()
             .is_some_and(|s| req.thread.is_some() || s.len() > 512 || s.trim().is_empty())
-        || (req.prompt.trim().is_empty() && req.files.is_empty())
+        || (!req.waiting && req.prompt.trim().is_empty() && req.files.is_empty())
         || (!req.files.is_empty() && req.scheduled.is_some())
         || !attachments::valid_with_limit(&req.files, uploads::max_bytes())
         || req.prompt.len() > 16384
@@ -634,7 +636,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
         WHERE NOT EXISTS(SELECT 1 FROM steering WHERE id=?1) AND EXISTS(SELECT 1 FROM machines,json_each(agents)
         WHERE name=?2 AND (?17=0 OR codex_plan=1) AND (?14 IS NULL OR worktrees=1) AND (?13=0 OR codex_models IS NOT NULL) AND seen>=unixepoch()-15 AND value=?3 AND ?11 IN (SELECT value FROM json_each(workspaces)))
         AND (?5=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND thread=id AND machine=?2
-        AND agent=?3 AND workspace=?11 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running'))))",
+        AND agent=?3 AND workspace=?11 AND archived=0 AND (native IS NOT NULL OR state IN ('queued','running','waiting'))))",
             args,
         )
         .map_err(|_| INTERNAL)?;
@@ -1781,7 +1783,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
     let mut task=db.query_row("UPDATE sessions SET state='running',started=unixepoch(),peer_nonce=?5 WHERE rowid=(
         SELECT s.rowid FROM sessions s JOIN sessions r ON r.id=s.thread
         WHERE s.machine=?1 AND s.state='queued' AND (s.plan=0 OR ?6) AND coalesce(s.scheduled,0)<=unixepoch()
-        AND s.workspace IN (SELECT value FROM json_each(?4)) AND (s.thread=s.id OR r.native IS NOT NULL) AND s.agent IN (SELECT value FROM json_each(?2))
+        AND s.workspace IN (SELECT value FROM json_each(?4)) AND (s.thread=s.id OR r.native IS NOT NULL OR r.state='waiting') AND s.agent IN (SELECT value FROM json_each(?2))
         AND (?10 OR NOT EXISTS(SELECT 1 FROM codex_tiers WHERE thread=s.thread))
         AND (iif(s.agent='claude',?9,?8) OR NOT EXISTS(SELECT 1 FROM opencode_modes WHERE thread=s.thread))
         AND (?7 OR NOT EXISTS(SELECT 1 FROM codex_continuations WHERE thread=s.thread AND native IS NULL))
@@ -2078,6 +2080,10 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     )?;
     let read_scope = db.query_row("SELECT scope FROM read_scope WHERE id=1", [], |r| r.get(0))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_plans(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
+        CREATE TEMP TRIGGER finish_first_turn AFTER UPDATE OF state ON sessions
+        WHEN OLD.state='running' AND NEW.state!='running' AND NEW.thread!=NEW.id BEGIN
+            UPDATE sessions SET state='anchor' WHERE id=NEW.thread AND state='waiting';
+        END;
         CREATE TEMP TRIGGER plan_wakes AFTER INSERT ON sessions
         WHEN (NEW.id GLOB 'job-wake:*' OR NEW.id GLOB 'hapi-receipt:*') AND EXISTS(SELECT 1 FROM codex_plans WHERE thread=NEW.thread)
         BEGIN UPDATE sessions SET plan=1 WHERE id=NEW.id; END;")?;
@@ -2280,6 +2286,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/voice/transcription",post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26*1024*1024)))
         .route("/api/usage/quotas",get(quotas::all))
         .route("/api/machines",get(machine::list))
+        .route("/api/machines/{id}/spawn",post(machine::spawn))
         .route("/api/machines/{id}/paths/exists",post(machine_paths))
         .route("/api/machines/{id}/list-directory",post(machine_directory))
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))

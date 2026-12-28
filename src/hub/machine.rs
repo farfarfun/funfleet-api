@@ -153,3 +153,102 @@ pub(super) async fn codex_models(
         )),
     }
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Spawn {
+    directory: String,
+    agent: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    model_reasoning_effort: Option<String>,
+    #[serde(default)]
+    yolo: bool,
+    permission_mode: Option<String>,
+    session_type: Option<String>,
+    worktree_name: Option<String>,
+    service_tier: Option<String>,
+    collaboration_mode: Option<String>,
+    starting_mode: Option<String>,
+    parent_session_id: Option<String>,
+}
+
+pub(super) async fn spawn(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(machine): Path<String>,
+    Json(input): Json<Spawn>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let bad = StatusCode::BAD_REQUEST;
+    let agent: Agent = match input.agent.as_deref().unwrap_or("claude") {
+        "agy" => Agent::Antigravity,
+        value => serde_json::from_value(json!(value)).map_err(|_| bad)?,
+    };
+    if input.yolo
+        || input.directory.trim().is_empty()
+        || input
+            .starting_mode
+            .as_deref()
+            .is_some_and(|s| s != "remote")
+        || input
+            .permission_mode
+            .as_deref()
+            .is_some_and(|s| s != "default")
+        || input.model_reasoning_effort.is_some()
+            && (agent != Agent::Codex || input.effort.is_some())
+        || input
+            .service_tier
+            .as_deref()
+            .is_some_and(|s| agent != Agent::Codex || !matches!(s, "fast" | "standard"))
+        || input
+            .collaboration_mode
+            .as_deref()
+            .is_some_and(|s| agent != Agent::Codex || !matches!(s, "plan" | "default"))
+        || input.parent_session_id.as_deref() == Some("")
+    {
+        return Err(bad);
+    }
+    let worktree = match input.session_type.as_deref().unwrap_or("simple") {
+        "simple" if input.worktree_name.is_none() => None,
+        "worktree" => Some(input.worktree_name.unwrap_or_else(|| "session".into())),
+        _ => return Err(bad),
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let plan = input.collaboration_mode.as_deref() == Some("plan");
+    let mut request: Create = serde_json::from_value(json!({
+        "machine":machine,"agent":agent,"id":id,"workspace":input.directory,"prompt":"",
+        "worktreeName":worktree,"planMode":plan,"fast":input.service_tier.as_deref()==Some("fast"),
+        "model":input.model,"effort":input.model_reasoning_effort.or(input.effort)
+    }))
+    .map_err(|_| bad)?;
+    request.waiting = true;
+    let mut guard = hub.lock()?;
+    let tx = guard.transaction().map_err(|_| INTERNAL)?;
+    if input.service_tier.is_some()
+        && !tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND codex_tiers)",
+                [&machine],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| INTERNAL)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    // Validate against the same live machine and options as a normal task.
+    // The empty root never enters the dispatch queue outside this transaction.
+    let _ = enqueue(&hub, &tx, request)?;
+    tx.execute("UPDATE sessions SET state='waiting',leader=(SELECT coalesce(leader,id) FROM sessions WHERE id=?2 AND thread=id AND archived=0 AND id!=?1) WHERE id=?1",params![id,input.parent_session_id]).map_err(|_|INTERNAL)?;
+    tx.execute("INSERT INTO session_config SELECT id,model,effort FROM sessions WHERE id=?1 AND (model IS NOT NULL OR effort IS NOT NULL)",[&id]).map_err(|_|INTERNAL)?;
+    if plan {
+        tx.execute("INSERT INTO codex_plans VALUES(?1)", [&id])
+            .map_err(|_| INTERNAL)?;
+    }
+    if let Some(tier) = input.service_tier {
+        tx.execute("INSERT INTO codex_tiers VALUES(?1,?2)", params![id, tier])
+            .map_err(|_| INTERNAL)?;
+    }
+    tx.commit().map_err(|_| INTERNAL)?;
+    Ok(Json(json!({"type":"success","sessionId":id})))
+}

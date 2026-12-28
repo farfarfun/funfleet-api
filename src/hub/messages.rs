@@ -475,7 +475,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         CREATE TEMP VIEW timeline AS
         SELECT s.thread,s.rowid*128 seq,coalesce(s.started*1000,k.received,s.created*1000) stamp,s.id task,0 reply,s.state,s.id mid,NULL tool
         FROM sessions s LEFT JOIN message_keys k ON k.delivery=s.id AND k.thread=s.thread
-        WHERE state!='cancelled' OR started IS NOT NULL
+        WHERE state NOT IN ('cancelled','waiting','anchor') OR started IS NOT NULL
         UNION ALL SELECT thread,rowid*128+127,coalesce(ended,started,created)*1000,id,1,state,'reply:'||id,NULL FROM sessions WHERE output!=''
         UNION ALL SELECT s.thread,s.rowid*128+1+2*j.key+result,coalesce(s.started,s.created)*1000,s.id,2+result,s.state,
           iif(result,'result:','tool:')||s.id||':'||j.key,j.value
@@ -734,7 +734,7 @@ fn summaries(
         FROM (SELECT *,row_number() OVER(PARTITION BY thread ORDER BY since,key) n FROM requests) GROUP BY thread)
       SELECT json_patch(json_object('id',r.id,'active',json(iif(t.active,'true','false')),'thinking',json(iif(t.thinking,'true','false')),
         'createdAt',r.created*1000,'lastUserMessageAt',t.last_input,'updatedAt',t.updated,'activeAt',t.updated,
-        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),'path',r.workspace,
+        'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'name',coalesce(r.title,r.manual_summary,nullif(substr(r.prompt,1,100),''),r.workspace),'path',r.workspace,
           'machineId',r.machine,'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false'))),
           json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),
             'titleLockSource',CASE r.title_locked WHEN 1 THEN 'user' WHEN 2 THEN 'name_once' END,
@@ -908,7 +908,7 @@ pub(super) async fn inventory(Tenant(hub): Tenant, h: HeaderMap, Json(body): Jso
     .clamp(1., 500.) as i64;
     let db = hub.lock()?;
     let mut ranked = HashMap::new();
-    let mut stmt=db.prepare("SELECT r.id,coalesce(r.title,r.manual_summary,substr(r.prompt,1,100)),r.workspace,coalesce(r.native,''),
+    let mut stmt=db.prepare("SELECT r.id,coalesce(r.title,r.manual_summary,nullif(substr(r.prompt,1,100),''),r.workspace),r.workspace,coalesce(r.native,''),
       coalesce(r.manual_summary,'') || ' ' || coalesce((SELECT body->>'summary' FROM work_events WHERE body->>'relatedSessionId'=r.id AND body->>'provenance'='AGENT_NOTIFY_SUMMARY' ORDER BY body->>'ts' DESC,rowid DESC LIMIT 1),'')
       FROM sessions r WHERE r.thread=r.id AND r.archived=0").map_err(|_|INTERNAL)?;
     let rows = stmt
@@ -965,7 +965,7 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
         'active',json(iif(stats.active,'true','false')),'thinking',json(iif(stats.thinking,'true','false')),
         'thinkingAt',stats.updated,'pinned',json(iif(r.pinned=1,'true','false')),'globalPinned',json(iif(r.pinned=2,'true','false')),
         'metadata',json_patch(json_object('externalRefs',json(coalesce((SELECT body FROM external_refs WHERE thread=r.id),'[]')),'path',r.workspace,'host',r.machine,'machineId',r.machine,
-          'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false')),'name',coalesce(r.title,r.manual_summary,substr(r.prompt,1,100))),
+          'flavor',r.agent,'titleLocked',json(iif(r.title_locked,'true','false')),'name',coalesce(r.title,r.manual_summary,nullif(substr(r.prompt,1,100),''),r.workspace)),
           json_object('summary',json(iif(r.manual_summary IS NULL,NULL,json_object('text',r.manual_summary,'updatedAt',coalesce(r.summary_updated,0)))),
             'titleLockSource',CASE r.title_locked WHEN 1 THEN 'user' WHEN 2 THEN 'name_once' END,
             'forkedFrom',r.branch->>'source',
