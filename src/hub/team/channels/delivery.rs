@@ -174,10 +174,11 @@ fn render(room: &str, message: &Value) -> String {
             .collect()
     }
     let author = clean(message["author_name"].as_str().unwrap_or_default());
-    let kind = if message["author_kind"] == "agent" {
-        "AI"
-    } else {
-        "真人"
+    let kind = match message["author_kind"].as_str() {
+        Some("agent") => "AI",
+        Some("user") => "真人",
+        Some("system") if message["kind"] == "summary" => "已审阅摘要",
+        _ => "系统",
     };
     let topic = clean(message["topic"].as_str().unwrap_or_default());
     let heading = if topic.is_empty() {

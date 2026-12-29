@@ -54,7 +54,7 @@ struct Fact {
 fn metadata(db: &Connection, a: &Actor, key: &str) -> Res<Fact> {
     db.query_row(
         "SELECT agent,author,scope,target,kind,status,source,source_version,room,seq,version
-        FROM team_memories WHERE id=?1 AND space=?2 AND status!='forgotten'
+        FROM team_memories WHERE id=?1 AND space=?2 AND status IN ('pending','active','rejected')
         AND (expires IS NULL OR expires>unixepoch())",
         params![key, a.space],
         |row| {
@@ -406,7 +406,7 @@ fn visible(db: &Connection, a: &Actor, filter: &Filter) -> Res<Vec<Value>> {
         return Err(BAD);
     }
     let mut stmt=db.prepare("SELECT id FROM team_memories WHERE space=?1 AND (?2 IS NULL OR agent=?2)
-        AND (?3 IS NULL OR scope=?3) AND status!='forgotten' AND (expires IS NULL OR expires>unixepoch())
+        AND (?3 IS NULL OR scope=?3) AND status IN ('pending','active','rejected') AND (expires IS NULL OR expires>unixepoch())
         ORDER BY updated DESC,rowid DESC").map_err(sql)?;
     let ids = stmt
         .query_map(params![a.space, filter.agent_id, filter.scope], |row| {

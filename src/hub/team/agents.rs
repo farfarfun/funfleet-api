@@ -25,6 +25,15 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         [],|row|row.get(0)
     )?;
     db.execute_batch(include_str!("agents/schema.sql"))?;
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_assets') WHERE name='scope_since')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "ALTER TABLE team_assets ADD COLUMN scope_since INTEGER NOT NULL DEFAULT 1",
+        )?;
+    }
     if upgrade {
         sources::backfill(db)?;
     }
@@ -114,7 +123,7 @@ fn published(
             "SELECT s.owner,s.scope,s.project,s.builtin,v.version,v.body FROM team_assets s
         JOIN team_asset_versions v ON v.asset=s.id AND v.version=coalesce(?4,s.published)
         WHERE s.id=?1 AND (s.space=?2 OR s.builtin) AND s.kind=?3 AND s.enabled AND NOT s.archived
-        AND v.reviewed_by IS NOT NULL",
+        AND v.version>=s.scope_since AND v.reviewed_by IS NOT NULL",
             params![key, a.space, kind, version],
             |row| {
                 Ok((

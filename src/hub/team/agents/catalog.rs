@@ -149,7 +149,7 @@ fn read_version(db: &Connection, key: &str, version: i64) -> Res<(Value, bool)> 
     let (raw, reviewed): (String, bool) = db
         .query_row(
             "SELECT body,reviewed_by IS NOT NULL FROM team_asset_versions
-        WHERE asset=?1 AND version=?2",
+        WHERE asset=?1 AND version=?2 AND version>=(SELECT scope_since FROM team_assets WHERE id=?1)",
             params![key, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -503,14 +503,27 @@ async fn update(
     team.tx(&a, |db| {
         let asset = Asset::get(db, &a, &key, kind)?;
         asset.check(&a, version, false)?;
-        if scope.as_ref().is_some_and(|s| s != &asset.scope)
-            || project
-                .as_ref()
-                .is_some_and(|s| Some(s) != asset.project.as_ref())
-        {
-            return Err(DENIED);
-        }
         validate_scope(db, &a, &asset.scope, asset.project.as_deref())?;
+        let next_scope = scope.as_deref().unwrap_or(&asset.scope);
+        let next_project = if next_scope == "project" {
+            project.as_deref().or(asset.project.as_deref())
+        } else {
+            project.as_deref()
+        };
+        let moved = next_scope != asset.scope || next_project != asset.project.as_deref();
+        if moved {
+            if kind.0 != "agent" || scope.is_none() || (asset.scope == "project" && !asset.reviewer) {
+                return Err(DENIED);
+            }
+            validate_scope(db, &a, next_scope, next_project)?;
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM im_members WHERE kind='agent' AND member=?1 AND active)",
+                [&key],
+                |row| row.get::<_, bool>(0),
+            ).map_err(sql)? {
+                return Err(STALE);
+            }
+        }
         let (mut body, _) = read_version(db, &key, version)?;
         if kind.0 == "skill"
             && body["source"] == "git"
@@ -527,14 +540,20 @@ async fn update(
         body.as_object_mut()
             .ok_or(INTERNAL)?
             .extend(p.as_object().ok_or(BAD)?.clone());
-        validate(
-            db,
-            &a,
-            kind,
-            &asset.scope,
-            asset.project.as_deref(),
-            &mut body,
-        )?;
+        validate(db, &a, kind, next_scope, next_project, &mut body)?;
+        if moved {
+            // Keep the identity, never publish earlier versions or memories to a new audience.
+            db.execute(
+                "UPDATE team_assets SET scope=?2,project=?3,scope_since=head+1 WHERE id=?1",
+                params![key,next_scope,next_project],
+            ).map_err(sql)?;
+            db.execute(
+                "UPDATE team_memories SET status='scope_closed',version=version+1,updated=unixepoch()
+                 WHERE agent=?1 AND status IN ('active','pending','rejected')",
+                [&key],
+            ).map_err(sql)?;
+            audit(db, &a, "asset.scope", &key)?;
+        }
         store(db, &a, kind, &key, version + 1, &body, kind.0 != "skill")?;
         item(db, &a, &key, kind).map(Json)
     })
@@ -694,6 +713,7 @@ async fn versions(
     team.read(&a,|db|{
         let asset=Asset::get(db,&a,&key,kind)?;
         let mut stmt=db.prepare("SELECT version FROM team_asset_versions WHERE asset=?1
+            AND version>=(SELECT scope_since FROM team_assets WHERE id=?1)
             AND (reviewed_by IS NOT NULL OR ?2) ORDER BY version DESC LIMIT 50").map_err(sql)?;
         let rows=stmt.query_map(params![key,asset.owner==a.user || asset.reviewer],|row|row.get::<_,i64>(0)).map_err(sql)?;
         let mut items=Vec::new();
