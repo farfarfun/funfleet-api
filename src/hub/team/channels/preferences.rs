@@ -152,58 +152,70 @@ pub(super) async fn preview(
     })
 }
 
+fn take_preview(db: &Connection, a: &Actor, key: &str) -> Res<(Choice, Review)> {
+    let (choice, stamp, generation, previous): (Choice, String, i64, Option<String>) = db
+        .query_row(
+            "DELETE FROM channel_previews WHERE id=?1 AND session=?2 AND expires>unixepoch()
+                RETURNING connection,room,mode,thread,policy,generation,previous",
+            params![key, a.session],
+            |r| {
+                Ok((
+                    Choice {
+                        connection_id: r.get(0)?,
+                        room_id: r.get(1)?,
+                        mode: r.get(2)?,
+                        thread: r.get(3)?,
+                    },
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(STALE)?;
+    let link = Link::owned(db, a, &choice.connection_id)?;
+    let r = review(db, a, &link, &choice)?;
+    if (r.stamp.as_str(), r.generation, &r.previous) != (stamp.as_str(), generation, &previous) {
+        return Err(CONFLICT);
+    }
+    Ok((choice, r))
+}
+
+fn subscribe(db: &Connection, a: &Actor, choice: &Choice, r: &Review) -> Res<Option<String>> {
+    if let Some(old) = &r.previous {
+        delivery::remove_route(db, old)?;
+    }
+    let route = (choice.mode != "off").then(id);
+    if let Some(key) = &route {
+        db.execute(
+            "INSERT INTO channel_routes(id,connection,room,generation,mode,thread)
+                VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                key,
+                choice.connection_id,
+                choice.room_id,
+                r.generation,
+                choice.mode,
+                choice.thread
+            ],
+        )
+        .map_err(sql)?;
+    }
+    audit(db, a, "channel.subscribe", &choice.room_id)?;
+    Ok(route)
+}
+
 pub(super) async fn confirm(
     State(team): State<Arc<Team>>,
     a: Actor,
     Json(input): Json<Id>,
 ) -> Reply {
     team.tx(&a, |db| {
-        let (choice, stamp, generation, previous): (Choice, String, i64, Option<String>) = db
-            .query_row(
-                "DELETE FROM channel_previews WHERE id=?1 AND session=?2 AND expires>unixepoch()
-                RETURNING connection,room,mode,thread,policy,generation,previous",
-                params![input.id, a.session],
-                |r| {
-                    Ok((
-                        Choice {
-                            connection_id: r.get(0)?,
-                            room_id: r.get(1)?,
-                            mode: r.get(2)?,
-                            thread: r.get(3)?,
-                        },
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql)?
-            .ok_or(STALE)?;
-        let link = Link::owned(db, &a, &choice.connection_id)?;
-        let r = review(db, &a, &link, &choice)?;
-        if (r.stamp, r.generation, &r.previous) != (stamp, generation, &previous) {
-            return Err(CONFLICT);
-        }
-        if let Some(old) = previous {
-            delivery::remove_route(db, &old)?;
-        }
-        if choice.mode != "off" {
-            db.execute(
-                "INSERT INTO channel_routes(id,connection,room,generation,mode,thread)
-                VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    id(),
-                    link.id,
-                    choice.room_id,
-                    r.generation,
-                    choice.mode,
-                    choice.thread
-                ],
-            )
-            .map_err(sql)?;
-        }
-        audit(db, &a, "channel.subscribe", &choice.room_id)
+        let (choice, r) = take_preview(db, &a, &input.id)?;
+        subscribe(db, &a, &choice, &r)?;
+        Ok(())
     })?;
     Ok(Json(json!({"ok":true})))
 }
@@ -211,6 +223,7 @@ pub(super) async fn confirm(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Consent {
+    preview_id: String,
     connection_id: String,
     room_id: String,
     template: String,
@@ -233,18 +246,26 @@ pub(super) async fn consent(
         {
             return Err(DENIED);
         }
-        let access=im::access(db,&a,&input.room_id)?;
-        let route=db.query_row(
-            "SELECT id FROM channel_routes WHERE connection=?1 AND room=?2 AND generation=?3 AND mode='notice'",
-            params![link.id,input.room_id,access.generation],|r|r.get::<_,String>(0)
-        ).optional().map_err(sql)?;
+        // Consume exactly the preview displayed before the native prompt.
+        // A delayed response cannot revive or revoke another route's grant.
+        let (choice, r) = take_preview(db, &a, &input.preview_id)?;
+        if choice.connection_id != link.id
+            || choice.room_id != input.room_id
+            || choice.mode != "notice"
+        {
+            return Err(CONFLICT);
+        }
         if input.accepted {
-            let route=route.ok_or(CONFLICT)?;
-            db.execute("INSERT INTO channel_consents(route,after_row,template) VALUES(?1,(SELECT coalesce(max(rowid),0) FROM channel_deliveries),?2)
-                ON CONFLICT(route) DO UPDATE SET after_row=excluded.after_row,template=excluded.template,claim=NULL",
-                params![route,cfg.template]).map_err(sql)?;
-        } else if let Some(route)=route {
-            db.execute("DELETE FROM channel_consents WHERE route=?1",[route]).map_err(sql)?;
+            let route = subscribe(db, &a, &choice, &r)?.ok_or(INTERNAL)?;
+            db.execute(
+                "INSERT INTO channel_consents(route,after_row,template)
+                 VALUES(?1,(SELECT coalesce(max(rowid),0) FROM channel_deliveries),?2)",
+                params![route, cfg.template],
+            )
+            .map_err(sql)?;
+        } else if let Some(route) = r.previous {
+            db.execute("DELETE FROM channel_consents WHERE route=?1", [route])
+                .map_err(sql)?;
         }
         audit(db, &a, "channel.consent", &input.room_id)
     })?;

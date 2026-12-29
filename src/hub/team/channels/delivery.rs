@@ -56,6 +56,19 @@ pub(super) fn cancel(db: &Connection, cid: &str, reason: &str) -> Res<()> {
     )
     .map_err(sql)?;
     if reason == "reauthenticated" {
+        // Keep opt-ins but retire their identifiers. An old unknown receipt
+        // stays reviewable without blocking the new device or authorizing a
+        // retry. A late HTTP response cannot restore the old reply mapping.
+        db.execute(
+            "DELETE FROM channel_external_messages WHERE connection=?1",
+            [cid],
+        )
+        .map_err(sql)?;
+        db.execute(
+            "UPDATE channel_routes SET id=lower(hex(randomblob(16))) WHERE connection=?1",
+            [cid],
+        )
+        .map_err(sql)?;
         // Re-opening the Mini App renews the device before the user selects
         // a group. Retain this identity's short-lived drafts, never an approval.
         db.execute("UPDATE channel_drafts SET preview=NULL,session=NULL,room=NULL,version=NULL WHERE connection=?1", [cid]).map_err(sql)?;
