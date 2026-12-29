@@ -320,7 +320,7 @@ async fn snapshot(
         vec![]
     };
     let mut messages = query(&db,
-        "SELECT json_object('id',id,'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'translatedPrompt',translated,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
+        "SELECT json_object('id',id,'displayLinks',json(coalesce((SELECT body FROM display_links WHERE task=sessions.id),'[]')),'localId',iif(id GLOB 'hapi-receipt:*',id,(SELECT local FROM message_keys WHERE delivery=sessions.id)),'sentFrom',iif(id GLOB 'job-wake:*' OR id GLOB 'hapi-receipt:*','hapi-system',NULL),'seq',rowid,'contentRevision',revision,'files',(SELECT json_group_array(json_extract(value,'$.name')) FROM json_each(files)),'priority',priority,'planMode',json(iif(plan,'true','false')),'fast',fast,'model',model,'effort',effort,'unread',revision>(SELECT read_rev FROM sessions WHERE id=?1),'prompt',prompt,'translatedPrompt',translated,'output',output,'steerable',steerable,'denyToolRequests',json(iif(deny_tools,'true','false')),'steering',(SELECT json_group_array(json_object('id',s.id,'text',s.body,'state',s.state)) FROM steering s WHERE s.task=sessions.id),'tools',json(tools),'usage',json(usage),'elapsedSeconds',ended-started,'state',state,'created',created,'scheduled',scheduled)
         FROM sessions WHERE thread=?1 AND state NOT IN ('waiting','anchor') AND rowid<?2 ORDER BY rowid DESC LIMIT 40",
         params![f.thread,f.before.unwrap_or(i64::MAX)])?;
     if let Some(source) = &f.thread
@@ -2480,7 +2480,8 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         BEGIN UPDATE sessions SET (model,effort)=(SELECT model,effort FROM session_config WHERE thread=NEW.thread) WHERE id=NEW.id; END;")?;
     // Keep the original table name for existing databases. Both permission modes are per thread.
     db.execute_batch("CREATE TABLE IF NOT EXISTS opencode_modes(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL);")?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS external_refs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS display_links(task TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS external_refs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);")?;
     sync::init(&db)?;
     Ok(Arc::new(Hub {
         read_scope,

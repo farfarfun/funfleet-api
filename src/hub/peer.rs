@@ -217,6 +217,36 @@ pub(super) async fn tool(
             result["deliveryMode"] = json!("queue");
             result
         }
+        Some("display_links") => {
+            let item = display_link(args)?;
+            let tx = db.transaction().map_err(|_| INTERNAL)?;
+            let data: Option<String> = tx
+                .query_row("SELECT body FROM display_links WHERE task=?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|_| INTERNAL)?;
+            let mut links: Vec<Value> =
+                serde_json::from_str(data.as_deref().unwrap_or("[]")).map_err(|_| INTERNAL)?;
+            links.retain(|v| v["href"] != item["href"]);
+            if links.len() >= 8 {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            links.push(item);
+            tx.execute(
+                "INSERT OR REPLACE INTO display_links VALUES(?1,?2)",
+                params![id, json!(links).to_string()],
+            )
+            .map_err(|_| INTERNAL)?;
+            tx.execute(
+                "INSERT INTO broadcast(kind,target) VALUES('messages-invalidated',?1)",
+                [&caller],
+            )
+            .map_err(|_| INTERNAL)?;
+            tx.commit().map_err(|_| INTERNAL)?;
+            hub.notify();
+            json!({"sessionId":caller})
+        }
         Some("link_pr") => return refs::link(hub, &db, &caller, args),
         Some("session_job") => return jobs::tool(hub, &mut db, &caller, args),
         Some("change_title") => {
@@ -242,4 +272,37 @@ pub(super) async fn tool(
         _ => return Err(StatusCode::FORBIDDEN),
     };
     Ok(Json(result))
+}
+
+fn display_link(args: &Value) -> Result<Value, StatusCode> {
+    let bad = StatusCode::BAD_REQUEST;
+    if args
+        .as_object()
+        .is_none_or(|o| o.keys().any(|k| !matches!(k.as_str(), "href" | "title")))
+    {
+        return Err(bad);
+    }
+    let href = args["href"].as_str().ok_or(bad)?.trim();
+    let url = reqwest::Url::parse(href).map_err(|_| bad)?;
+    if href.len() > 2048
+        || url.as_str().len() > 2048
+        || !matches!(url.scheme(), "http" | "https")
+        || !href
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(url.scheme()))
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || href.chars().any(char::is_control)
+    {
+        return Err(bad);
+    }
+    let title = match &args["title"] {
+        Value::Null => None,
+        Value::String(s) if s.len() <= 256 && !s.chars().any(char::is_control) => {
+            Some(s.trim()).filter(|s| !s.is_empty())
+        }
+        _ => return Err(bad),
+    };
+    Ok(json!({"href":url.as_str(),"title":title}))
 }

@@ -252,6 +252,12 @@ impl Console {
         Ok(id.to_owned())
     }
 
+    pub async fn display_link(&self, href: &str, title: Option<&str>) -> Result<(), Error> {
+        self.peer_call("display_links", json!({"href":href,"title":title}))
+            .await?;
+        Ok(())
+    }
+
     pub async fn link_pr(&self, input: &str) -> Result<String, Error> {
         let response = self.peer_call("link_pr", json!({"input":input})).await?;
         Ok(response["sessionId"]
