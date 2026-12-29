@@ -1192,6 +1192,7 @@ impl Console {
             let mut frame = json!({"share":share,"text":text});
             if interactive {
                 frame["interactive"] = json!(true);
+                request = request.header("x-funfleet-wait-input", "1");
             }
             if let Some(runs) = runs {
                 frame["runs"] = json!(runs);
@@ -1296,6 +1297,7 @@ impl Console {
                         {
                             return Err("terminal input failed".into());
                         }
+                        tick.reset_immediately();
                     }
                 }
             }

@@ -98,9 +98,33 @@ pub(super) async fn publish(
     Path(key): Path<ScreenKey>,
     Json(frame): Json<Frame>,
 ) -> Reply {
+    let wait = frame.interactive
+        && frame.text.is_some()
+        && h.get("x-funfleet-wait-input").is_some_and(|v| v == "1");
+    if !wait {
+        return publish_frame(&hub, h, key, frame, None);
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let mut reply = publish_frame(&hub, h, key, frame, Some(sender))?;
+    if reply.0.get("input").is_none()
+        && let Ok(Ok(input)) =
+            tokio::time::timeout(std::time::Duration::from_millis(900), receiver).await
+    {
+        reply.0["input"] = json!(input);
+    }
+    Ok(reply)
+}
+
+fn publish_frame(
+    hub: &Hub,
+    h: HeaderMap,
+    key: ScreenKey,
+    frame: Frame,
+    waiter: Option<tokio::sync::oneshot::Sender<screen::Input>>,
+) -> Reply {
     hub.authorize(&h)?;
     let thread = key.thread()?;
-    let runner = machine(&hub, &h)?;
+    let runner = machine(hub, &h)?;
     if uuid::Uuid::parse_str(&frame.share).is_err()
         || frame.runs.as_ref().is_some_and(|runs| {
             runs.len() > 1024
@@ -165,6 +189,7 @@ pub(super) async fn publish(
             Screen {
                 challenge,
                 pending: None,
+                waiter,
                 share: frame.share,
                 runs: frame.runs,
                 text,
@@ -181,6 +206,7 @@ pub(super) async fn publish(
 pub(super) struct Screen {
     challenge: Option<String>,
     pending: Option<screen::Input>,
+    waiter: Option<tokio::sync::oneshot::Sender<screen::Input>>,
     share: String,
     text: String,
     runs: Option<Vec<screen::Run>>,
@@ -272,6 +298,14 @@ pub(super) async fn input(
     if frame.challenge.as_ref() != Some(&req.challenge) || frame.pending.is_some() {
         return Err(StatusCode::CONFLICT);
     }
-    frame.pending = Some(req.input);
+    // Deliver under the same locks as the lease and challenge checks.
+    if let Some(sender) = frame.waiter.take() {
+        match sender.send(req.input) {
+            Ok(()) => frame.challenge = Some(uuid::Uuid::new_v4().to_string()),
+            Err(input) => frame.pending = Some(input),
+        }
+    } else {
+        frame.pending = Some(req.input);
+    }
     Ok(Json(json!({"queued":true})))
 }
