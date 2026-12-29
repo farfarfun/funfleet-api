@@ -89,6 +89,8 @@ struct Task {
     opencode_mode: Option<String>,
     claude_mode: Option<ClaudeMode>,
     #[serde(default)]
+    copilot_plan: bool,
+    #[serde(default)]
     standard_tier: bool,
     #[serde(default)]
     codex_fork: bool,
@@ -151,6 +153,8 @@ struct Poll {
     opencode_modes: bool,
     #[serde(default)]
     claude_modes: bool,
+    #[serde(default)]
+    copilot_modes: bool,
     #[serde(default)]
     codex_tiers: bool,
     #[serde(default)]

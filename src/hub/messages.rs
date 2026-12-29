@@ -749,7 +749,8 @@ fn summaries(
         'attachedJob',json((SELECT body FROM session_jobs WHERE thread=r.id ORDER BY (body->>'status'='running') DESC,rowid DESC LIMIT 1)),
         'futureScheduledMessageCount',t.future,'nextScheduledAt',t.next),json_object('serviceTier',(SELECT tier FROM codex_tiers WHERE thread=r.id),'notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
         'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
-        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
+        'copilotAgentMode',(SELECT mode FROM opencode_modes WHERE thread=r.id AND r.agent='copilot'),
+        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id AND r.agent!='copilot'),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
       FROM stats t JOIN sessions r ON r.id=t.thread AND r.thread=r.id LEFT JOIN pending p ON p.thread=r.id LEFT JOIN session_notify n ON n.thread=r.id LEFT JOIN scope ON scope.id=r.id
       WHERE r.archived=0 AND t.active>=?2
       ORDER BY scope.score DESC,iif(?3,0,r.pinned) DESC,iif(?3,t.updated,t.last_input) DESC,r.created DESC,r.id LIMIT ?4",
@@ -974,7 +975,8 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
         'model',iif(c.thread IS NULL,s.model,c.model),'modelReasoningEffort',iif(r.agent IN ('codex','opencode','dsh'),iif(c.thread IS NULL,s.effort,c.effort),NULL),
         'effort',iif(r.agent IN ('claude','pi','kimi','copilot','grok','antigravity'),iif(c.thread IS NULL,s.effort,c.effort),NULL)),json_object('serviceTier',(SELECT tier FROM codex_tiers WHERE thread=r.id),'notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
         'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
-        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
+        'copilotAgentMode',(SELECT mode FROM opencode_modes WHERE thread=r.id AND r.agent='copilot'),
+        'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id AND r.agent!='copilot'),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last LEFT JOIN session_config c ON c.thread=r.id LEFT JOIN session_notify n ON n.thread=r.id
       WHERE r.id=?1 AND r.thread=r.id AND r.archived=0", params![thread,namespace])?
         .pop().ok_or(StatusCode::NOT_FOUND)

@@ -234,12 +234,7 @@ pub(super) async fn set_mode(
     hub.authorize(&h)?;
     let mut guard = hub.lock()?;
     let db = guard.transaction().map_err(|_| INTERNAL)?;
-    apply_mode(
-        &db,
-        &id,
-        route.as_str().ends_with("/collaboration-mode"),
-        &input.mode,
-    )?;
+    apply_mode(&db, &id, route.as_str(), &input.mode)?;
     db.commit().map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"ok":true})))
@@ -248,21 +243,23 @@ pub(super) async fn set_mode(
 pub(super) fn apply_mode(
     db: &Connection,
     id: &str,
-    codex: bool,
+    route: &str,
     mode: &str,
 ) -> Result<(), StatusCode> {
     let (agent,busy):(String,bool)=db.query_row("SELECT agent,EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='running') FROM sessions WHERE id=?1 AND id=thread AND archived=0",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
-    if !matches!(
-        (codex, agent.as_str()),
-        (true, "codex") | (false, "opencode" | "claude")
-    ) || !matches!(mode, "plan" | "default")
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let codex = route.ends_with("/collaboration-mode");
+    let mode = match (route.rsplit('/').next(), agent.as_str(), mode) {
+        (Some("copilot-agent-mode"), "copilot", "fleet" | "interactive") => "interactive",
+        (Some("copilot-agent-mode"), "copilot", "plan") => "plan",
+        (Some("collaboration-mode"), "codex", "plan" | "default")
+        | (Some("permission-mode"), "opencode" | "claude", "plan" | "default") => mode,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     control::check(db, id, None)?;
     if busy || !db.query_row("SELECT EXISTS(SELECT 1 FROM machines m JOIN sessions s ON s.machine=m.name WHERE s.id=?1 AND m.seen>=unixepoch()-15
         AND CASE WHEN ?2 THEN m.codex_plan AND s.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?1)
           AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='queued')
+        WHEN s.agent='copilot' THEN m.copilot_modes AND s.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='queued')
         WHEN s.agent='claude' THEN m.claude_modes AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state='queued')
         ELSE m.opencode_modes END)",params![id,codex],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
         return Err(StatusCode::CONFLICT);

@@ -259,6 +259,9 @@ async fn execute(
             cmd.arg("--model").arg(model);
         }
         cmd.args(args);
+        if task.agent == Agent::Copilot && task.copilot_plan {
+            cmd.args(["--mode", "plan"]);
+        }
         return acp::execute(cmd, root, task, progress, approval).await;
     }
     if task.summary_contract && matches!(task.agent, Agent::Claude | Agent::Pi) {
@@ -511,6 +514,7 @@ async fn run_slot(
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         opencode_modes: agents.contains(&Agent::Opencode),
         claude_modes: agents.contains(&Agent::Claude),
+        copilot_modes: agents.contains(&Agent::Copilot),
         codex_fork: catalog.is_some(),
         pinned_fork: catalog.is_some(),
         codex_plan: catalog.is_some(),
