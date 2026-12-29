@@ -61,7 +61,7 @@ impl Scope {
         if !project::writable_path(&self.path)
             || self.prompt.trim().is_empty()
             || self.prompt.len() > 16384
-            || self.model.as_deref().is_some_and(|m| !valid_model(m))
+            || self.model.as_deref().is_none_or(|m| !valid_model(m))
         {
             return Err(StatusCode::BAD_REQUEST);
         }
