@@ -48,7 +48,7 @@ pub(super) async fn begin(State(team): State<Arc<Team>>, Json(input): Json<Start
     limit(&team, "pair_start", &cfg.app, 60, 60)?;
     team.system(|db| available(db, &cfg))?;
     let (subject, replay) = platform::exchange(&team, &cfg, &input.code).await?;
-    // 64 random bits for manual entry. The independent secret stays in memory
+    // Short code for manual entry. The independent secret stays in memory
     // on the original device and is never placed in a link or QR code.
     let code = uuid::Uuid::new_v4().simple().to_string()[..16].to_uppercase();
     let proof = secret();
@@ -195,7 +195,7 @@ pub(super) async fn finish(State(team): State<Arc<Team>>, Json(input): Json<Fini
         db.execute(
             "INSERT INTO channel_connections(id,app,scope,space,user,subject,account,session)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(id) DO UPDATE SET session=excluded.session,quota=0",
+             ON CONFLICT(id) DO UPDATE SET session=excluded.session",
             params![
                 connection,
                 cfg.app,
@@ -255,7 +255,7 @@ pub(super) fn disconnect(db: &Connection, link: &Link) -> Res<()> {
     )
     .map_err(sql)?;
     db.execute(
-        "UPDATE channel_connections SET active=0,quota=0,subject='',account='' WHERE id=?1",
+        "UPDATE channel_connections SET active=0,subject='',account='' WHERE id=?1",
         [&link.id],
     )
     .map_err(sql)?;

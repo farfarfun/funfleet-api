@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS external_identities(
 CREATE TABLE IF NOT EXISTS channel_connections(
     id TEXT PRIMARY KEY,app TEXT NOT NULL,scope TEXT NOT NULL,space TEXT NOT NULL,
     user TEXT NOT NULL,subject TEXT NOT NULL,account TEXT NOT NULL,session TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1,quota INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
     created INTEGER NOT NULL DEFAULT(unixepoch())
 );
 CREATE UNIQUE INDEX IF NOT EXISTS channel_one_link ON channel_connections(scope,subject) WHERE active=1;
@@ -41,6 +41,12 @@ CREATE TABLE IF NOT EXISTS channel_routes(
     UNIQUE(connection,room),UNIQUE(connection,thread)
 );
 CREATE INDEX IF NOT EXISTS channel_room ON channel_routes(room);
+-- One accepted template grant can cover one future message in one route.
+-- A retry resumes the reservation of its own delivery only.
+CREATE TABLE IF NOT EXISTS channel_consents(
+    route TEXT PRIMARY KEY REFERENCES channel_routes(id) ON DELETE CASCADE,
+    after_row INTEGER NOT NULL,claim TEXT
+);
 CREATE TABLE IF NOT EXISTS channel_inbound(
     scope TEXT NOT NULL,event TEXT NOT NULL,external TEXT NOT NULL,state TEXT NOT NULL,stamp TEXT NOT NULL,
     created INTEGER NOT NULL DEFAULT(unixepoch()),PRIMARY KEY(scope,event),UNIQUE(scope,external)

@@ -48,6 +48,7 @@ pub(in crate::hub::team) fn enqueue(db: &Connection, room: &str, seq: i64) -> Re
 }
 
 pub(super) fn cancel(db: &Connection, cid: &str, reason: &str) -> Res<()> {
+    db.execute("DELETE FROM channel_consents WHERE route IN (SELECT id FROM channel_routes WHERE connection=?1)",[cid]).map_err(sql)?;
     db.execute(
         "UPDATE channel_deliveries SET state='cancelled',reason=?2
         WHERE connection=?1 AND state IN ('pending','retry','failed')",
@@ -122,11 +123,44 @@ struct Delivery {
     recall: Option<String>,
 }
 
-struct Dispatch {
+pub(super) struct Dispatch {
     row: Delivery,
-    who: String,
-    thread: Option<String>,
-    text: String,
+    session: String,
+    pub(super) who: String,
+    pub(super) thread: Option<String>,
+    pub(super) text: String,
+}
+
+impl Dispatch {
+    pub(super) fn recall(&self) -> Option<&str> {
+        self.row.recall.as_deref()
+    }
+
+    // The OAuth token exchange can outlive a membership, edit or unlink.
+    // Revalidate directly before handing the payload to the HTTP transport.
+    pub(super) fn authorize(&self, team: &Team, cfg: &App) -> Result<(), Outcome> {
+        let d = &self.row;
+        team.system(|db|{
+            let link=Link::load(db,&d.connection)?;
+            available(db,cfg)?;
+            if link.scope!=cfg.scope() || link.who!=self.who {return Err(STALE);}
+            if d.recall.is_some(){return Ok(());}
+            if link.session!=self.session{return Err(STALE);}
+            let a=link.valid(db,cfg)?;
+            let access=im::access(db,&a,&d.room)?;
+            let permitted:bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_deliveries d JOIN channel_routes r ON r.id=d.route
+                    JOIN im_messages m ON m.id=d.message AND m.version=d.version AND NOT m.withdrawn
+                    JOIN im_rooms g ON g.id=r.room AND NOT g.closed
+                    WHERE d.id=?1 AND d.state='sending' AND NOT d.redact AND r.generation=?2
+                    AND m.seq>=?3 AND (g.external='full' OR (g.external='notice' AND r.mode='notice'))
+                    AND (?4<>'wechat' OR EXISTS(SELECT 1 FROM channel_consents WHERE route=r.id AND claim=d.id)))",
+                params![d.id,access.generation,access.visible_from,cfg.provider],|r|r.get(0)
+            ).map_err(sql)?;
+            if !permitted{return Err(STALE);}
+            Ok(())
+        }).map_err(|_|Outcome::Cancelled)
+    }
 }
 
 fn render(room: &str, message: &Value) -> String {
@@ -253,8 +287,9 @@ fn claim(db: &Connection, cfg: &App) -> Res<Option<Dispatch>> {
         if cfg.provider == "wechat"
             && db
                 .execute(
-                    "UPDATE channel_connections SET quota=quota-1 WHERE id=?1 AND quota>0",
-                    [&link.id],
+                    "UPDATE channel_consents SET claim=?1 WHERE route=?2 AND
+                         (claim=?1 OR (claim IS NULL AND after_row<(SELECT rowid FROM channel_deliveries WHERE id=?1)))",
+                    params![row.id,row.route],
                 )
                 .map_err(sql)?
                 == 0
@@ -296,6 +331,7 @@ fn claim(db: &Connection, cfg: &App) -> Res<Option<Dispatch>> {
     .map_err(sql)?;
     Ok(Some(Dispatch {
         row,
+        session: link.session,
         who: link.who,
         thread,
         text,
@@ -339,20 +375,21 @@ fn complete(db: &Connection, cfg: &App, job: &Dispatch, outcome: Outcome) -> Res
                 db.execute("UPDATE channel_control SET next_at=max(next_at,unixepoch()+?3) WHERE app=?1 AND scope=?2",
                     params![cfg.app,cfg.scope(),seconds]).map_err(sql)?;
             }
-            if cfg.provider == "wechat" {
-                db.execute(
-                    "UPDATE channel_connections SET quota=1 WHERE id=?1 AND active=1",
-                    [&d.connection],
-                )
-                .map_err(sql)?;
-            }
             (if recall { "recall" } else { "retry" }, "backoff")
         }
         _ if recall => ("copied", "recall_failed"),
         _ if !active || redact => ("cancelled", "route_revoked"),
+        Outcome::Cancelled => ("cancelled", "authorization_changed"),
         Outcome::Permanent(reason) => ("failed", reason),
         Outcome::Retry(_) => ("failed", "attempt_limit"),
     };
+    if cfg.provider == "wechat" && state != "retry" {
+        db.execute(
+            "DELETE FROM channel_consents WHERE route=?1 AND claim=?2",
+            params![d.route, d.id],
+        )
+        .map_err(sql)?;
+    }
     db.execute("UPDATE channel_deliveries SET state=?2,reason=?3,due=unixepoch()+?4,receipt=coalesce(?5,receipt) WHERE id=?1",
         params![d.id,state,reason,delay,receipt]).map_err(sql)?;
     Ok(())
@@ -404,15 +441,7 @@ pub(in crate::hub::team) fn start(team: Arc<Team>) {
                 let (team, cfg) = (Arc::clone(&team), Arc::clone(&cfg));
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let outcome = platform::notify(
-                        &team,
-                        &cfg,
-                        &job.who,
-                        job.thread.as_deref(),
-                        &job.text,
-                        job.row.recall.as_deref(),
-                    )
-                    .await;
+                    let outcome = platform::notify(&team, &cfg, &job).await;
                     // If the receipt transaction fails, keep 'sending'. Recovery
                     // converts it to 'unknown' and never resubmits it blindly.
                     let _ = team.system(|db| complete(db, &cfg, &job, outcome));

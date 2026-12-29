@@ -255,6 +255,7 @@ pub(super) enum Outcome {
     Sent(String),
     Retry(i64),
     Permanent(&'static str),
+    Cancelled,
     Unknown,
 }
 
@@ -389,29 +390,21 @@ pub(super) async fn exchange(team: &Team, cfg: &App, grant: &str) -> Res<(String
     Ok((who, digest(grant)))
 }
 
-pub(super) async fn notify(
-    team: &Team,
-    cfg: &App,
-    who: &str,
-    thread: Option<&str>,
-    text: &str,
-    recall: Option<&str>,
-) -> Outcome {
-    match send(team, cfg, who, thread, text, recall).await {
+pub(super) async fn notify(team: &Team, cfg: &App, job: &delivery::Dispatch) -> Outcome {
+    match send(team, cfg, job).await {
         Ok(receipt) => Outcome::Sent(receipt),
         Err(outcome) => outcome,
     }
 }
 
-async fn send(
-    team: &Team,
-    cfg: &App,
-    who: &str,
-    thread: Option<&str>,
-    text: &str,
-    recall: Option<&str>,
-) -> Result<String, Outcome> {
+async fn send(team: &Team, cfg: &App, job: &delivery::Dispatch) -> Result<String, Outcome> {
     use Outcome::*;
+    let (who, thread, text, recall) = (
+        job.who.as_str(),
+        job.thread.as_deref(),
+        job.text.as_str(),
+        job.recall(),
+    );
     let invalid = |_| Permanent("configuration");
     let key = cfg.key().map_err(invalid)?;
     if recall.is_some() && cfg.provider != "telegram" {
@@ -438,6 +431,7 @@ async fn send(
                         .map_err(|_| Permanent("invalid_topic"))?
                 );
             }
+            job.authorize(team, cfg)?;
             let value = request(
                 team.client
                     .post(format!("{api}/bot{key}/{method}"))
@@ -483,6 +477,7 @@ async fn send(
             let token = v["access_token"]
                 .as_str()
                 .ok_or(Permanent("application_denied"))?;
+            job.authorize(team, cfg)?;
             let result = request(
                 team.client
                     .post(format!("{api}/cgi-bin/message/subscribe/send"))
@@ -503,6 +498,7 @@ async fn send(
         "dingtalk" => {
             let api = base(team, "https://api.dingtalk.com").map_err(invalid)?;
             let token = ding_token(team, cfg, &key).await?;
+            job.authorize(team, cfg)?;
             let result = request(
                 team.client
                     .post(format!("{api}/v1.0/robot/oToMessages/batchSend"))
@@ -536,7 +532,9 @@ async fn send(
 // A DingTalk session webhook is a short-lived capability for a generic answer
 // to this exact event. It never enters a route, a log or the durable outbox.
 pub(super) async fn ding_reply(team: &Team, url: &str, expires: i64) {
-    if expires <= now() * 1000 {
+    // DingTalk expresses the expiry in milliseconds. Reserve the full HTTP
+    // timeout as well, so a reply cannot start with an almost-expired grant.
+    if expires <= jiff::Timestamp::now().as_millisecond() + 6_000 {
         return;
     }
     let Ok(parsed) = Url::parse(url) else {

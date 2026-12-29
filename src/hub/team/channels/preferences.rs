@@ -204,6 +204,7 @@ pub(super) async fn confirm(
 #[serde(deny_unknown_fields)]
 pub(super) struct Consent {
     connection_id: String,
+    room_id: String,
     template: String,
     accepted: bool,
 }
@@ -224,14 +225,19 @@ pub(super) async fn consent(
         {
             return Err(DENIED);
         }
-        // One local attempt at most per grant. WeChat still independently
-        // verifies the user's actual opt-in and the approved template.
-        db.execute(
-            "UPDATE channel_connections SET quota=?1 WHERE id=?2",
-            params![input.accepted, link.id],
-        )
-        .map_err(sql)?;
-        audit(db, &a, "channel.consent", &link.id)
+        let access=im::access(db,&a,&input.room_id)?;
+        let route=db.query_row(
+            "SELECT id FROM channel_routes WHERE connection=?1 AND room=?2 AND generation=?3 AND mode='notice'",
+            params![link.id,input.room_id,access.generation],|r|r.get::<_,String>(0)
+        ).optional().map_err(sql)?;
+        if input.accepted {
+            let route=route.ok_or(CONFLICT)?;
+            db.execute("INSERT INTO channel_consents(route,after_row) VALUES(?1,(SELECT coalesce(max(rowid),0) FROM channel_deliveries))
+                ON CONFLICT(route) DO UPDATE SET after_row=excluded.after_row,claim=NULL",[route]).map_err(sql)?;
+        } else if let Some(route)=route {
+            db.execute("DELETE FROM channel_consents WHERE route=?1",[route]).map_err(sql)?;
+        }
+        audit(db, &a, "channel.consent", &input.room_id)
     })?;
     Ok(Json(json!({"ok":true})))
 }
