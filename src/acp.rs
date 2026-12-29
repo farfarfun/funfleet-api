@@ -615,6 +615,81 @@ impl Session {
     }
 }
 
+pub(super) async fn dsh_models(root: &std::path::Path) -> io::Result<String> {
+    if std::env::var("FUNFLEET_DSH_MODELS").as_deref() != Ok("1") {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut cmd = runner::agent_command(Agent::Dsh);
+    cmd.current_dir(root).args(Agent::Dsh.acp().unwrap());
+    let mut probe = Session {
+        forms: false,
+        clock: tools::GenerationClock::start(),
+        usage: None,
+        context: None,
+        io: Lines::spawn(cmd, 1048576)?,
+        progress: watch::channel(String::new()).0,
+        approval: Approval {
+            effort_options: watch::channel(None).0,
+            steers: watch::channel(None).1,
+            ack: watch::channel(None).0,
+            tools: watch::channel(Vec::new()).0,
+            asks: watch::channel(None).0,
+            decisions: watch::channel(None).1,
+        },
+    };
+    let init = probe
+        .call(
+            1,
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await?;
+    if init["protocolVersion"] != 1
+        || !init["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let created = probe
+        .call(2, "session/new", json!({"cwd":root,"mcpServers":[]}))
+        .await?;
+    let id = created["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 512)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    // Close this probe's own session before processing its catalog. Never touch history files.
+    probe
+        .call(3, "session/close", json!({"sessionId":id}))
+        .await?;
+    let options = created["configOptions"]
+        .as_array()
+        .and_then(|opts| {
+            opts.iter()
+                .find(|o| o["category"] == "model" && o["type"] == "select")
+        })
+        .and_then(|o| o["options"].as_array())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut rows = Vec::new();
+    for group in options {
+        for item in group["options"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(group))
+        {
+            if let Some(id) = item["value"]
+                .as_str()
+                .filter(|s| hub::valid_agent_model(Agent::Dsh, s))
+            {
+                rows.push(json!({"modelId":id}));
+            }
+        }
+    }
+    let catalog = project::model_aliases(Agent::Dsh, &rows);
+    if catalog.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(json!(catalog).to_string())
+}
+
 pub(super) async fn execute(
     cmd: Command,
     root: PathBuf,

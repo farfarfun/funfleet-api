@@ -10,6 +10,7 @@ pub(super) enum View {
     PiModels,
     ClaudeModels,
     KimiModels,
+    DshModels,
     GrokModels {
         workspace: String,
     },
@@ -249,6 +250,7 @@ pub(super) async fn read(
         View::ClaudeModels => Some(Agent::Claude),
         View::PiModels => Some(Agent::Pi),
         View::GrokModels { .. } => Some(Agent::Grok),
+        View::DshModels => Some(Agent::Dsh),
         View::KimiModels => Some(Agent::Kimi),
         _ => None,
     };
@@ -259,6 +261,7 @@ pub(super) async fn read(
                 match agent {
                     Agent::Claude => runner::claude_models().await,
                     Agent::Kimi => kimi_models().await,
+                    Agent::Dsh => acp::dsh_models(root).await,
                     Agent::Grok => {
                         let mut cmd = runner::agent_command(agent);
                         cmd.current_dir(root)
@@ -346,6 +349,7 @@ pub(super) async fn read(
         | View::ForkSnapshot { .. }
         | View::OpencodeModels { .. }
         | View::GrokModels { .. }
+        | View::DshModels
         | View::KimiModels
         | View::ClaudeModels
         | View::PiModels

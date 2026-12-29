@@ -380,6 +380,7 @@ pub(super) async fn agent_models(
         Some("claude-models") => "claude",
         Some("pi-models") => "pi",
         Some("grok-models") => "grok",
+        Some("dsh-models") => "dsh",
         Some("kimi-models") => "kimi",
         Some("opencode-models") => "opencode",
         _ => return Err(StatusCode::NOT_FOUND),
@@ -400,7 +401,7 @@ pub(super) async fn agent_models(
             (id, query.cwd)
         };
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value=?2 AND project AND
-            CASE ?2 WHEN 'grok' THEN grok_models WHEN 'kimi' THEN kimi_models WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
+            CASE ?2 WHEN 'grok' THEN grok_models WHEN 'dsh' THEN dsh_models WHEN 'kimi' THEN kimi_models WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
             AND seen>=unixepoch()-15)",params![name,kind],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
             return Err(StatusCode::CONFLICT);
         }
@@ -433,6 +434,7 @@ pub(super) async fn agent_models(
         name.clone(),
         match kind {
             "grok" => project::View::GrokModels { workspace },
+            "dsh" => project::View::DshModels,
             "kimi" => project::View::KimiModels,
             "opencode" => project::View::OpencodeModels { workspace },
             "claude" => project::View::ClaudeModels,
@@ -451,7 +453,9 @@ pub(super) async fn agent_models(
     } else {
         let models: Vec<Value> =
             serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if matches!(kind, "kimi" | "grok") {
+        if kind == "dsh" {
+            project::model_aliases(Agent::Dsh, &models)
+        } else if matches!(kind, "kimi" | "grok") {
             project::model_aliases(
                 if kind == "kimi" {
                     Agent::Kimi

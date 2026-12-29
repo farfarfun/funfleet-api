@@ -523,6 +523,8 @@ async fn run_slot(
         pi_models: true,
         claude_models: true,
         grok_models: agents.contains(&Agent::Grok),
+        dsh_models: agents.contains(&Agent::Dsh)
+            && env::var("FUNFLEET_DSH_MODELS").as_deref() == Ok("1"),
         kimi_models: agents.contains(&Agent::Kimi),
         opencode_models: agents.contains(&Agent::Opencode)
             && env::var("FUNFLEET_OPENCODE_MODELS").as_deref() == Ok("1"),
