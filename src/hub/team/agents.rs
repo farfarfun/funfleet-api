@@ -13,6 +13,7 @@ mod memory;
 mod model;
 mod sources;
 pub(super) use discussion::supplement;
+pub(super) use memory::expire;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const HIDDEN: StatusCode = StatusCode::NOT_FOUND;

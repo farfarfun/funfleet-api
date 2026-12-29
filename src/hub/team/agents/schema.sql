@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS team_memories(
 );
 CREATE INDEX IF NOT EXISTS team_memories_scope ON team_memories(space,agent,scope,target,status);
 CREATE INDEX IF NOT EXISTS team_memories_source ON team_memories(source);
+CREATE INDEX IF NOT EXISTS team_memories_due ON team_memories(expires)
+    WHERE expires IS NOT NULL AND status IN ('pending','active','rejected');
 CREATE TABLE IF NOT EXISTS im_discussions(
     id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES im_rooms(id),topic TEXT NOT NULL,
     trigger_id TEXT NOT NULL UNIQUE REFERENCES im_messages(id),initiator TEXT NOT NULL,session TEXT,

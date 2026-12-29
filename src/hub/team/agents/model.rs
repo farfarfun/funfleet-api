@@ -34,7 +34,7 @@ fn completed(response: &Value) -> Outcome<Answer> {
     }
     let used = response["usage"]["total_tokens"]
         .as_i64()
-        .filter(|v| *v > 0)
+        .filter(|v| (1..=i64::from(i32::MAX)).contains(v))
         .ok_or("METERING_UNAVAILABLE")?;
     if text.trim().is_empty() || text.len() > 16_384 || text.contains('\0') {
         return Err("INCOMPLETE");
@@ -174,7 +174,13 @@ mod tests {
         let answer = completed(&value).unwrap();
         assert_eq!(answer.used, 103);
         assert_eq!(answer.text, "第一轮");
-        for count in [json!(-1), json!(0), Value::Null, json!("2")] {
+        for count in [
+            json!(-1),
+            json!(0),
+            json!(i64::MAX),
+            Value::Null,
+            json!("2"),
+        ] {
             value["usage"]["total_tokens"] = count;
             assert!(matches!(completed(&value), Err("METERING_UNAVAILABLE")));
         }

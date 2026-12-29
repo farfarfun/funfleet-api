@@ -15,6 +15,7 @@ struct Audience {
     private: bool,
     internal: bool,
     members_only: bool,
+    shared_context: bool,
     project: Option<String>,
 }
 
@@ -29,11 +30,13 @@ impl Audience {
             LEFT JOIN space_members s ON s.user=m.member AND s.space=c.space LEFT JOIN users u ON u.id=m.member
             WHERE m.room=?1 AND m.active GROUP BY c.external",[r],
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).map_err(sql)?;
+        let internal = acc.internal && outsiders == 0 && external == "off";
         Ok(Self {
             lower,
             private: acc.direct && people == 1 && external == "off",
-            internal: acc.internal && outsiders == 0 && external == "off",
+            internal,
             members_only: guests == 0,
+            shared_context: internal || (acc.project.is_none() && guests == 0 && external == "off"),
             project: acc.project,
         })
     }
@@ -173,11 +176,14 @@ pub(super) fn prepare(
     if !selected.is_empty() {
         return Err(SKILL);
     }
-    let memories = if matches!(purpose, Purpose::Discussion(_))
-        || (matches!(purpose, Purpose::Preview)
-            && ["mention", "host", "active"]
-                .iter()
-                .any(|m| policy.permits(m)))
+    // A member's authority to read a note is not permission to repeat it to
+    // a guest, a project viewer, or an external notification recipient.
+    let memories = if audience.shared_context
+        && (matches!(purpose, Purpose::Discussion(_))
+            || (matches!(purpose, Purpose::Preview)
+                && ["mention", "host", "active"]
+                    .iter()
+                    .any(|m| policy.permits(m))))
     {
         memory::select(
             db,
@@ -264,6 +270,7 @@ mod tests {
             private: false,
             internal: false,
             members_only: false,
+            shared_context: false,
             project: Some("one".into()),
         };
         for scope in ["personal", "project", "space"] {

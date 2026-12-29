@@ -333,6 +333,60 @@ fn cancel(db: &Connection, key: &str) -> Res<()> {
     Ok(())
 }
 
+// Run under the Team's existing connection lock, before its transaction or
+// read. The partial index makes the usual case a read-only empty lookup.
+// Commit expiry separately so a rejected request cannot undo withdrawals.
+pub(in crate::hub::team) fn expire(team: &Team, db: &Connection) -> Res<()> {
+    let due = {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT id,space,status FROM team_memories
+                WHERE expires IS NOT NULL AND status IN ('pending','active','rejected')
+                AND expires<=unixepoch() ORDER BY expires",
+            )
+            .map_err(sql)?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?
+    };
+    if due.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    for (key, space, previous) in due {
+        // Earlier invalidation in this batch may already have retired a
+        // dependent fact. Never restore, re-audit or touch quarantined rows.
+        if tx.execute(
+            "UPDATE team_memories SET status='forgotten',text='',version=version+1,updated=unixepoch()
+             WHERE id=?1 AND status=?2 AND expires<=unixepoch()",
+            params![key,previous],
+        ).map_err(sql)? != 1 {
+            continue;
+        }
+        let system = Actor {
+            space,
+            user: "system".into(),
+            role: String::new(),
+            session: String::new(),
+        };
+        if previous == "active" {
+            cancel(&tx, &key)?;
+            sources::invalidate(&tx, &system, "memory", &key)?;
+        }
+        audit(&tx, &system, "memory.expire", &key)?;
+    }
+    tx.commit().map_err(sql)?;
+    team.changes.send_modify(|n| *n = n.wrapping_add(1));
+    Ok(())
+}
+
 async fn update(
     State(team): State<Arc<Team>>,
     a: Actor,
