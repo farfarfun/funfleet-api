@@ -287,7 +287,7 @@ async fn snapshot(
         'blocker',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'note',n.note,'status',n.status))),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
-        'sessionDefaults',CASE WHEN r.agent IN ('claude','codex') AND r.native IS NOT NULL AND NOT latest.active AND NOT r.archived
+        'sessionDefaults',CASE WHEN r.agent IN ('claude','codex','opencode','pi') AND r.native IS NOT NULL AND NOT latest.active AND NOT r.archived
           AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id)
           THEN json_object('model',(SELECT model FROM session_config WHERE thread=r.id),'effort',(SELECT effort FROM session_config WHERE thread=r.id)) END,
         'collaborationMode',CASE WHEN r.agent='codex' AND r.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id) AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND codex_plan AND seen>=unixepoch()-15) THEN iif(EXISTS(SELECT 1 FROM codex_plans WHERE thread=r.id),'plan','default') END,
@@ -429,6 +429,21 @@ pub(super) fn valid_agent_model(agent: Agent, model: &str) -> bool {
     } else {
         valid_model(model)
     }
+}
+
+fn check_pi_effort(
+    db: &Connection,
+    machine: &str,
+    model: Option<&str>,
+    effort: &str,
+) -> Result<(), StatusCode> {
+    let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.supportedReasoningEfforts') WHERE value=?3)
+            FROM agent_catalog,json_each(models) model WHERE machine=?1 AND agent='pi' AND (model.value->>'provider') || '/' || (model.value->>'modelId')=?2",
+            params![machine,model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
+    if !supported.unwrap_or_else(|| pi::levels(&Value::Null).contains(&effort)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
 }
 
 fn check_claude_effort(
@@ -611,12 +626,7 @@ fn enqueue(hub: &Hub, db: &Connection, mut req: Create) -> Reply {
     if req.agent == Agent::Pi
         && let Some(effort) = req.effort.as_deref()
     {
-        let supported:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM json_each(model.value,'$.supportedReasoningEfforts') WHERE value=?3)
-            FROM agent_catalog,json_each(models) model WHERE machine=?1 AND agent='pi' AND (model.value->>'provider') || '/' || (model.value->>'modelId')=?2",
-            params![req.machine,req.model,effort],|r|r.get(0)).optional().map_err(|_|INTERNAL)?;
-        if !supported.unwrap_or_else(|| pi::levels(&Value::Null).contains(&effort)) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+        check_pi_effort(db, &req.machine, req.model.as_deref(), effort)?;
     } else if req.agent == Agent::Claude
         && let Some(effort) = req.effort.as_deref()
     {

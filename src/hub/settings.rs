@@ -335,9 +335,10 @@ pub(super) async fn set_model(
         return Err(StatusCode::CONFLICT);
     }
     control::check(&db, &id, None)?;
-    if !matches!(agent.as_str(), "claude" | "codex")
-        || patch.contains_key("effort") && agent != "claude"
-        || field == "modelReasoningEffort" && agent != "codex"
+    if !matches!(agent.as_str(), "claude" | "codex" | "pi" | "opencode")
+        || patch.contains_key("effort")
+            && !(agent == "claude" || agent == "pi" && field == "effort")
+        || field == "modelReasoningEffort" && !matches!(agent.as_str(), "codex" | "opencode")
     {
         return Err(bad);
     }
@@ -357,19 +358,27 @@ pub(super) async fn set_model(
             let setting = if value.is_null() {
                 None
             } else {
-                let s = value.as_str().ok_or(bad)?.trim();
-                if key == "model" {
-                    if !valid_agent_model(
-                        if agent == "claude" {
-                            Agent::Claude
-                        } else {
-                            Agent::Codex
-                        },
-                        s,
-                    ) {
+                let qualified;
+                let s = if agent == "pi" && key == "model" && value.is_object() {
+                    let provider = value["provider"].as_str().ok_or(bad)?.trim();
+                    let id = value["modelId"].as_str().ok_or(bad)?.trim();
+                    if provider.contains('/') || value.as_object().unwrap().len() != 2 {
                         return Err(bad);
                     }
-                } else if agent == "codex" && !matches!(s, "low" | "medium" | "high" | "xhigh") {
+                    qualified = format!("{provider}/{id}");
+                    qualified.as_str()
+                } else {
+                    value.as_str().ok_or(bad)?.trim()
+                };
+                if key == "model" {
+                    let kind = serde_json::from_value::<Agent>(json!(agent)).map_err(|_| bad)?;
+                    if !valid_agent_model(kind, s) {
+                        return Err(bad);
+                    }
+                } else if matches!(agent.as_str(), "codex" | "opencode")
+                    && !matches!(s, "low" | "medium" | "high")
+                    && !(agent == "codex" && s == "xhigh")
+                {
                     return Err(bad);
                 }
                 Some(s.to_owned())
@@ -379,6 +388,11 @@ pub(super) async fn set_model(
             } else {
                 effort = setting;
             }
+        }
+        if agent == "pi"
+            && let Some(level) = effort.as_deref()
+        {
+            check_pi_effort(&db, &machine, model.as_deref(), level)?;
         }
         if agent == "claude"
             && let Some(level) = effort.as_deref()
