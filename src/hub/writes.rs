@@ -67,7 +67,7 @@ impl Scope {
             "SELECT EXISTS(SELECT 1 FROM sessions s JOIN machines m ON s.machine=m.name
              WHERE s.id=?1 AND s.thread=s.id AND s.agent='codex' AND s.archived=0
                AND s.machine=?2 AND s.workspace=?3 AND s.worktree IS NULL
-               AND m.seen>=unixepoch()-15 AND m.project AND 'codex' IN (SELECT value FROM json_each(m.agents))
+               AND m.seen>=unixepoch()-15 AND m.project AND m.write_isolation AND 'codex' IN (SELECT value FROM json_each(m.agents))
                AND s.workspace IN (SELECT value FROM json_each(m.workspaces))
                AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=s.id)
                AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=s.id AND expires>unixepoch()))",

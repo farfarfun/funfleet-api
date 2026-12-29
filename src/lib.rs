@@ -10,6 +10,8 @@ pub use console::{Console, InactivePeer, SpawnOptions};
 mod acp;
 mod history;
 mod hub;
+#[cfg(target_os = "linux")]
+mod isolation;
 pub use history::{import, import_options, import_workspace};
 #[cfg(unix)]
 mod local_auth;
@@ -160,6 +162,8 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    #[serde(default)]
+    write_isolation: bool,
     supervised_instance: Option<String>,
     #[serde(default)]
     pinned_fork: bool,

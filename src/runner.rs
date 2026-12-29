@@ -541,6 +541,10 @@ async fn run_slot(
     ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        #[cfg(target_os = "linux")]
+        write_isolation: isolation::probe(&agents, parallel).await,
+        #[cfg(not(target_os = "linux"))]
+        write_isolation: false,
         supervised_instance: (ready.is_none()
             && parallel == 1
             && env::var("FUNFLEET_RUNNER_SUPERVISED").as_deref() == Ok("1"))
