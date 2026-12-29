@@ -189,21 +189,29 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
     }
     let mut history = Vec::new();
     let mut sources = vec![trigger.clone()];
+    // Freeze human input at the trigger. A later step can also see the
+    // committed assistant replies from this discussion, never new chat.
+    let upper = trigger_message["seq"].as_i64().ok_or(INTERNAL)?;
     let mut stmt = db
         .prepare(
             "SELECT id,author_kind,text FROM im_messages WHERE room=?1 AND topic=?2 AND seq>=?3
-        AND task IS NULL AND NOT withdrawn AND id!=?4 AND (?5 OR id NOT IN im_private_replies)
+        AND task IS NULL AND NOT withdrawn AND (?5 OR id NOT IN im_private_replies)
+        AND (seq<?4 OR (author_kind='agent' AND client_key IN
+            (SELECT id FROM im_turns WHERE discussion=?6 AND status='completed')))
         ORDER BY seq DESC LIMIT 24",
         )
         .map_err(sql)?;
     let rows = stmt
-        .query_map(params![r, topic, lower, trigger, context.internal], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
+        .query_map(
+            params![r, topic, lower, upper, context.internal, did],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
         .map_err(sql)?;
     let mut prompt = keep;
     for row in rows {

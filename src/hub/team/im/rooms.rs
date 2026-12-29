@@ -70,19 +70,28 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
         m.generation,m.visible_from,m.guest FROM im_members m
         LEFT JOIN users u ON m.kind='user' AND u.id=m.member
         LEFT JOIN team_agents g ON m.kind='agent' AND g.id=m.member
-        WHERE m.room=?1 AND m.active ORDER BY m.rowid",
+        WHERE m.room=?1 AND m.active AND (m.kind='user' OR g.builtin
+        OR (g.scope='personal' AND g.owner=?2 AND ?3)
+        OR (g.scope='space' AND ?4) OR (g.scope='project' AND ?5))
+        ORDER BY m.rowid",
         )
         .map_err(sql)?;
     let members = stmt
-        .query_map([r], |row| {
-            Ok(json!({"id":row.get::<_,String>(0)?,
+        .query_map(
+            params![r, a.user, acc.direct, a.role != "guest", acc.internal],
+            |row| {
+                Ok(json!({"id":row.get::<_,String>(0)?,
         "kind":row.get::<_,String>(1)?,"name":row.get::<_,Option<String>>(2)?,
         "generation":row.get::<_,i64>(3)?,"visible_from":row.get::<_,i64>(4)?,
         "guest":row.get::<_,bool>(5)?}))
-        })
+            },
+        )
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
+    if !members.iter().any(|m| m["id"] == result["host_id"]) {
+        result["host_id"] = Value::Null;
+    }
     result["members"] = json!(members);
     Ok(result)
 }
@@ -139,7 +148,7 @@ fn join(
     }
     let guest = match m.kind.as_str() {
         "agent" => {
-            agents::assignable(db, a, &m.id, project)?;
+            agents::assignable(db, a, &m.id, r)?;
             false
         }
         "user" => {

@@ -83,7 +83,8 @@ fn can_see(
             && db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM project_members p
-            JOIN projects c ON c.id=p.project WHERE p.project=?1 AND p.user=?2 AND c.space=?3)",
+            JOIN projects c ON c.id=p.project WHERE p.project=?1 AND p.user=?2 AND c.space=?3
+            AND p.role IN ('owner','admin','developer'))",
                     params![project, a.user, a.space],
                     |row| row.get::<_, bool>(0),
                 )
@@ -138,14 +139,12 @@ fn published(
     Ok(item)
 }
 
-pub(super) fn assignable(
-    db: &Connection,
-    a: &Actor,
-    agent: &str,
-    project: Option<&str>,
-) -> Res<()> {
+pub(super) fn assignable(db: &Connection, a: &Actor, agent: &str, room: &str) -> Res<()> {
     let entry = published(db, a, agent, "agent", None)?;
-    if entry["scope"] == "project" && entry["project_id"].as_str() != project {
+    let acc = im::access(db, a, room)?;
+    if (entry["scope"] == "project" && entry["project_id"].as_str() != acc.project.as_deref())
+        || (entry["scope"] == "personal" && !(acc.direct && acc.owner))
+    {
         return Err(DENIED);
     }
     Ok(())

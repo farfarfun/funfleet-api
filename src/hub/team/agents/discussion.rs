@@ -249,6 +249,13 @@ fn show(db: &Connection, a: &Actor, did: &str) -> Res<Value> {
             "budget":row.get::<_,i64>(7)?,"deadline":row.get::<_,i64>(8)?,"preview":row.get::<_,Option<String>>(9)?,
             "initiator":row.get::<_,String>(10)?,"max_calls":row.get::<_,i64>(11)?
         }))).map_err(sql)?;
+    // A downgrade can take effect independently of a conversation version
+    // change. Never expose a prior internal turn or in-flight preview by ID.
+    if a.role == "guest" || (acc.project.is_some() && !acc.internal) {
+        result["preview"] = Value::Null;
+        result["turns"] = json!([]);
+        return Ok(result);
+    }
     let mut stmt=db.prepare("SELECT agent,version,role,status,skills,used,reserved,model FROM im_turns WHERE discussion=?1 ORDER BY step").map_err(sql)?;
     let turns=stmt.query_map([did],|row|Ok(json!({"agent_id":row.get::<_,String>(0)?,"version":row.get::<_,i64>(1)?,
         "role":row.get::<_,String>(2)?,"status":row.get::<_,String>(3)?,
