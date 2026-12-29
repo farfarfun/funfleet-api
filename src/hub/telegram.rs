@@ -132,6 +132,20 @@ pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&Hub>) -> auth:
     auth::issue(hub, user)
 }
 
+fn web_app_url() -> Option<reqwest::Url> {
+    env::var("FUNFLEET_TELEGRAM_WEBAPP_URL")
+        .ok()
+        .and_then(|v| reqwest::Url::parse(&v).ok())
+        .filter(|u| {
+            u.scheme() == "https"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.path() == "/"
+                && u.query().is_none()
+                && u.fragment().is_none()
+        })
+}
+
 // Commands are answered through the webhook response.
 pub(super) async fn webhook(
     axum::Extension(bot): axum::Extension<Option<Sender>>,
@@ -157,18 +171,7 @@ pub(super) async fn webhook(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let url = env::var("FUNFLEET_TELEGRAM_WEBAPP_URL")
-        .ok()
-        .and_then(|v| reqwest::Url::parse(&v).ok())
-        .filter(|u| {
-            u.scheme() == "https"
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.path() == "/"
-                && u.query().is_none()
-                && u.fragment().is_none()
-        })
-        .ok_or(disabled)?;
+    let url = web_app_url().ok_or(disabled)?;
     if env::var("TELEGRAM_BOT_TOKEN")
         .unwrap_or_default()
         .trim()
@@ -460,7 +463,7 @@ impl Sender {
         });
     }
 
-    pub(super) fn notify(self, hub: &Hub, request: Option<&Ask>) {
+    pub(super) fn notify(self, hub: &Hub, db: &Connection, task: &str, request: Option<&Ask>) {
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
             return;
         };
@@ -470,6 +473,23 @@ impl Sender {
             Some(_) => "有新的工具审批，请打开小程序。",
             None => "任务已完成，请打开小程序查看。",
         };
+        let mut body = json!({"text":text,"protect_content":true});
+        if let Some(mut url) = web_app_url() {
+            let mut label = "打开应用";
+            if env::var("FUNFLEET_TELEGRAM_SESSION_LINKS").as_deref() == Ok("1")
+                && let Ok(thread) =
+                    db.query_row("SELECT thread FROM sessions WHERE id=?1", [task], |row| {
+                        row.get::<_, String>(0)
+                    })
+                && uuid::Uuid::parse_str(&thread).is_ok()
+            {
+                url.query_pairs_mut()
+                    .append_pair("startapp", &format!("session_{thread}"));
+                label = "打开会话";
+            }
+            body["reply_markup"] =
+                json!({"inline_keyboard":[[{"text":label,"web_app":{"url":url.as_str()}}]]});
+        }
         tokio::spawn(async move {
             let _permit = permit;
             let chats = {
@@ -485,10 +505,11 @@ impl Sender {
             for chat in chats {
                 let subscribed=self.owner.db.lock().ok().is_some_and(|db|db.query_row("SELECT EXISTS(SELECT 1 FROM telegram_notices WHERE chat=?1 AND scope=?2 AND bot=?3)",params![chat,stamp,self.identity],|r|r.get::<_,bool>(0)).unwrap_or(false));
                 if subscribed {
+                    body["chat_id"] = json!(chat);
                     let _ = self
                         .client
                         .post(self.endpoint.clone())
-                        .json(&json!({"chat_id":chat,"text":text,"protect_content":true}))
+                        .json(&body)
                         .send()
                         .await;
                 }

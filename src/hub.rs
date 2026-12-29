@@ -2026,7 +2026,7 @@ fn dispatch(
                 web.notify(hub, &db);
             }
             if let Some(bot) = bot {
-                bot.notify(hub, None);
+                bot.notify(hub, &db, &report.id, None);
             }
         }
         return Ok(Json(Value::Null));
@@ -2099,7 +2099,7 @@ fn dispatch(
                     web.notify(hub, &db);
                 }
                 if let Some(bot) = bot {
-                    bot.notify(hub, Some(&ask));
+                    bot.notify(hub, &db, &progress.id, Some(&ask));
                 }
             }
             return Ok(Json(json!({"key":ask.key,"allow":allow,"answer":answer})));
