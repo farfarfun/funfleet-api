@@ -168,6 +168,8 @@ struct Poll {
     #[serde(default)]
     kimi_models: bool,
     #[serde(default)]
+    agy_models: bool,
+    #[serde(default)]
     dsh_models: bool,
     #[serde(default)]
     grok_models: bool,

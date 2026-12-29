@@ -365,6 +365,7 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
 
 #[derive(Deserialize)]
 pub(super) struct ModelQuery {
+    refresh: Option<bool>,
     cwd: Option<String>,
 }
 
@@ -381,6 +382,7 @@ pub(super) async fn agent_models(
         Some("pi-models") => "pi",
         Some("copilot-models") => "copilot",
         Some("grok-models") => "grok",
+        Some("agy-models") => "antigravity",
         Some("dsh-models") => "dsh",
         Some("kimi-models") => "kimi",
         Some("opencode-models") => "opencode",
@@ -402,7 +404,7 @@ pub(super) async fn agent_models(
             (id, query.cwd)
         };
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value=?2 AND project AND
-            CASE ?2 WHEN 'copilot' THEN copilot_models WHEN 'grok' THEN grok_models WHEN 'dsh' THEN dsh_models WHEN 'kimi' THEN kimi_models WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
+            CASE ?2 WHEN 'antigravity' THEN agy_models WHEN 'copilot' THEN copilot_models WHEN 'grok' THEN grok_models WHEN 'dsh' THEN dsh_models WHEN 'kimi' THEN kimi_models WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
             AND seen>=unixepoch()-15)",params![name,kind],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
             return Err(StatusCode::CONFLICT);
         }
@@ -425,7 +427,9 @@ pub(super) async fn agent_models(
         )
         .optional()
         .map_err(|_| INTERNAL)?;
-    if let Some(data) = cached {
+    if let Some(data) = cached
+        && !(kind == "antigravity" && query.refresh == Some(true))
+    {
         return Ok(Json(
             json!({"success":true,"availableModels":serde_json::from_str::<Value>(&data).map_err(|_|INTERNAL)?}),
         ));
@@ -436,6 +440,7 @@ pub(super) async fn agent_models(
         match kind {
             "copilot" => project::View::CopilotModels { workspace },
             "grok" => project::View::GrokModels { workspace },
+            "antigravity" => project::View::AgyModels,
             "dsh" => project::View::DshModels,
             "kimi" => project::View::KimiModels,
             "opencode" => project::View::OpencodeModels { workspace },
@@ -457,6 +462,8 @@ pub(super) async fn agent_models(
             serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
         if kind == "copilot" {
             project::model_aliases(Agent::Copilot, &models)
+        } else if kind == "antigravity" {
+            project::model_aliases(Agent::Antigravity, &models)
         } else if kind == "dsh" {
             project::model_aliases(Agent::Dsh, &models)
         } else if matches!(kind, "kimi" | "grok") {

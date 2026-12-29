@@ -10,6 +10,7 @@ pub(super) enum View {
     PiModels,
     ClaudeModels,
     KimiModels,
+    AgyModels,
     DshModels,
     CopilotModels {
         workspace: String,
@@ -255,6 +256,7 @@ pub(super) async fn read(
         View::PiModels => Some(Agent::Pi),
         View::CopilotModels { .. } => Some(Agent::Copilot),
         View::GrokModels { .. } => Some(Agent::Grok),
+        View::AgyModels => Some(Agent::Antigravity),
         View::DshModels => Some(Agent::Dsh),
         View::KimiModels => Some(Agent::Kimi),
         _ => None,
@@ -266,6 +268,21 @@ pub(super) async fn read(
                 match agent {
                     Agent::Claude => runner::claude_models().await,
                     Agent::Kimi => kimi_models().await,
+                    Agent::Antigravity => {
+                        if std::env::var("FUNFLEET_AGY_MODELS").as_deref() != Ok("1") {
+                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                        }
+                        let mut cmd = runner::agent_command(agent);
+                        cmd.current_dir(root)
+                            .args(["--output-format=json", "models"]);
+                        let (ok, raw) =
+                            funfleet_core::capture(cmd, "", 196608, Duration::from_secs(8)).await?;
+                        let rows = agy_models(&raw);
+                        if !ok || rows.is_empty() {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        Ok(json!(rows).to_string())
+                    }
                     Agent::Dsh => acp::dsh_models(root).await,
                     Agent::Copilot => copilot_models(root).await,
                     Agent::Grok => {
@@ -356,6 +373,7 @@ pub(super) async fn read(
         | View::OpencodeModels { .. }
         | View::CopilotModels { .. }
         | View::GrokModels { .. }
+        | View::AgyModels
         | View::DshModels
         | View::KimiModels
         | View::ClaudeModels
@@ -1181,6 +1199,19 @@ async fn copilot_models(root: &std::path::Path) -> std::io::Result<String> {
     if std::env::var("FUNFLEET_COPILOT_MODELS").as_deref() != Ok("1") {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
+    if let Some(path) = std::env::var_os("COPILOT_PROVIDERS_CONFIG") {
+        let path = PathBuf::from(path);
+        let invalid = std::io::ErrorKind::InvalidData;
+        let parent = path.parent().filter(|p| p.is_absolute()).ok_or(invalid)?;
+        let file = path.file_name().and_then(|n| n.to_str()).ok_or(invalid)?;
+        let data = read_regular(parent, file, 1048576).map_err(|_| invalid)?;
+        let config: Value = serde_json::from_slice(&data)?;
+        let models = configured_copilot_models(&config);
+        if models.is_empty() {
+            return Err(invalid.into());
+        }
+        return Ok(json!(models).to_string());
+    }
     let mut cmd = runner::agent_command(Agent::Copilot);
     cmd.current_dir(root)
         .args(["--headless", "--stdio", "--no-auto-update"]);
@@ -1203,4 +1234,58 @@ async fn copilot_models(root: &std::path::Path) -> std::io::Result<String> {
         return Ok(json!(model_aliases(Agent::Copilot, rows)).to_string());
     }
     Err(std::io::ErrorKind::InvalidData.into())
+}
+
+fn agy_models(output: &str) -> Vec<Value> {
+    for line in output.lines() {
+        if let Ok(value) = serde_json::from_str::<Value>(line)
+            && let Some(Value::Array(rows)) = value.pointer("/command/data/models")
+        {
+            let ids: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .map(|id| json!({"id":id}))
+                .collect();
+            return model_aliases(Agent::Antigravity, &ids);
+        }
+    }
+    vec![]
+}
+
+#[test]
+fn agy_only_reads_structured_model_ids() {
+    assert_eq!(
+        agy_models(
+            r#"Please sign in
+{"command":{"data":{"models":[{"id":"gemini-3.5","label":"hidden"},{"id":"gemini-3.5"},{"id":"bad id"},{"alias":"private"}]}}}"#
+        ),
+        vec![json!({"modelId":"gemini-3.5"})]
+    );
+    assert!(agy_models("Authentication required").is_empty());
+}
+
+fn configured_copilot_models(config: &Value) -> Vec<Value> {
+    let rows: Vec<_> = config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let provider = model["provider"].as_str()?;
+            let id = model["id"].as_str()?;
+            if provider.contains('/') || id.contains('/') {
+                return None;
+            }
+            Some(json!({"modelId":format!("{provider}/{id}")}))
+        })
+        .collect();
+    model_aliases(Agent::Copilot, &rows)
+}
+
+#[test]
+fn copilot_config_only_returns_qualified_ids() {
+    let config = json!({"providers":[{"apiKey":"hidden"}],"models":[{"provider":"custom","id":"demo","apiKey":"hidden"},{"provider":"../bad","id":"demo"},{"id":"orphan"}]});
+    assert_eq!(
+        configured_copilot_models(&config),
+        vec![json!({"modelId":"custom/demo"})]
+    );
 }

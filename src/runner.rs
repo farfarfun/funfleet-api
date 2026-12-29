@@ -525,6 +525,8 @@ async fn run_slot(
         copilot_models: agents.contains(&Agent::Copilot)
             && env::var("FUNFLEET_COPILOT_MODELS").as_deref() == Ok("1"),
         grok_models: agents.contains(&Agent::Grok),
+        agy_models: agents.contains(&Agent::Antigravity)
+            && env::var("FUNFLEET_AGY_MODELS").as_deref() == Ok("1"),
         dsh_models: agents.contains(&Agent::Dsh)
             && env::var("FUNFLEET_DSH_MODELS").as_deref() == Ok("1"),
         kimi_models: agents.contains(&Agent::Kimi),
