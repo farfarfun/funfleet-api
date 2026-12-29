@@ -145,7 +145,11 @@ pub(super) fn prepare(
         Purpose::Discussion(mode) | Purpose::Recheck(mode, _) | Purpose::Candidate(mode) => {
             matches!(mode, "mention" | "host" | "active") && policy.permits(mode)
         }
-        Purpose::Execution(action) => matches!(action, "read" | "write") && policy.permits(action),
+        Purpose::Execution(action) => {
+            entry["engine"] == "codex"
+                && matches!(action, "read" | "write")
+                && policy.permits(action)
+        }
     };
     if !allowed {
         return Err(DENIED);
@@ -180,6 +184,7 @@ pub(super) fn prepare(
         if !audience.accepts(&skill) || (index >= global.len() && skill["scope"] != "project") {
             return Err(SKILL);
         }
+        import::check_engine(&skill, entry)?;
         let references = import::references(&skill).map_err(|_| SKILL)?;
         if !audience.shared_context && !references.is_empty() {
             // The root document includes paths. Never send even a partial

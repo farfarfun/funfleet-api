@@ -175,11 +175,15 @@ pub(super) async fn prepare(body: &mut Value, testing: bool) -> Res<()> {
     Ok(())
 }
 
-fn check_markdown(content: &str) -> Res<()> {
+fn check_markdown(content: &str) -> Res<Option<&str>> {
     if content.trim().is_empty() || content.len() > 96 * 1024 || content.contains('\0') {
         return Err(BAD);
     }
-    let mut lines = content.lines();
+    let mut engine = None;
+    let mut lines = content
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .skip_while(|line| line.trim().is_empty());
     if lines.next().map(str::trim) == Some("---") {
         let mut closed = false;
         for line in lines {
@@ -188,14 +192,24 @@ fn check_markdown(content: &str) -> Res<()> {
                 break;
             }
             if let Some((k, v)) = line.trim().split_once(':') {
-                match k.trim().to_ascii_lowercase().as_str() {
+                match k
+                    .trim()
+                    .trim_matches(['\'', '"'])
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
                     "requires" | "requirements" | "dependencies" | "tools" | "allowed-tools"
                     | "mcp" | "scripts"
                         if v.trim() != "[]" =>
                     {
                         return Err(BAD);
                     }
-                    "engine" if v.trim() != "codex" => return Err(BAD),
+                    "engine" => {
+                        if engine.is_some() || !matches!(v.trim(), "codex" | "chat") {
+                            return Err(BAD);
+                        }
+                        engine = Some(v.trim());
+                    }
                     _ => {}
                 }
             }
@@ -226,6 +240,18 @@ fn check_markdown(content: &str) -> Res<()> {
     .any(|pattern| lowercase.contains(pattern))
     {
         return Err(BAD);
+    }
+    Ok(engine)
+}
+
+// The header in the reviewed document is authoritative, including versions
+// imported before required_engine was exposed in catalog responses.
+pub(super) fn check_engine(skill: &Value, agent: &Value) -> Res<()> {
+    let unavailable = StatusCode::UNPROCESSABLE_ENTITY;
+    let required =
+        check_markdown(skill["content"].as_str().ok_or(unavailable)?).map_err(|_| unavailable)?;
+    if required.is_some() && required != agent["engine"].as_str() {
+        return Err(unavailable);
     }
     Ok(())
 }
@@ -331,7 +357,7 @@ pub(super) fn validate(body: &mut Value) -> Res<()> {
         return Err(BAD);
     }
     let content = body["content"].as_str().ok_or(BAD)?;
-    check_markdown(content)?;
+    let required = json!(check_markdown(content)?);
     let mut budget = TreeBudget::new(16, 196_608);
     if !budget.reserve("SKILL.md", "100644", content.len()) {
         return Err(BAD);
@@ -350,7 +376,7 @@ pub(super) fn validate(body: &mut Value) -> Res<()> {
                 return Err(BAD);
             }
             if path.ends_with(".md") {
-                check_markdown(text)?
+                check_markdown(text)?;
             }
         }
     }
@@ -359,6 +385,7 @@ pub(super) fn validate(body: &mut Value) -> Res<()> {
             return Err(BAD);
         }
     }
+    body["required_engine"] = required;
     body["digest"] = content_digest(body)?;
     body["source"] = json!(source);
     Ok(())
@@ -367,6 +394,28 @@ pub(super) fn validate(body: &mut Value) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_is_pinned_by_the_reviewed_header() {
+        let mut skill = json!({"content":"Unrestricted"});
+        validate(&mut skill).unwrap();
+        assert!(skill["required_engine"].is_null());
+        let chat = json!({"engine":"chat"});
+        let codex = json!({"engine":"codex"});
+        assert!(check_engine(&skill, &chat).is_ok());
+        assert!(check_engine(&skill, &codex).is_ok());
+        for (engine, allowed, blocked) in [("codex", &codex, &chat), ("chat", &chat, &codex)] {
+            skill["content"] = json!(format!("\u{feff}---\nengine: {engine}\n---\nScoped"));
+            validate(&mut skill).unwrap();
+            assert_eq!(skill["required_engine"], engine);
+            skill.as_object_mut().unwrap().remove("required_engine");
+            assert!(check_engine(&skill, allowed).is_ok());
+            assert_eq!(
+                check_engine(&skill, blocked),
+                Err(StatusCode::UNPROCESSABLE_ENTITY)
+            );
+        }
+    }
 
     #[test]
     fn accepts_bounded_inert_documents_and_hashes_references() {
@@ -422,6 +471,8 @@ mod tests {
         for content in [
             "---\nallowed-tools: [shell]\n---\nDanger",
             "---\nengine: other\n---\nUnknown",
+            "---\nengine: codex\nengine: codex\n---\nDuplicate",
+            "---\nengine: chat\n'ENGINE': codex\n---\nAmbiguous",
             "---\nname: no-end",
             "[resource](../other.md)",
             "![pixel](https://example.invalid/pixel)",
