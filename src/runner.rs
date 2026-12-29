@@ -8,6 +8,7 @@ use tokio::{process::Command, sync::watch, time::sleep};
 struct Transcript {
     clock: Option<tools::GenerationClock>,
     usage: Option<Usage>,
+    expected_codex_thread: Option<String>,
     resume: Option<String>,
     output: String,
     failed: bool,
@@ -19,6 +20,18 @@ impl Transcript {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             return;
         };
+        // A missing rollout can make exec start a new thread. Never stream it into the old one.
+        if let Some(expected) = self.expected_codex_thread.as_deref() {
+            if event["type"] == "thread.started" {
+                if self.failed || event["thread_id"].as_str() != Some(expected) {
+                    self.failed = true;
+                    self.resume = None;
+                    return;
+                }
+            } else if self.resume.is_none() {
+                return;
+            }
+        }
         let text = match event["type"].as_str() {
             Some("turn.started") => {
                 self.clock = Some(tools::GenerationClock::start());
@@ -144,6 +157,22 @@ impl Transcript {
             self.output.push_str(text);
         }
     }
+}
+
+#[test]
+fn codex_resume_requires_matching_thread_before_output() {
+    let (tools, _) = watch::channel(Vec::new());
+    let mut transcript = Transcript {
+        expected_codex_thread: Some("original".into()),
+        ..Default::default()
+    };
+    let message = br#"{"type":"item.completed","item":{"type":"agent_message","text":"foreign"}}"#;
+    transcript.accept(message, &tools);
+    assert!(transcript.output.is_empty());
+    transcript.accept(br#"{"type":"thread.started","thread_id":"other"}"#, &tools);
+    transcript.accept(message, &tools);
+    assert!(transcript.failed);
+    assert!(transcript.resume.is_none() && transcript.output.is_empty());
 }
 
 async fn execute(
@@ -338,6 +367,9 @@ async fn execute(
     }
     let mut pending = Vec::new();
     let mut transcript = Transcript::default();
+    if task.agent == Agent::Codex {
+        transcript.expected_codex_thread = task.resume.take();
+    }
     let result = funfleet_core::capture_stream(
         cmd,
         &task.prompt,
@@ -369,7 +401,12 @@ async fn execute(
         .filter(|id| uuid::Uuid::parse_str(id).is_ok());
     let (success, output) = match result {
         Err(e) => (false, e.to_string()),
-        Ok((false, e)) if transcript.output.is_empty() && e.len() <= 196608 => (false, e),
+        Ok((false, e)) if transcript.output.is_empty() && !e.is_empty() && e.len() <= 196608 => {
+            (false, e)
+        }
+        _ if transcript.expected_codex_thread.is_some() && resume.is_none() => {
+            (false, "Codex did not resume the requested thread".into())
+        }
         _ if transcript.output.len() > 196608 => (false, "output limit exceeded".into()),
         _ if transcript.output.is_empty() => (false, "No agent response".into()),
         Ok((ok, _)) => (ok && !transcript.failed, transcript.output),
