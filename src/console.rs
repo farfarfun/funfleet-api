@@ -871,10 +871,20 @@ impl Console {
 }
 
 impl Console {
-    async fn pick_local_session(&self) -> Result<Option<String>, Error> {
+    pub async fn list_local_sessions_json(&self) -> Result<(), Error> {
+        if self.peer {
+            return Err("resume requires console credentials".into());
+        }
+        self.pick_local_session(true).await?;
+        Ok(())
+    }
+
+    async fn pick_local_session(&self, json_lines: bool) -> Result<Option<String>, Error> {
         use std::io::IsTerminal;
         let machine: Value = serde_json::from_str(&runner::runner_control(None, false).await?)?;
-        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let interactive =
+            !json_lines && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let mut listed = 0;
         let mut search = String::new();
         let mut offset = 0;
         loop {
@@ -889,28 +899,52 @@ impl Console {
                 {
                     continue;
                 }
-                if interactive {
-                    let id = row["thread"].as_str().ok_or("missing session ID")?;
-                    choices.push(id);
-                    println!(
-                        "{}. {}  {}  {}  {}",
-                        choices.len(),
-                        row["title"],
-                        row["workspace"],
-                        row["agent"],
-                        row["thread"]
-                    );
-                } else {
+                if json_lines {
                     println!(
                         "{}",
                         json!({"id":row["thread"],"agent":row["agent"],"workspace":row["workspace"],"title":row["title"]})
                     );
+                    continue;
                 }
+                let id = row["thread"].as_str().ok_or("missing session ID")?;
+                choices.push(id);
+                listed += 1;
+                let number = if interactive { choices.len() } else { listed };
+                let state = if row["agentState"]["controlledByUser"] == true {
+                    "local"
+                } else if row["active"] == 1 {
+                    "remote"
+                } else {
+                    "inactive"
+                };
+                let name = row["title"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id);
+                println!(
+                    "{number}. {:8} {state:8} {}  {}  {}",
+                    row["agent"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .escape_debug()
+                        .to_string(),
+                    name.escape_debug(),
+                    row["workspace"].as_str().unwrap_or_default().escape_debug(),
+                    id.escape_debug()
+                );
             }
             let more = sessions.len() == 40;
             if !interactive || (choices.is_empty() && more) {
                 if !more {
-                    return Ok(None);
+                    if json_lines {
+                        return Ok(None);
+                    }
+                    return Err(if listed == 0 {
+                        "No resumable sessions found for this machine"
+                    } else {
+                        "Run: funfleet resume <session-id>"
+                    }
+                    .into());
                 }
                 offset += 40;
                 continue;
@@ -954,7 +988,7 @@ impl Console {
         let id = if let Some(id) = id {
             id
         } else {
-            picked = self.pick_local_session().await?;
+            picked = self.pick_local_session(false).await?;
             let Some(id) = picked.as_deref() else {
                 return Ok(());
             };
