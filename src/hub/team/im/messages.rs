@@ -34,6 +34,9 @@ struct Message {
     #[serde(default)]
     skills: Vec<String>,
     generation: Option<i64>,
+    // A delivery precondition, not part of the message's idempotency hash.
+    #[serde(skip_serializing)]
+    room_version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<agents::Limits>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,6 +254,11 @@ fn post_human(db: &Connection, a: &Actor, r: &str, origin: &str, mut m: Message)
     }
     let (mid, new) = insert(db, r, sender, &m, "text", None)?;
     if new {
+        // An acknowledged send can be retried after a join. A new send
+        // from the old audience must roll back before binding or enqueueing.
+        if m.room_version.is_some_and(|v| v != acc.version) {
+            return Err(STALE);
+        }
         if m.discussion_id.is_some() || m.discussion_generation.is_some() {
             if m.text.len() > 2048
                 || !m.mentions.is_empty()
