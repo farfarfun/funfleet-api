@@ -269,7 +269,7 @@ async fn snapshot(
         .map_err(|_| INTERNAL)?;
     let mut machines = query(
         &db,
-        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'opencodeModels',opencode_models,'antigravityModels',agy_models,'dshModels',dsh_models,'kimiModels',kimi_models,'copilotModels',copilot_models,'grokModels',grok_models,'supervisedRestart',json(iif(supervised_instance IS NULL,'false','true')),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'opencodeModels',opencode_models,'antigravityModels',agy_models,'dshModels',dsh_models,'kimiModels',kimi_models,'kimiQuota',kimi_quota,'copilotModels',copilot_models,'grokModels',grok_models,'supervisedRestart',json(iif(supervised_instance IS NULL,'false','true')),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     for machine in &mut machines {
