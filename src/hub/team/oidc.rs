@@ -2,7 +2,7 @@ use super::*;
 use axum::Form;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use openidconnect::{
-    ClientId, IssuerUrl, Nonce, PkceCodeChallenge,
+    AccessToken, AccessTokenHash, ClientId, IssuerUrl, Nonce, PkceCodeChallenge,
     core::{CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm},
 };
 use std::str::FromStr;
@@ -197,24 +197,32 @@ impl Team {
                     .get(format!("{}/.well-known/jwks", self.oidc.issuer)),
             )
             .await?;
-            let count = set["keys"]
+            let mut matching = set["keys"]
                 .as_array()
                 .ok_or(INVALID)?
                 .iter()
-                .filter(|k| {
-                    k["kid"] == kid
-                        && k["kty"] == "RSA"
-                        && k.get("use").is_none_or(|v| v == "sig")
-                        && k.get("alg").is_none_or(|v| v == "RS256")
-                })
-                .count();
-            if count == 1 {
-                return Ok(set);
+                .filter(|k| k["kid"] == kid);
+            if let Some(key) = matching.next() {
+                if matching.next().is_some()
+                    || key["kty"] != "RSA"
+                    || key.get("use").is_some_and(|v| v != "sig")
+                    || key.get("alg").is_some_and(|v| v != "RS256")
+                    || key.get("key_ops").is_some_and(|v| {
+                        v.as_array()
+                            .is_none_or(|ops| !ops.iter().any(|op| op == "verify"))
+                    })
+                {
+                    return Err(INVALID);
+                }
+                // Give both verifiers only the key whose usage was checked.
+                return Ok(json!({"keys":[key]}));
             }
         }
         Err(INVALID)
     }
-    async fn user_info(&self, access: &str, subject: &str) -> Res<String> {
+    // None denotes explicit suspension of this subject. A 401 alone only
+    // establishes that the particular access token is no longer valid.
+    async fn user_info(&self, access: &str, subject: &str) -> Res<Option<String>> {
         let info = fetch(
             self.client
                 .get(format!("{}/api/userinfo", self.oidc.issuer))
@@ -222,18 +230,26 @@ impl Team {
         )
         .await?;
         if info["sub"] != subject
-            || info["isForbidden"] == true
-            || info["disabled"] == true
-            || info["active"] == false
+            || info
+                .get("iss")
+                .is_some_and(|v| v.as_str() != Some(&self.oidc.issuer))
+            || info
+                .get("aud")
+                .is_some_and(|v| !audience(v, &self.oidc.client))
         {
             return Err(INVALID);
         }
-        Ok(info["name"]
-            .as_str()
-            .or(info["preferred_username"].as_str())
-            .filter(|s| valid_name(s, 128))
-            .unwrap_or("FunFleet")
-            .to_owned())
+        if info["isForbidden"] == true || info["disabled"] == true || info["active"] == false {
+            return Ok(None);
+        }
+        Ok(Some(
+            info["name"]
+                .as_str()
+                .or(info["preferred_username"].as_str())
+                .filter(|s| valid_name(s, 128))
+                .unwrap_or("FunFleet")
+                .to_owned(),
+        ))
     }
     pub(super) async fn check_upstream(&self, a: &Actor, path: &str) -> Res<()> {
         let sensitive = path.starts_with("/api/v2/projects")
@@ -247,6 +263,11 @@ impl Team {
             || path.starts_with("/api/v2/memories")
             || path.starts_with("/api/v2/proposals")
             || path.starts_with("/api/v2/spaces")
+            || path == "/api/v2/conversations"
+            || path.contains("/invites")
+            || path.contains("/members/")
+            || path.ends_with("/members")
+            || path.ends_with("/transfer")
             || path.ends_with("/export")
             || path.starts_with("/api/v2/legacy");
         let data = self.read(a, |db| {
@@ -271,7 +292,7 @@ impl Team {
             return Ok(());
         }
         match self.user_info(&access, &subject).await {
-            Ok(_) => self.tx(a, |db| {
+            Ok(Some(_)) => self.tx(a, |db| {
                 db.execute(
                     "UPDATE upstream_tokens SET checked=unixepoch() WHERE session=?1",
                     [&a.session],
@@ -279,10 +300,17 @@ impl Team {
                 .map_err(sql)?;
                 Ok(())
             }),
+            Ok(None) => {
+                self.tx(a, |db| {
+                    projects::revoke_grants(db, &a.user)?;
+                    audit(db, a, "auth.suspended", &a.user)
+                })?;
+                Err(INVALID)
+            }
             Err(INVALID) => {
-                self.system(|db|{
-                    db.execute("UPDATE login_sessions SET revoked=unixepoch() WHERE user=?1 AND revoked IS NULL",[&a.user]).map_err(sql)?;
-                    audit(db,a,"auth.revoked",&a.user)
+                self.tx(a, |db| {
+                    revoke_device(db, &a.user, &a.session)?;
+                    audit(db, a, "auth.revoked", &a.user)
                 })?;
                 Err(INVALID)
             }
@@ -339,16 +367,30 @@ impl Team {
             .decode(raw.split('.').nth(1).ok_or(INVALID)?)
             .map_err(|_| INVALID)?;
         let body: Value = serde_json::from_slice(&body).map_err(|_| INVALID)?;
-        let sid = body["sid"]
-            .as_str()
-            .filter(|v| valid_name(v, 512))
-            .map(str::to_owned);
+        let sid = optional_id(&body, "sid")?.map(str::to_owned);
         let access = response["access_token"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or(INVALID)?
             .to_owned();
-        let name = self.user_info(&access, &subject).await?;
+        if response["token_type"]
+            .as_str()
+            .is_none_or(|s| !s.eq_ignore_ascii_case("Bearer"))
+        {
+            return Err(INVALID);
+        }
+        if let Some(expected) = claims.access_token_hash() {
+            let actual = AccessTokenHash::from_token(
+                &AccessToken::new(access.clone()),
+                token.signing_alg().map_err(|_| INVALID)?,
+                token.signing_key(&verifier).map_err(|_| INVALID)?,
+            )
+            .map_err(|_| INVALID)?;
+            if &actual != expected {
+                return Err(INVALID);
+            }
+        }
+        let name = self.user_info(&access, &subject).await?.ok_or(INVALID)?;
         let expires = claims.expiration().timestamp().min(now() + LIFE).min(
             now()
                 + response["expires_in"]
@@ -482,7 +524,16 @@ async fn finish(team: &Team, h: &HeaderMap, q: Callback) -> Res<(String, i64)> {
     let code = q.code.filter(|s| valid_name(s, 8192)).ok_or(INVALID)?;
     let identity = team.exchange(&flow, &code).await?;
     let token = secret();
-    team.system(|db| enroll(db, &team.oidc.issuer, &identity, &flow, &token))?;
+    let old = cookie(h, team.cookie_name())
+        .filter(|v| v.len() == 64)
+        .map(digest);
+    team.system(|db| {
+        // Roll back the replacement too if invitation acceptance or login fails.
+        if let Some(old) = old {
+            db.execute("UPDATE login_sessions SET revoked=unixepoch() WHERE session=?1 AND space IS NULL AND revoked IS NULL",[old]).map_err(sql)?;
+        }
+        enroll(db, &team.oidc.issuer, &identity, &flow, &token)
+    })?;
     Ok((token, identity.expires - now()))
 }
 async fn callback(
@@ -502,6 +553,16 @@ async fn callback(
 #[derive(Deserialize)]
 struct LogoutToken {
     logout_token: String,
+}
+fn optional_id<'a>(v: &'a Value, key: &str) -> Res<Option<&'a str>> {
+    v.get(key)
+        .map(|value| value.as_str().filter(|s| valid_name(s, 512)).ok_or(INVALID))
+        .transpose()
+}
+fn audience(v: &Value, client: &str) -> bool {
+    v == client
+        || v.as_array()
+            .is_some_and(|list| list.len() == 1 && list[0] == client)
 }
 async fn backchannel(State(team): State<Arc<Team>>, Form(body): Form<LogoutToken>) -> Reply {
     let raw = &body.logout_token;
@@ -525,9 +586,10 @@ async fn backchannel(State(team): State<Arc<Team>>, Form(body): Form<LogoutToken
         .as_str()
         .filter(|s| valid_name(s, 512))
         .ok_or(INVALID)?;
-    let sid = v["sid"].as_str().filter(|s| valid_name(s, 512));
-    let sub = v["sub"].as_str().filter(|s| valid_name(s, 512));
+    let sid = optional_id(&v, "sid")?;
+    let sub = optional_id(&v, "sub")?;
     if (sid.is_none() && sub.is_none())
+        || !audience(&v["aud"], &team.oidc.client)
         || v.get("nonce").is_some()
         || v["iat"]
             .as_i64()
@@ -554,7 +616,7 @@ async fn me(State(team): State<Arc<Team>>, a: Actor) -> Reply {
             WHERE s.session=?1",[&a.session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(sql)?;
         let spaces=query(db,"SELECT json_object('id',p.id,'name',p.name,'role',m.role) FROM space_members m
             JOIN spaces p ON p.id=m.space JOIN login_sessions s ON s.user=m.user WHERE s.session=?1 AND (s.space IS NULL OR s.space=m.space) ORDER BY p.id",[&a.session])?;
-        Ok(Json(json!({"id":a.user,"name":name,"space":a.space,"role":a.role,"spaces":spaces,"session":session,"expires_at":expires})))
+        Ok(Json(json!({"id":a.user,"name":name,"space":a.space,"role":a.role,"spaces":spaces,"session":session,"expires_at":expires,"server_time":now()})))
     })
 }
 async fn devices(State(team): State<Arc<Team>>, a: Actor) -> Reply {
