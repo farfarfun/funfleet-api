@@ -245,23 +245,34 @@ pub(super) async fn webhook(
         text.to_owned()
     } else {
         let target = bound(&registry, &db, chat)?;
-        if command == Some("/notify_off") {
-            db.execute("DELETE FROM telegram_notices WHERE chat=?1", [chat])
-                .map_err(|_| INTERNAL)?;
+        if matches!(command, Some("/notify_on" | "/notify_off")) {
+            let (stamp, identity, reply) = if command == Some("/notify_off") {
+                (String::new(), String::new(), "已关闭任务提醒。")
+            } else if let (Some(hub), Some(bot)) = (target, bot) {
+                (
+                    scope(hub),
+                    bot.identity,
+                    "已开启当前空间的完成、审批和问答提醒。发送 /notify_off 关闭。",
+                )
+            } else {
+                return Ok(ignore);
+            };
+            let Some(issued) = message["date"].as_i64().filter(|t| *t > 0) else {
+                return Ok(ignore);
+            };
+            // Keep the opt-out timestamp. Telegram may deliver updates out of order
+            // and randomizes update IDs after a week of inactivity.
+            if db.execute(
+                "INSERT INTO telegram_notices(chat,scope,bot,issued,last_update) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(chat) DO UPDATE SET scope=excluded.scope,bot=excluded.bot,
+                   issued=excluded.issued,last_update=excluded.last_update
+                 WHERE (issued,last_update)<(excluded.issued,excluded.last_update)",
+                params![chat, stamp, identity, issued, id],
+            ).map_err(|_| INTERNAL)? == 0 {
+                return Ok(ignore);
+            }
             return Ok(Json(
-                json!({"method":"sendMessage","chat_id":chat,"text":"已关闭任务提醒。"}),
-            ));
-        }
-        if command == Some("/notify_on")
-            && let (Some(hub), Some(bot)) = (target, bot)
-        {
-            db.execute(
-                "INSERT OR REPLACE INTO telegram_notices VALUES(?1,?2,?3)",
-                params![chat, scope(hub), bot.identity],
-            )
-            .map_err(|_| INTERNAL)?;
-            return Ok(Json(
-                json!({"method":"sendMessage","chat_id":chat,"text":"已开启当前空间的完成、审批和问答提醒。发送 /notify_off 关闭。"}),
+                json!({"method":"sendMessage","chat_id":chat,"text":reply}),
             ));
         }
         drop(db);
