@@ -21,6 +21,7 @@ const INVALID: StatusCode = StatusCode::UNAUTHORIZED;
 const LIMITED: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 
 pub(super) use delivery::{enqueue, leave, start};
+pub(super) use pairing::suspend_user;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("channels/schema.sql"))?;

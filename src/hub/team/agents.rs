@@ -78,6 +78,32 @@ pub(super) fn interrupt(db: &Connection, r: &str, reason: &str) -> Res<()> {
     Ok(())
 }
 
+pub(super) fn interrupt_user(db: &Connection, user: &str) -> Res<()> {
+    // Only the initiator and explicit contributors delegate a turn. Sharing a
+    // room with a suspended account must not stop other topics in that room.
+    let mut stmt = db
+        .prepare(
+            "UPDATE im_discussions
+             SET status=CASE WHEN status='running' THEN 'stopping' ELSE 'cancelled' END,
+                 generation=generation+1,reason='AUTHORIZATION_CHANGED',preview=NULL
+             WHERE status IN('queued','running') AND (initiator=?1 OR EXISTS(
+                 SELECT 1 FROM im_discussion_inputs i JOIN im_messages m ON m.id=i.message
+                 WHERE i.discussion=im_discussions.id AND i.generation=im_discussions.generation
+                 AND m.author_kind='user' AND m.author=?1))
+             RETURNING room",
+        )
+        .map_err(sql)?;
+    let rooms = stmt
+        .query_map([user], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(sql)?;
+    for room in rooms {
+        im::event(db, &room, "discussion", None)?;
+    }
+    Ok(())
+}
+
 pub(super) fn invalidate_source(db: &Connection, a: &Actor, r: &str, mid: &str) -> Res<()> {
     sources::invalidate(db, a, "message", mid)?;
     interrupt(db, r, "SOURCE_CHANGED")

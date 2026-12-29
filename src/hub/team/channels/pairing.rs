@@ -195,7 +195,7 @@ pub(super) async fn finish(State(team): State<Arc<Team>>, Json(input): Json<Fini
         db.execute(
             "INSERT INTO channel_connections(id,app,scope,space,user,subject,account,session)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(id) DO UPDATE SET session=excluded.session",
+             ON CONFLICT(id) DO UPDATE SET session=excluded.session,created=excluded.created",
             params![
                 connection,
                 cfg.app,
@@ -229,9 +229,8 @@ fn revoke(db: &Connection, link: &Link) -> Res<()> {
     }
 }
 
-pub(super) fn disconnect(db: &Connection, link: &Link) -> Res<()> {
-    revoke(db, link)?;
-    delivery::cancel(db, &link.id, "unlinked")?;
+fn clear_grants(db: &Connection, link: &Link, reason: &str) -> Res<()> {
+    delivery::cancel(db, &link.id, reason)?;
     db.execute("DELETE FROM channel_routes WHERE connection=?1", [&link.id])
         .map_err(sql)?;
     db.execute(
@@ -244,6 +243,37 @@ pub(super) fn disconnect(db: &Connection, link: &Link) -> Res<()> {
         params![link.scope, link.who],
     )
     .map_err(sql)?;
+    Ok(())
+}
+
+pub(in crate::hub::team) fn suspend_user(db: &Connection, user: &str) -> Res<()> {
+    // Keep the verified identity bound and visible for explicit unlinking.
+    // The session has already been revoked. No platform configuration or
+    // network access is needed to cancel a paused connection's permissions.
+    db.execute("DELETE FROM channel_pairings WHERE user=?1", [user])
+        .map_err(sql)?;
+    let connections = rows(
+        db,
+        "SELECT id FROM channel_connections WHERE user=?1 AND active=1",
+        [user],
+        |row| row.get::<_, String>(0),
+    )?;
+    for id in connections {
+        let link = Link::load(db, &id)?;
+        clear_grants(db, &link, "account_suspended")?;
+        db.execute(
+            "UPDATE channel_bots SET active=0,started=max(started,unixepoch())
+             WHERE scope=?1 AND subject=?2",
+            params![link.scope, link.who],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+pub(super) fn disconnect(db: &Connection, link: &Link) -> Res<()> {
+    revoke(db, link)?;
+    clear_grants(db, link, "unlinked")?;
     db.execute(
         "DELETE FROM channel_bots WHERE scope=?1 AND subject=?2",
         params![link.scope, link.who],

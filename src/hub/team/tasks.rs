@@ -276,16 +276,48 @@ pub(super) fn invalidate_agent(db: &Connection, room: &str, agent: &str) -> Res<
         params![room, agent],
     )
     .map_err(sql)?;
-    let mut stmt = db.prepare(
+    stop_tasks(
+        db,
         "SELECT id FROM team_tasks WHERE room=?1 AND agent=?2 AND state IN('queued','waiting','running')",
-    ).map_err(sql)?;
+        params![room, agent],
+        "CONFIGURATION_CHANGED",
+    )
+}
+
+pub(super) fn invalidate_user(db: &Connection, user: &str) -> Res<()> {
+    db.execute(
+        "UPDATE team_proposals SET expires=0 WHERE user=?1 AND expires>unixepoch()
+         AND NOT EXISTS(SELECT 1 FROM team_tasks WHERE proposal=team_proposals.id)",
+        [user],
+    )
+    .map_err(sql)?;
+    db.execute(
+        "UPDATE task_publications SET expires=0 WHERE user=?1 AND message IS NULL",
+        [user],
+    )
+    .map_err(sql)?;
+    stop_tasks(
+        db,
+        "SELECT id FROM team_tasks WHERE user=?1 AND state IN('queued','waiting','running')",
+        [user],
+        "AUTHORIZATION_CHANGED",
+    )
+}
+
+fn stop_tasks(
+    db: &Connection,
+    select: &str,
+    filters: impl rusqlite::Params,
+    reason: &str,
+) -> Res<()> {
+    let mut stmt = db.prepare(select).map_err(sql)?;
     let ids = stmt
-        .query_map(params![room, agent], |row| row.get::<_, String>(0))
+        .query_map(filters, |row| row.get::<_, String>(0))
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
     for id in ids {
-        task(db, &id)?.stop(db, "CONFIGURATION_CHANGED")?;
+        task(db, &id)?.stop(db, reason)?;
     }
     Ok(())
 }

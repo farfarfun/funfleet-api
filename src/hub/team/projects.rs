@@ -104,25 +104,85 @@ async fn status(
     Path(user): Path<String>,
     Json(s): Json<Status>,
 ) -> Reply {
-    team.tx(&a,|db|{
+    team.tx(&a, |db| {
         manager(&a.role)?;
-        require_recent(db,&a)?;
+        require_recent(db, &a)?;
         // Only the installation owner can disable an account spanning multiple spaces.
-        let role:String=db.query_row("SELECT role FROM space_members WHERE space=?1 AND user=?2",params![a.space,user],|r|r.get(0))
-            .optional().map_err(sql)?.ok_or(MISSING)?;
-        if role=="owner"||a.user==user|| (role=="admin"&&a.role!="owner") ||
-            ((a.space!="default"||a.role!="owner") && db.query_row("SELECT EXISTS(SELECT 1 FROM space_members WHERE user=?1 AND space!=?2)",params![user,a.space],|r|r.get::<_,bool>(0)).map_err(sql)?){
+        let role: String = db
+            .query_row(
+                "SELECT role FROM space_members WHERE space=?1 AND user=?2",
+                params![a.space, user],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .ok_or(MISSING)?;
+        if role == "owner"
+            || a.user == user
+            || (role == "admin" && a.role != "owner")
+            || ((a.space != "default" || a.role != "owner")
+                && db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM space_members WHERE user=?1 AND space!=?2)",
+                        params![user, a.space],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(sql)?)
+        {
             return Err(FORBIDDEN);
         }
-        db.execute("UPDATE users SET enabled=?1 WHERE id=?2",params![s.enabled,user]).map_err(sql)?;
-        if !s.enabled{
-            db.execute("UPDATE login_sessions SET revoked=unixepoch() WHERE user=?1 AND revoked IS NULL",[&user]).map_err(sql)?;
-            db.execute("UPDATE invitations SET revoked=1 WHERE issuer=?1",[&user]).map_err(sql)?;
-            db.execute("DELETE FROM upstream_tokens WHERE session IN(SELECT session FROM login_sessions WHERE user=?1)",[&user]).map_err(sql)?;
+        db.execute(
+            "UPDATE users SET enabled=?1 WHERE id=?2",
+            params![s.enabled, user],
+        )
+        .map_err(sql)?;
+        if !s.enabled {
+            revoke_grants(db, &user)?;
         }
-        audit(db,&a,if s.enabled{"user.enable"}else{"user.disable"},&user)?;
+        audit(
+            db,
+            &a,
+            if s.enabled {
+                "user.enable"
+            } else {
+                "user.disable"
+            },
+            &user,
+        )?;
         Ok(Json(json!({"enabled":s.enabled})))
     })
+}
+
+// Account-wide suspension, not sign-out of an individual device. The caller
+// decides account status and records the cause in the same transaction.
+pub(super) fn revoke_grants(db: &Connection, user: &str) -> Res<()> {
+    db.execute(
+        "UPDATE login_sessions SET revoked=unixepoch() WHERE user=?1 AND revoked IS NULL",
+        [user],
+    )
+    .map_err(sql)?;
+    db.execute(
+        "DELETE FROM upstream_tokens WHERE session IN(SELECT session FROM login_sessions WHERE user=?1)",
+        [user],
+    )
+    .map_err(sql)?;
+    db.execute("UPDATE invitations SET revoked=1 WHERE issuer=?1", [user])
+        .map_err(sql)?;
+    // Room owners are the sole issuers. Keep used invites and published files
+    // so that suspending an account cannot alter existing members' history.
+    db.execute(
+        "DELETE FROM im_invites WHERE used_by IS NULL AND room IN(SELECT id FROM im_rooms WHERE owner=?1)",
+        [user],
+    )
+    .map_err(sql)?;
+    db.execute(
+        "DELETE FROM im_attachments WHERE uploader=?1 AND message IS NULL",
+        [user],
+    )
+    .map_err(sql)?;
+    channels::suspend_user(db, user)?;
+    agents::interrupt_user(db, user)?;
+    tasks::invalidate_user(db, user)
 }
 
 fn may_invite(db: &Connection, a: &Actor, project: Option<&str>, role: &str) -> Res<()> {
