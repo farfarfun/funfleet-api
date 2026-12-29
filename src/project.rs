@@ -10,6 +10,9 @@ pub(super) enum View {
     PiModels,
     ClaudeModels,
     KimiModels,
+    GrokModels {
+        workspace: String,
+    },
     OpencodeModels {
         workspace: String,
     },
@@ -193,7 +196,8 @@ pub(super) async fn read(
         return result;
     }
     let alias = match &request.view {
-        View::OpencodeModels { workspace }
+        View::GrokModels { workspace }
+        | View::OpencodeModels { workspace }
         | View::ForkSnapshot { workspace, .. }
         | View::LocalHistory { workspace, .. }
         | View::File { workspace, .. }
@@ -244,6 +248,7 @@ pub(super) async fn read(
     let catalog_agent = match request.view {
         View::ClaudeModels => Some(Agent::Claude),
         View::PiModels => Some(Agent::Pi),
+        View::GrokModels { .. } => Some(Agent::Grok),
         View::KimiModels => Some(Agent::Kimi),
         _ => None,
     };
@@ -254,6 +259,20 @@ pub(super) async fn read(
                 match agent {
                     Agent::Claude => runner::claude_models().await,
                     Agent::Kimi => kimi_models().await,
+                    Agent::Grok => {
+                        let mut cmd = runner::agent_command(agent);
+                        cmd.current_dir(root)
+                            .arg("--cwd")
+                            .arg(root)
+                            .arg("models")
+                            .env("NO_COLOR", "1");
+                        let (ok, raw) =
+                            funfleet_core::capture(cmd, "", 196608, Duration::from_secs(8)).await?;
+                        if !ok {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        Ok(json!(grok_models(&raw)).to_string())
+                    }
                     _ => pi::models(root).await,
                 }
             })
@@ -326,6 +345,7 @@ pub(super) async fn read(
         View::Paths { .. }
         | View::ForkSnapshot { .. }
         | View::OpencodeModels { .. }
+        | View::GrokModels { .. }
         | View::KimiModels
         | View::ClaudeModels
         | View::PiModels
@@ -1079,7 +1099,7 @@ async fn kimi_models() -> std::io::Result<String> {
     let data: Value = serde_json::from_str(&raw)?;
     let mut entries = Vec::new();
     if let Some(rows) = data.as_array() {
-        return Ok(json!(kimi_catalog(rows)).to_string());
+        return Ok(json!(model_aliases(Agent::Kimi, rows)).to_string());
     }
     if let Some(models) = data["models"].as_object() {
         for (alias, entry) in models {
@@ -1088,17 +1108,17 @@ async fn kimi_models() -> std::io::Result<String> {
             }
         }
     }
-    Ok(json!(kimi_catalog(&entries)).to_string())
+    Ok(json!(model_aliases(Agent::Kimi, &entries)).to_string())
 }
 
-pub(super) fn kimi_catalog(rows: &[Value]) -> Vec<Value> {
+pub(super) fn model_aliases(agent: Agent, rows: &[Value]) -> Vec<Value> {
     rows.iter()
         .filter_map(|item| {
             ["modelId", "alias", "id"]
                 .into_iter()
                 .find_map(|k| item[k].as_str())
         })
-        .filter(|id| hub::valid_agent_model(Agent::Kimi, id))
+        .filter(|id| hub::valid_agent_model(agent, id))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .take(512)
@@ -1109,11 +1129,39 @@ pub(super) fn kimi_catalog(rows: &[Value]) -> Vec<Value> {
 #[test]
 fn kimi_only_returns_model_aliases() {
     assert_eq!(
-        kimi_catalog(&[
-            json!({"alias":"demo","apiKey":"hidden","baseURL":"private"}),
-            json!({"id":"demo"}),
-            json!({"id":"../private"})
-        ]),
+        model_aliases(
+            Agent::Kimi,
+            &[
+                json!({"alias":"demo","apiKey":"hidden","baseURL":"private"}),
+                json!({"id":"demo"}),
+                json!({"id":"../private"})
+            ]
+        ),
         [json!({"modelId":"demo"})]
+    );
+}
+
+fn grok_models(output: &str) -> Vec<Value> {
+    let mut listing = false;
+    let mut rows = Vec::new();
+    for line in output.lines().map(str::trim) {
+        if line == "Available models:" {
+            listing = true;
+        } else if let Some(id) = line.strip_prefix("Default model:") {
+            rows.push(json!({"modelId":id.trim()}));
+        } else if listing && let Some(id) = line.strip_prefix('*') {
+            rows.push(json!({"modelId":id.trim_end_matches(" (default)").trim()}));
+        }
+    }
+    model_aliases(Agent::Grok, &rows)
+}
+
+#[test]
+fn grok_model_list_ignores_unrelated_text() {
+    assert_eq!(
+        grok_models(
+            "* hidden\nDefault model: test\nAvailable models:\n * test (default)\n * other\n * ../invalid"
+        ),
+        [json!({"modelId":"other"}), json!({"modelId":"test"})]
     );
 }

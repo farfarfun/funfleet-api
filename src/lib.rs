@@ -163,6 +163,8 @@ struct Poll {
     #[serde(default)]
     kimi_models: bool,
     #[serde(default)]
+    grok_models: bool,
+    #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,
     version: Option<String>,
