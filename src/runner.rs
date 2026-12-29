@@ -764,6 +764,24 @@ pub async fn runner_control(stop: Option<&str>, list: bool) -> Result<String, Er
     })
 }
 
+pub fn auth_status() -> Result<String, Error> {
+    let (_, url) = connection()?;
+    let configured = |key: &str| {
+        if env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+            "set (environment)"
+        } else {
+            "missing"
+        }
+    };
+    Ok(format!(
+        "Direct Connect Status\nFUNFLEET_URL: {}\nFUNFLEET_TOKEN: {}\nFUNFLEET_RUNNER_TOKEN: {}\nFUNFLEET_PEER_TOKEN: {}",
+        url.origin().ascii_serialization(),
+        configured("FUNFLEET_TOKEN"),
+        configured("FUNFLEET_RUNNER_TOKEN"),
+        configured("FUNFLEET_PEER_TOKEN")
+    ))
+}
+
 pub async fn doctor() -> Result<String, Error> {
     let (client, base) = connection()?;
     let healthy = client
