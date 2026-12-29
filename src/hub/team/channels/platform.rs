@@ -1,7 +1,7 @@
 //! Official HTTP endpoints only. A loopback substitute exists exclusively in
 //! the Hub's debug-only, explicitly enabled test mode.
 use super::*;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::engine::general_purpose::STANDARD;
 use reqwest::{RequestBuilder, Url};
 use ring::hmac;
 use std::time::Duration;
