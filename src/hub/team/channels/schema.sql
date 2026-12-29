@@ -11,6 +11,12 @@ CREATE TABLE IF NOT EXISTS channel_limits(
 CREATE TABLE IF NOT EXISTS channel_proofs(
     scope TEXT NOT NULL,proof TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(scope,proof)
 );
+-- A short-lived cutoff, not an identity binding. An empty subject_hash
+-- applies to the entire app, including people who never completed pairing.
+CREATE TABLE IF NOT EXISTS channel_revocations(
+    scope TEXT NOT NULL,subject_hash TEXT NOT NULL,revoked_at INTEGER NOT NULL,
+    PRIMARY KEY(scope,subject_hash)
+);
 CREATE TABLE IF NOT EXISTS channel_pairings(
     id TEXT PRIMARY KEY,app TEXT NOT NULL,scope TEXT NOT NULL,space TEXT NOT NULL,
     subject TEXT NOT NULL,code TEXT UNIQUE NOT NULL,proof TEXT UNIQUE NOT NULL,

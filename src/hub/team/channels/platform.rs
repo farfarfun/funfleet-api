@@ -139,7 +139,7 @@ pub(super) fn decimal(value: &str) -> bool {
         && value.parse::<i64>().is_ok_and(|v| v > 0)
 }
 
-pub(super) fn telegram(auth: &str, key: &str) -> Res<(String, String)> {
+fn telegram(auth: &str, key: &str) -> Res<(String, String, Option<i64>)> {
     if auth.len() > 16384 || auth.contains(['#', '\r', '\n', '\t']) {
         return Err(INVALID);
     }
@@ -181,7 +181,7 @@ pub(super) fn telegram(auth: &str, key: &str) -> Res<(String, String)> {
         .get("auth_date")
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or(INVALID)?;
-    if !(now() - 300..=now() + 5).contains(&issued) {
+    if !(now() - PLATFORM_WINDOW..=now() + PLATFORM_SKEW).contains(&issued) {
         return Err(INVALID);
     }
     let user: Value =
@@ -191,7 +191,11 @@ pub(super) fn telegram(auth: &str, key: &str) -> Res<(String, String)> {
         .filter(|n| (1..=9007199254740991).contains(n) && user["is_bot"] != true)
         .ok_or(INVALID)?;
     // The canonical signature is invariant under query reordering/re-escaping.
-    Ok((who.to_string(), digest(&signature.to_ascii_lowercase())))
+    Ok((
+        who.to_string(),
+        digest(&signature.to_ascii_lowercase()),
+        Some(issued),
+    ))
 }
 
 pub(super) fn signed(headers: &HeaderMap, cfg: &App) -> Res<()> {
@@ -333,7 +337,11 @@ async fn ding_token(team: &Team, cfg: &App, key: &str) -> Result<String, Outcome
         .ok_or(Outcome::Permanent("application_denied"))
 }
 
-pub(super) async fn exchange(team: &Team, cfg: &App, grant: &str) -> Res<(String, String)> {
+pub(super) async fn exchange(
+    team: &Team,
+    cfg: &App,
+    grant: &str,
+) -> Res<(String, String, Option<i64>)> {
     let key = cfg.key()?;
     if cfg.provider == "telegram" {
         return telegram(grant, &key);
@@ -394,7 +402,7 @@ pub(super) async fn exchange(team: &Team, cfg: &App, grant: &str) -> Res<(String
     }
     .filter(|s| label(s))
     .ok_or(INVALID)?;
-    Ok((who, digest(grant)))
+    Ok((who, digest(grant), None))
 }
 
 pub(super) async fn notify(team: &Team, cfg: &App, job: &delivery::Dispatch) -> Outcome {

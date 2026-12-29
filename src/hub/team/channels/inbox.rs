@@ -175,12 +175,16 @@ fn target(
 }
 
 fn route(db: &Connection, cfg: &App, event: &Event) -> Res<&'static str> {
+    let revoked = revoked_since(db, &cfg.scope(), &event.who, event.date - PLATFORM_SKEW)?;
     if cfg.provider == "telegram" && !event.ambiguous {
         let start = matches!(
             event.text.split_whitespace().next(),
             Some("/start" | "/app")
         );
         if start || event.text.trim() == "/stop" {
+            if revoked {
+                return Ok("ignored");
+            }
             // Keep the last stop as a tombstone. A delayed command cannot turn
             // the bot back on or cancel a newer opt-in, even in the same second.
             let message_id = event.external.parse::<i64>().map_err(|_| BAD)?;
@@ -227,13 +231,14 @@ fn route(db: &Connection, cfg: &App, event: &Event) -> Res<&'static str> {
         .ok_or(DENIED)?;
     let link = Link::load(db, &cid)?;
     let a = link.valid(db, cfg)?;
-    if event.date
-        < db.query_row(
-            "SELECT created FROM channel_connections WHERE id=?1",
-            [&cid],
-            |r| r.get::<_, i64>(0),
-        )
-        .map_err(sql)?
+    if revoked
+        || event.date
+            < db.query_row(
+                "SELECT created FROM channel_connections WHERE id=?1",
+                [&cid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(sql)?
     {
         return Err(STALE);
     }
@@ -305,7 +310,7 @@ pub(super) async fn callback(
     if event.text.trim().is_empty() || event.text.len() > 16384 || event.text.contains('\0') {
         return Err(BAD);
     }
-    if !(now() - 300..=now() + 5).contains(&event.date) {
+    if !(now() - PLATFORM_WINDOW..=now() + PLATFORM_SKEW).contains(&event.date) {
         return Err(STALE);
     }
     limit(&team, "callback", &cfg.app, 60, 1)?;

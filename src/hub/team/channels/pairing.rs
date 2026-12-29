@@ -46,8 +46,10 @@ fn browser(db: &Connection, a: &Actor) -> Res<()> {
 pub(super) async fn begin(State(team): State<Arc<Team>>, Json(input): Json<Start>) -> Reply {
     let cfg = app(&input.app)?;
     limit(&team, "pair_start", &cfg.app, 60, 60)?;
+    let started = now();
     team.system(|db| available(db, &cfg))?;
-    let (subject, replay) = platform::exchange(&team, &cfg, &input.code).await?;
+    let (subject, replay, issued) = platform::exchange(&team, &cfg, &input.code).await?;
+    let earliest = issued.map_or(started, |time| started.min(time - PLATFORM_SKEW));
     // Short code for manual entry. The independent secret stays in memory
     // on the original device and is never placed in a link or QR code.
     let code = uuid::Uuid::new_v4().simple().to_string()[..16].to_uppercase();
@@ -55,6 +57,7 @@ pub(super) async fn begin(State(team): State<Arc<Team>>, Json(input): Json<Start
     let expires = now() + TTL;
     team.system(|db|{
         available(db,&cfg)?;
+        if revoked_since(db,&cfg.scope(),&subject,earliest)? {return Err(STALE);}
         db.execute("DELETE FROM channel_pairings WHERE expires<=unixepoch()",[]).map_err(sql)?;
         db.execute("DELETE FROM channel_proofs WHERE expires<=unixepoch()",[]).map_err(sql)?;
         if db.execute("INSERT OR IGNORE INTO channel_proofs(scope,proof,expires) VALUES(?1,?2,unixepoch()+900)",params![cfg.scope(),replay]).map_err(sql)?==0 {return Err(CONFLICT);}
@@ -260,6 +263,7 @@ pub(in crate::hub::team) fn suspend_user(db: &Connection, user: &str) -> Res<()>
     )?;
     for id in connections {
         let link = Link::load(db, &id)?;
+        record_revocation(db, &link.scope, Some(&link.who))?;
         clear_grants(db, &link, "account_suspended")?;
         db.execute(
             "UPDATE channel_bots SET active=0,started=max(started,unixepoch())
@@ -275,6 +279,7 @@ pub(super) fn revoke_app(db: &Connection, cfg: &App) -> Res<()> {
     // An administrator can withdraw the app's authority, but only the
     // verified user can release their platform identity for a new owner.
     let scope = cfg.scope();
+    record_revocation(db, &scope, None)?;
     let connections = rows(
         db,
         "SELECT id FROM channel_connections WHERE scope=?1 AND space=?2 AND active=1",
@@ -299,6 +304,7 @@ pub(super) fn revoke_app(db: &Connection, cfg: &App) -> Res<()> {
 
 fn disconnect(db: &Connection, link: &Link) -> Res<()> {
     revoke(db, link)?;
+    record_revocation(db, &link.scope, Some(&link.who))?;
     clear_grants(db, link, "unlinked")?;
     db.execute(
         "DELETE FROM channel_bots WHERE scope=?1 AND subject=?2",

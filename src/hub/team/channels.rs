@@ -19,6 +19,8 @@ const STALE: StatusCode = StatusCode::GONE;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INVALID: StatusCode = StatusCode::UNAUTHORIZED;
 const LIMITED: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+const PLATFORM_WINDOW: i64 = 300;
+const PLATFORM_SKEW: i64 = 5;
 
 pub(super) use delivery::{enqueue, leave, start};
 pub(super) use pairing::suspend_user;
@@ -206,6 +208,35 @@ fn available(db: &Connection, cfg: &App) -> Res<()> {
         cfg.webhook()?;
     }
     Ok(())
+}
+
+fn subject_hash(scope: &str, subject: &str) -> String {
+    digest(&json!([scope, subject]).to_string())
+}
+
+fn record_revocation(db: &Connection, scope: &str, subject: Option<&str>) -> Res<()> {
+    let hash = subject
+        .map(|who| subject_hash(scope, who))
+        .unwrap_or_default();
+    db.execute(
+        "INSERT INTO channel_revocations(scope,subject_hash,revoked_at) VALUES(?1,?2,unixepoch())
+         ON CONFLICT(scope,subject_hash) DO UPDATE SET revoked_at=max(revoked_at,excluded.revoked_at)",
+        params![scope, hash],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+// Compare the earliest possible creation second with both cutoffs. Commands
+// can arrive without a binding and a new owner must not inherit old drafts.
+fn revoked_since(db: &Connection, scope: &str, who: &str, earliest: i64) -> Res<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channel_revocations
+            WHERE scope=?1 AND subject_hash IN ('',?2) AND revoked_at>=?3)",
+        params![scope, subject_hash(scope, who), earliest],
+        |r| r.get(0),
+    )
+    .map_err(sql)
 }
 
 /// Called by active_device, including the transaction-time recheck. Do not

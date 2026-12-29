@@ -434,6 +434,11 @@ pub(in crate::hub::team) fn start(team: Arc<Team>) {
                         db.execute("DELETE FROM channel_drafts WHERE expires<=unixepoch()", [])
                             .map_err(sql)?;
                         db.execute(
+                            "DELETE FROM channel_revocations WHERE revoked_at<unixepoch()-?1",
+                            [PLATFORM_WINDOW + PLATFORM_SKEW],
+                        )
+                        .map_err(sql)?;
+                        db.execute(
                             "DELETE FROM channel_bots WHERE active=0 AND started<unixepoch()-300",
                             [],
                         )
