@@ -1697,6 +1697,7 @@ async fn request_inspection(
 }
 
 async fn poll(
+    axum::Extension(relay): axum::Extension<Option<devices::Relay>>,
     Tenant(hub): Tenant,
     axum::extract::State(registry): axum::extract::State<Registry>,
     h: HeaderMap,
@@ -1951,6 +1952,12 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
         }
         tx.commit().map_err(|_| INTERNAL)?;
         hub.notify();
+        if updated == 1
+            && report.success
+            && let Some(relay) = relay
+        {
+            relay.ready(&hub, &db, &report.id);
+        }
         return Ok(Json(Value::Null));
     }
     if let Some(progress) = request.progress {
@@ -2629,6 +2636,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
         .route("/api/v1/poll", post(poll))
+        .layer(axum::Extension(devices::Relay::configured(hub_id)?))
         .layer(axum::Extension(hub_id))
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));
