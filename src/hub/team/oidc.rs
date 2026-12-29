@@ -35,6 +35,8 @@ impl Config {
         let bootstrap = env::var("FUNFLEET_TEAM_BOOTSTRAP").ok();
         if !valid_name(&client, 256)
             || secret.len() < 16
+            || secret == client
+            || registry.contains_key(&secret)
             || bootstrap
                 .as_ref()
                 .is_some_and(|s| s.len() < 32 || s == &secret || registry.contains_key(s))

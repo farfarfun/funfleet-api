@@ -266,6 +266,30 @@ pub(super) fn visible(db: &Connection, a: &Actor, id: &str) -> Res<()> {
     t.bound_sources(db, a).map(|_| ())
 }
 
+// Disabling and immediately re-enabling a binding must never revive an
+// earlier review or approval between successive Runner heartbeats.
+pub(super) fn invalidate_agent(db: &Connection, room: &str, agent: &str) -> Res<()> {
+    db.execute(
+        "UPDATE team_proposals SET expires=0 WHERE expires>unixepoch()
+        AND request->>'room'=?1 AND request->>'agent'=?2
+        AND NOT EXISTS(SELECT 1 FROM team_tasks WHERE proposal=team_proposals.id)",
+        params![room, agent],
+    )
+    .map_err(sql)?;
+    let mut stmt = db.prepare(
+        "SELECT id FROM team_tasks WHERE room=?1 AND agent=?2 AND state IN('queued','waiting','running')",
+    ).map_err(sql)?;
+    let ids = stmt
+        .query_map(params![room, agent], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?;
+    for id in ids {
+        task(db, &id)?.stop(db, "CONFIGURATION_CHANGED")?;
+    }
+    Ok(())
+}
+
 impl Task {
     fn bound_sources(&self, db: &Connection, a: &Actor) -> Res<Vec<Value>> {
         let rows = sources(db, a, &self.plan)?;

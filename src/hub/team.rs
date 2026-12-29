@@ -333,7 +333,7 @@ async fn private(mut response: Response) -> Response {
             FORBIDDEN => "FORBIDDEN",
             MISSING => "NOT_FOUND",
             CONFLICT => "CONFLICT",
-            StatusCode::GONE => "CURSOR_EXPIRED",
+            StatusCode::GONE => "EXPIRED",
             StatusCode::TOO_MANY_REQUESTS => "RATE_LIMITED",
             UNAVAILABLE => "UNAVAILABLE",
             _ => "REQUEST_FAILED",

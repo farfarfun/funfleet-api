@@ -413,18 +413,21 @@ fn store(
 fn cancel(db: &Connection, key: &str) -> Res<()> {
     let mut stmt = db
         .prepare(
-            "SELECT DISTINCT m.room FROM im_members m JOIN team_agents g ON g.id=m.member
+            "SELECT DISTINCT m.room,g.id FROM im_members m JOIN team_agents g ON g.id=m.member
         WHERE m.kind='agent' AND m.active AND (g.id=?1 OR g.body->>'role_id'=?1 OR
         EXISTS(SELECT 1 FROM json_each(g.body,'$.skills') WHERE value->>'id'=?1))",
         )
         .map_err(sql)?;
     let rooms = stmt
-        .query_map([key], |row| row.get::<_, String>(0))
+        .query_map([key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    for room in rooms {
-        interrupt(db, &room, "CONFIGURATION_CHANGED")?
+    for (room, agent) in rooms {
+        interrupt(db, &room, "CONFIGURATION_CHANGED")?;
+        tasks::invalidate_agent(db, &room, &agent)?;
     }
     Ok(())
 }
