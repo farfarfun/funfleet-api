@@ -297,12 +297,7 @@ async fn check(
     rechecking: bool,
     base: &str,
 ) -> Status {
-    let client = reqwest::Client::builder()
-        .user_agent("FunFleet")
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|_| INTERNAL)?;
+    let client = github_client()?;
     let user = client
         .get(format!("{base}/user"))
         .bearer_auth(token)
@@ -417,12 +412,129 @@ async fn check(
     save(&db, rev, Some(secret), Some(summary))
 }
 
+fn github_client() -> Result<reqwest::Client, StatusCode> {
+    reqwest::Client::builder()
+        .user_agent("FunFleet")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|_| INTERNAL)
+}
+
+async fn pr_details(base: &str, token: &str, repo: &str, number: u64) -> Result<Value, StatusCode> {
+    let client = github_client()?;
+    let failed = StatusCode::BAD_GATEWAY;
+    let read = |path: String| async {
+        let mut reply = client
+            .get(path)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| failed)?;
+        if reply.status() != StatusCode::OK {
+            return Err(failed);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|_| failed)? {
+            if bytes.len() + chunk.len() > 2097152 {
+                return Err(failed);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| failed)
+    };
+    let root = format!("{base}/repos/{repo}");
+    let pr = read(format!("{root}/pulls/{number}")).await?;
+    let state = match pr["state"].as_str() {
+        Some("open") if pr["draft"] == true => "draft",
+        Some("open") => "open",
+        Some("closed") if pr["merged"] == true => "merged",
+        Some("closed") => "closed",
+        _ => return Err(failed),
+    };
+    let sha = pr["head"]["sha"]
+        .as_str()
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(failed)?;
+    let mut result = json!({"state":state,"checks":null});
+    if let Ok(checks) = read(format!("{root}/commits/{sha}/check-runs?per_page=100")).await
+        && let Some(runs) = checks["check_runs"].as_array()
+        && let Some(total) = checks["total_count"].as_u64()
+    {
+        let mut pending = 0;
+        let mut failed = 0;
+        for run in runs {
+            if run["status"] != "completed" {
+                pending += 1;
+            } else if !matches!(
+                run["conclusion"].as_str(),
+                Some("success" | "neutral" | "skipped")
+            ) {
+                failed += 1;
+            }
+        }
+        result["checks"] =
+            json!({"total":total,"sampled":runs.len(),"pending":pending,"failed":failed});
+    }
+    Ok(result)
+}
+
+pub(super) async fn pr_status(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Value>,
+) -> Status {
+    owner(&hub, &h)?;
+    let url = input["expected"].as_str().ok_or(BAD)?;
+    let (repo, number) = refs::github_pr(url).ok_or(BAD)?;
+    let verify = |db: &Connection| -> Result<(), StatusCode> {
+        if !refs::enabled(db)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !refs::read(db, &id)?
+            .iter()
+            .any(|v| v["role"] == "primary" && v["url"] == url)
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(())
+    };
+    let (revision, mut secret): (i64, Vec<u8>) = {
+        let db = hub.lock()?;
+        verify(&db)?;
+        db.query_row(
+            "SELECT revision,secret FROM github_credential WHERE id=1 AND secret IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::PRECONDITION_FAILED)?
+    };
+    let token = decrypt(&key()?, &mut secret)?;
+    let result = pr_details(GITHUB_API, &token, &repo, number).await?;
+    let db = hub.lock()?;
+    verify(&db)?;
+    if status(&db)?["revision"] != revision {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(([("cache-control", "no-store")], Json(result)).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
     async fn check_isolated_account_and_rejected_replacement() {
         let app = Router::new()
+            .route("/repos/alice/example/pulls/4",axum::routing::get(|h:HeaderMap|async move {
+                assert_eq!(h["authorization"],"Bearer fixture-valid-1234");
+                Json(json!({"state":"closed","merged":true,"title":"private","head":{"sha":"1".repeat(40)}}))
+            }))
+            .route("/repos/alice/example/commits/{sha}/check-runs",axum::routing::get(||async{
+                Json(json!({"total_count":3,"check_runs":[{"status":"completed","conclusion":"failure","name":"private"},{"status":"in_progress"},{"status":"completed","conclusion":"success"}]}))
+            }))
             .route(
                 "/user",
                 axum::routing::get(|h: HeaderMap| async move {
@@ -469,6 +581,10 @@ mod tests {
             aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &[1; 32]).unwrap());
         init(&hub.lock().unwrap()).unwrap();
         let token = "fixture-valid-1234";
+        assert_eq!(
+            pr_details(&base, token, "alice/example", 4).await.unwrap(),
+            json!({"state":"merged","checks":{"sampled":3,"total":3,"failed":1,"pending":1}})
+        );
         let secret = encrypt(&key, token).unwrap();
         assert_eq!(
             check(&hub, token, secret.clone(), 0, false, &base)

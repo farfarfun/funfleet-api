@@ -57,7 +57,7 @@ pub fn github_pr(input: &str) -> Option<(String, u64)> {
         .then(|| (repo.to_owned(), n))
 }
 
-fn read(db: &Connection, id: &str) -> Result<Vec<Value>, StatusCode> {
+pub(super) fn read(db: &Connection, id: &str) -> Result<Vec<Value>, StatusCode> {
     let data:String=db.query_row("SELECT coalesce((SELECT body FROM external_refs WHERE thread=?1),'[]') FROM sessions WHERE id=?1 AND thread=id",[id],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
     serde_json::from_str(&data).map_err(|_| INTERNAL)
 }
