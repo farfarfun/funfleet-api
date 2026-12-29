@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::process::Command;
 
@@ -8,6 +9,7 @@ pub(super) enum View {
     Quotas,
     PiModels,
     ClaudeModels,
+    KimiModels,
     OpencodeModels {
         workspace: String,
     },
@@ -239,15 +241,20 @@ pub(super) async fn read(
         }
         return result;
     }
-    if matches!(request.view, View::PiModels | View::ClaudeModels) {
-        let claude = matches!(request.view, View::ClaudeModels);
-        if agents.contains(&if claude { Agent::Claude } else { Agent::Pi })
+    let catalog_agent = match request.view {
+        View::ClaudeModels => Some(Agent::Claude),
+        View::PiModels => Some(Agent::Pi),
+        View::KimiModels => Some(Agent::Kimi),
+        _ => None,
+    };
+    if let Some(agent) = catalog_agent {
+        if agents.contains(&agent)
             && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
             && let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(8), async {
-                if claude {
-                    runner::claude_models().await
-                } else {
-                    pi::models(root).await
+                match agent {
+                    Agent::Claude => runner::claude_models().await,
+                    Agent::Kimi => kimi_models().await,
+                    _ => pi::models(root).await,
                 }
             })
             .await
@@ -319,6 +326,7 @@ pub(super) async fn read(
         View::Paths { .. }
         | View::ForkSnapshot { .. }
         | View::OpencodeModels { .. }
+        | View::KimiModels
         | View::ClaudeModels
         | View::PiModels
         | View::Quotas
@@ -1057,5 +1065,55 @@ fn opencode_models_only_include_provider_ids() {
             "provider/model\nprovider/model\nwarning: x/y\n../bad\nhttps://example.com\nother"
         ),
         ["provider/model"]
+    );
+}
+
+async fn kimi_models() -> std::io::Result<String> {
+    let mut cmd = runner::agent_command(Agent::Kimi);
+    cmd.current_dir(std::env::home_dir().ok_or(std::io::ErrorKind::NotFound)?)
+        .args(["provider", "list", "--json"]);
+    let (ok, raw) = funfleet_core::capture(cmd, "", 196608, Duration::from_secs(8)).await?;
+    if !ok {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let data: Value = serde_json::from_str(&raw)?;
+    let mut entries = Vec::new();
+    if let Some(rows) = data.as_array() {
+        return Ok(json!(kimi_catalog(rows)).to_string());
+    }
+    if let Some(models) = data["models"].as_object() {
+        for (alias, entry) in models {
+            if entry.is_object() {
+                entries.push(json!({"modelId":alias}));
+            }
+        }
+    }
+    Ok(json!(kimi_catalog(&entries)).to_string())
+}
+
+pub(super) fn kimi_catalog(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|item| {
+            ["modelId", "alias", "id"]
+                .into_iter()
+                .find_map(|k| item[k].as_str())
+        })
+        .filter(|id| hub::valid_agent_model(Agent::Kimi, id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(512)
+        .map(|id| json!({"modelId":id}))
+        .collect()
+}
+
+#[test]
+fn kimi_only_returns_model_aliases() {
+    assert_eq!(
+        kimi_catalog(&[
+            json!({"alias":"demo","apiKey":"hidden","baseURL":"private"}),
+            json!({"id":"demo"}),
+            json!({"id":"../private"})
+        ]),
+        [json!({"modelId":"demo"})]
     );
 }

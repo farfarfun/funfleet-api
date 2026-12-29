@@ -514,6 +514,7 @@ async fn run_slot(
         project_paths: cfg!(unix),
         pi_models: true,
         claude_models: true,
+        kimi_models: agents.contains(&Agent::Kimi),
         opencode_models: agents.contains(&Agent::Opencode)
             && env::var("FUNFLEET_OPENCODE_MODELS").as_deref() == Ok("1"),
         peers: env::var("FUNFLEET_PEERS").as_deref() == Ok("1"),
