@@ -199,6 +199,8 @@ struct Poll {
 
 #[derive(Serialize, Deserialize)]
 struct Progress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_options: Option<acp::EffortOptions>,
     #[serde(default)]
     steerable: bool,
     ask: Option<Ask>,

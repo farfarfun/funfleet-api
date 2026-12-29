@@ -4,7 +4,72 @@ use serde_json::{Value, json};
 use std::{io, path::PathBuf, time::Duration};
 use tokio::{process::Command, sync::watch};
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct EffortOptions {
+    pub values: Vec<String>,
+    pub current: Option<String>,
+    pub model: Option<String>,
+}
+
+impl EffortOptions {
+    pub fn valid(&self) -> bool {
+        !self.values.is_empty()
+            && self.values.len() <= 32
+            && self.values.iter().all(|s| hub::valid_model(s))
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|s| self.values.contains(s))
+            && self
+                .model
+                .as_ref()
+                .is_none_or(|s| hub::valid_agent_model(Agent::Opencode, s))
+    }
+
+    fn read(config: &Value) -> Option<Self> {
+        let options = config["configOptions"].as_array()?;
+        let select = |category: &str| {
+            options
+                .iter()
+                .find(|o| o["category"] == category && o["type"] == "select")
+        };
+        let effort = select("thought_level")?;
+        let mut values = Vec::new();
+        for option in effort["options"].as_array()? {
+            let choices = option["options"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(option));
+            for choice in choices {
+                if let Some(value) = choice["value"].as_str().filter(|v| hub::valid_model(v))
+                    && !values.iter().any(|s| s == value)
+                {
+                    values.push(value.to_owned());
+                    if values.len() > 32 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let current = effort["currentValue"]
+            .as_str()
+            .filter(|v| values.iter().any(|s| s == *v))
+            .map(str::to_owned);
+        let model = select("model")
+            .and_then(|o| o["currentValue"].as_str())
+            .filter(|s| hub::valid_agent_model(Agent::Opencode, s))
+            .map(str::to_owned);
+        let result = Self {
+            values,
+            current,
+            model,
+        };
+        result.valid().then_some(result)
+    }
+}
+
 pub(super) struct Approval {
+    pub effort_options: watch::Sender<Option<EffortOptions>>,
     pub steers: watch::Receiver<Option<Steer>>,
     pub ack: watch::Sender<Option<SteerAck>>,
     pub tools: tools::Updates,
@@ -290,6 +355,11 @@ impl Session {
                 && event["params"]["sessionId"] == params["sessionId"]
             {
                 let update = &event["params"]["update"];
+                if update["sessionUpdate"] == "config_option_update" {
+                    self.approval
+                        .effort_options
+                        .send_replace(EffortOptions::read(update));
+                }
                 if update["sessionUpdate"] == "token_usage" {
                     self.usage = self
                         .usage
@@ -508,6 +578,9 @@ impl Session {
             self.configure(&session, &mut config, "thought_level", effort, 5)
                 .await?;
         }
+        self.approval
+            .effort_options
+            .send_replace(EffortOptions::read(&config));
         self.clock = tools::GenerationClock::start();
         let mut prompt = Vec::new();
         if task.agent == Agent::Copilot && task.copilot_plan == Some(true) {
@@ -607,6 +680,7 @@ mod tests {
             let (asks, mut pending) = watch::channel(None);
             let (sender, decisions) = watch::channel(None);
             let mut approval = Approval {
+                effort_options: watch::channel(None).0,
                 asks,
                 decisions,
                 tools: watch::channel(Vec::new()).0,

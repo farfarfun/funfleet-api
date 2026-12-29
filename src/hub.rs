@@ -2021,6 +2021,19 @@ fn dispatch(
         {
             return Ok(Json(json!({"stop":progress.id})));
         }
+        if let Some(options) = progress.effort_options.filter(acp::EffortOptions::valid) {
+            db.execute(
+                "INSERT OR REPLACE INTO live_efforts VALUES(?1,?2)",
+                params![
+                    progress.id,
+                    serde_json::to_string(&options).map_err(|_| INTERNAL)?
+                ],
+            )
+            .map_err(|_| INTERNAL)?;
+        } else {
+            db.execute("DELETE FROM live_efforts WHERE task=?1", [&progress.id])
+                .map_err(|_| INTERNAL)?;
+        }
         hub.notify();
         steer::settle(&db, &progress.id, request.steer_ack.as_ref())?;
         if let Some(ask) = progress.ask {
@@ -2203,6 +2216,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER,opencode_models INTEGER,kimi_models INTEGER,grok_models INTEGER,supervised_instance TEXT,copilot_modes INTEGER);
+        CREATE TEMP TABLE live_efforts(task TEXT PRIMARY KEY,body TEXT NOT NULL);
         CREATE TEMP TABLE title_requests(thread TEXT,started INTEGER,active INTEGER);
         CREATE TEMP TABLE runner_restarts(machine TEXT PRIMARY KEY,instance TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
@@ -2421,6 +2435,8 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     )?;
     let read_scope = db.query_row("SELECT scope FROM read_scope WHERE id=1", [], |r| r.get(0))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_plans(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
+        CREATE TEMP TRIGGER forget_efforts AFTER UPDATE OF state ON sessions
+        WHEN OLD.state='running' AND NEW.state!='running' BEGIN DELETE FROM live_efforts WHERE task=OLD.id; END;
         CREATE TEMP TRIGGER finish_first_turn AFTER UPDATE OF state ON sessions
         WHEN OLD.state='running' AND NEW.state!='running' AND NEW.thread!=NEW.id BEGIN
             UPDATE sessions SET state='anchor' WHERE id=NEW.thread AND state='waiting';
@@ -2594,6 +2610,10 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
         .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
         .route("/api/sessions/{id}/title-suggestion",post(title::suggest).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/sessions/{id}/opencode-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/sessions/{id}/kimi-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/sessions/{id}/grok-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/sessions/{id}/copilot-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/sessions/{id}/copilot-agent-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/collaboration-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))

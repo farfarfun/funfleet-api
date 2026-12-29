@@ -546,6 +546,7 @@ async fn run_slot(
     };
     let mut worker: Option<tokio::task::JoinHandle<Report>> = None;
     let mut updates = watch::channel(String::new()).1;
+    let mut efforts = watch::channel(None::<acp::EffortOptions>).1;
     let (tools, tool_changes) = watch::channel(Vec::new());
     let (asks, requests) = watch::channel(None);
     let (steer, steers) = watch::channel(None::<Steer>);
@@ -566,6 +567,7 @@ async fn run_slot(
             pending.progress = None;
         } else if let Some(progress) = &mut pending.progress {
             progress.ask = requests.borrow().clone();
+            progress.effort_options = efforts.borrow().clone();
             progress.output.clone_from(&updates.borrow());
         }
         if pending.report.is_some() || pending.progress.is_some() {
@@ -655,6 +657,7 @@ async fn run_slot(
                         };
                         pending.busy = true;
                         pending.progress = Some(Progress {
+                            effort_options: None,
                             steerable: task.agent == Agent::Codex
                                 && env::var("FUNFLEET_CODEX_APP_SERVER").as_deref() == Ok("1"),
                             ask: None,
@@ -665,7 +668,10 @@ async fn run_slot(
                         updates = rx;
                         asks.send_replace(None);
                         decide.send_replace(None);
+                        let (effort_options, changes) = watch::channel(None);
+                        efforts = changes;
                         let approval = acp::Approval {
+                            effort_options,
                             steers: steers.clone(),
                             ack: ack.clone(),
                             tools: tools.clone(),

@@ -414,3 +414,53 @@ pub(super) async fn set_model(
     hub.notify();
     Ok(Json(json!({"ok":true})))
 }
+
+pub(super) async fn effort_options(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let (agent, active, model, options): (String, bool, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT r.agent,s.id IS NOT NULL,s.model,o.body FROM sessions r
+        LEFT JOIN sessions s ON s.thread=r.id AND s.state='running'
+        LEFT JOIN live_efforts o ON o.task=s.id
+        WHERE r.id=?1 AND r.thread=r.id",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !active {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"Session is inactive","code":"session_inactive"})),
+        ));
+    }
+    if !uri
+        .path()
+        .ends_with(&format!("/{agent}-reasoning-effort-options"))
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success":false,"error":"Agent does not match session"})),
+        ));
+    }
+    let Some(options) = options else {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"success":false,"error":"Agent has not advertised effort options"})),
+        ));
+    };
+    let options: acp::EffortOptions = serde_json::from_str(&options).map_err(|_| INTERNAL)?;
+    let mut data = json!({"success":true,"currentValue":options.current,"options":options.values.iter().map(|v|json!({"value":v})).collect::<Vec<_>>()});
+    if agent == "opencode" {
+        data["currentModelId"] = json!(options.model);
+        data["targetModelId"] = json!(model.or(options.model));
+    }
+    Ok((StatusCode::OK, Json(data)))
+}
