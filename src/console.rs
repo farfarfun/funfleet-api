@@ -1002,6 +1002,64 @@ impl Console {
         }
     }
 
+    async fn codex_session(&self, request: reqwest::RequestBuilder) -> Result<String, Error> {
+        if self.peer {
+            return Err("codex requires console credentials".into());
+        }
+        let result: Value = request
+            .bearer_auth(&self.token)
+            .header("x-funfleet-runner", std::env::var("FUNFLEET_RUNNER_TOKEN")?)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if result["type"] == "error" {
+            return Err("Codex unavailable, check Runner and workspace".into());
+        }
+        let id = result["sessionId"]
+            .as_str()
+            .ok_or("missing Codex session")?;
+        Ok(uuid::Uuid::parse_str(id)?.to_string())
+    }
+
+    pub async fn start_codex(
+        &self,
+        directory: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<String, Error> {
+        let request = self
+            .client
+            .post(self.base.join("/api/v1/codex")?)
+            .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+            .json(&json!({"agent":"codex","directory":directory,"model":model,"effort":effort}));
+        self.codex_session(request).await
+    }
+
+    pub async fn resolve_codex(&self, native: Option<&str>, all: bool) -> Result<String, Error> {
+        let request = self.client.get(self.base.join("/api/v1/codex/resume")?);
+        let request = match native {
+            Some(id) if !all && history::local_id(Agent::Codex, id) => {
+                request.query(&[("native", id)])
+            }
+            Some(_) => return Err("expected a native Codex UUID or --last [--all]".into()),
+            None => request.query(&[("last", true), ("all", all)]),
+        };
+        self.codex_session(request).await
+    }
+
+    pub async fn submit_codex(&self, id: &str, prompt: &str) -> Result<String, Error> {
+        if self.peer || !history::local_id(Agent::Codex, id) {
+            return Err("expected Codex session and console credentials".into());
+        }
+        let view = self.view(id, false).await?;
+        let session = &view["session"];
+        let turn = &view["messages"][0];
+        self.send(json!({"thread":id,"agent":"codex","machine":session["machine"],
+            "workspace":session["workspace"],"prompt":prompt,"model":turn["model"],"effort":turn["effort"]})).await
+    }
+
     pub async fn resume(&self, id: Option<&str>) -> Result<(), Error> {
         if self.peer {
             return Err("resume requires console credentials".into());
