@@ -36,14 +36,6 @@ struct Request {
     skills: Vec<String>,
 }
 
-fn selected_model(entry: &Value) -> String {
-    entry["model"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(model_policy::default_model)
-}
-
 // Do not expose a candidate or its profile to a host if it could never
 // participate. Database errors must abort selection, not become NO_MATCH.
 fn candidate_model(db: &Connection, a: &Actor, room: &str, entry: &Value) -> Res<bool> {
@@ -91,7 +83,14 @@ fn participants(db: &Connection, a: &Actor, r: &str) -> Res<Vec<String>> {
     Ok(visible)
 }
 
-fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<Vec<Step>> {
+fn choose(
+    db: &Connection,
+    a: &Actor,
+    r: &str,
+    topic: &str,
+    text: &str,
+    manual: &[String],
+) -> Res<Vec<Step>> {
     let mut choices = Vec::new();
     for agent in participants(db, a, r)? {
         let entry = published(db, a, &agent, "agent", None)?;
@@ -115,8 +114,8 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
             r,
             &entry,
             text,
-            &[],
-            context::Purpose::Discussion("active"),
+            manual,
+            context::Purpose::Candidate("active"),
         ) {
             Ok(value) => value,
             Err(code) if code.is_server_error() => return Err(code),
@@ -128,15 +127,7 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
             .filter_map(|v| v.as_str())
             .filter(|term| context::relevant(term, text))
             .count()
-            + prepared
-                .skills
-                .iter()
-                .filter(|skill| {
-                    skill["name"]
-                        .as_str()
-                        .is_some_and(|name| context::relevant(name, text))
-                })
-                .count();
+            + prepared.matches;
         if relevant > 0 {
             choices.push((std::cmp::Reverse(relevant), agent))
         }
@@ -237,7 +228,14 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
             }
             vec![step(db, a, r, host, "invite", "host")?]
         }
-        "active" => choose(db, a, r, topic, trigger["text"].as_str().ok_or(INTERNAL)?)?,
+        "active" => choose(
+            db,
+            a,
+            r,
+            topic,
+            trigger["text"].as_str().ok_or(INTERNAL)?,
+            &p.skills,
+        )?,
         _ => return Err(BAD),
     };
     let count: i64 = db

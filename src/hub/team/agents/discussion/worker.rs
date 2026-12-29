@@ -96,6 +96,7 @@ fn eligible(
     a: &Actor,
     room: &str,
     host: &str,
+    text: &str,
     manual: &[String],
 ) -> Res<Vec<Step>> {
     let mut candidates = Vec::new();
@@ -112,9 +113,9 @@ fn eligible(
             a,
             room,
             &entry,
-            "",
+            text,
             manual,
-            context::Purpose::HostCandidate,
+            context::Purpose::Candidate("host"),
         ) {
             Ok(_) => candidates.push(step(db, a, room, &id, "speak", "host")?),
             Err(error) if error.is_server_error() => return Err(error),
@@ -254,7 +255,14 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
         return Err(DENIED);
     }
     let candidates = if step.role == "invite" {
-        eligible(db, &a, &r, &step.agent, &manual)?
+        eligible(
+            db,
+            &a,
+            &r,
+            &step.agent,
+            trigger_message["text"].as_str().ok_or(INTERNAL)?,
+            &manual,
+        )?
     } else {
         Vec::new()
     };
@@ -567,7 +575,15 @@ fn finish(db: &Connection, job: &Job, answer: &model::Answer) -> Res<()> {
         if proposal.agents.len() > 2 {
             return Err(BAD);
         }
-        let available = eligible(db, &a, &job.r, &speaker.agent, &job.manual)?;
+        let trigger = im::message(db, &a, &job.r, &job.trigger)?;
+        let available = eligible(
+            db,
+            &a,
+            &job.r,
+            &speaker.agent,
+            trigger["text"].as_str().ok_or(INTERNAL)?,
+            &job.manual,
+        )?;
         let mut seen = HashSet::new();
         for id in proposal.agents {
             let invited = job

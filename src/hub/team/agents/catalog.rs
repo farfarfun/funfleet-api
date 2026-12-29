@@ -174,6 +174,18 @@ async fn detail(
     team.read(&a, |db| item(db, &a, &key, kind).map(Json))
 }
 
+fn matches_query(entry: &Value, q: &str) -> bool {
+    let contains = |value: &Value| value.as_str().is_some_and(|s| s.to_lowercase().contains(q));
+    ["name", "description", "category", "persona", "content"]
+        .iter()
+        .any(|field| contains(&entry[*field]))
+        || ["tags", "triggers"].iter().any(|field| {
+            entry[*field]
+                .as_array()
+                .is_some_and(|items| items.iter().any(contains))
+        })
+}
+
 async fn index(
     State(team): State<Arc<Team>>,
     a: Actor,
@@ -192,7 +204,7 @@ async fn index(
                 Ok(value)=>value,Err(HIDDEN)=>continue,Err(code)=>return Err(code)
             };
             if p.category.as_deref().is_some_and(|v|!v.is_empty() && entry["category"]!=v){continue}
-            if !q.is_empty() && !["name","description","category","tags","persona","content"].iter().any(|field|entry[*field].to_string().to_lowercase().contains(&q)){continue}
+            if !q.is_empty() && !matches_query(&entry, &q){continue}
             if kind.0=="skill"{entry.as_object_mut().ok_or(INTERNAL)?.remove("files");}
             data.push(entry);
         }
@@ -220,6 +232,7 @@ fn body_fields(kind: Kind, body: &Value) -> Res<()> {
             "description",
             "category",
             "tags",
+            "triggers",
             "content",
             "source",
             "path",
@@ -298,12 +311,16 @@ fn validate(
     if kind.0 == "skill" {
         text_field(body, "description", 1200)?;
         text_field(body, "category", 96)?;
-        if let Some(tags) = body.get("tags") {
+        for field in ["tags", "triggers"] {
+            let Some(tags) = body.get(field) else {
+                continue;
+            };
             let tags = tags.as_array().ok_or(BAD)?;
             if tags.len() > 32
                 || tags.iter().any(|v| {
-                    v.as_str()
-                        .is_none_or(|s| s.trim().is_empty() || s.len() > 96)
+                    v.as_str().is_none_or(|s| {
+                        s.trim().is_empty() || s.len() > 96 || s.chars().any(char::is_control)
+                    })
                 })
             {
                 return Err(BAD);
@@ -636,6 +653,7 @@ async fn action(
                     asset.project.as_deref(),
                     &mut body,
                 )?;
+                import::references(&body)?;
                 db.execute(
                     "UPDATE team_asset_versions SET reviewed_by=?3 WHERE asset=?1 AND version=?2",
                     params![key, asset.head, a.user],
@@ -661,6 +679,9 @@ async fn action(
                     asset.project.as_deref(),
                     &mut previous,
                 )?;
+                if kind.0 == "skill" {
+                    import::references(&previous)?;
+                }
                 store(db, &a, kind, &key, asset.head + 1, &previous, true)?;
             }
             "transfer" => {

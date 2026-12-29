@@ -124,7 +124,7 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
         .optional()
         .map_err(sql)?
         .ok_or(MISSING)?;
-    let (mut agent, bindings) = agents::execution(
+    let (agent, bindings) = agents::execution(
         db,
         a,
         &p.room,
@@ -136,14 +136,12 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
     if agent["engine"] != "codex" {
         return Err(FORBIDDEN);
     }
-    let default = model_policy::default_model();
-    let model = agent["model"]
-        .as_str()
-        .filter(|m| !m.is_empty())
-        .unwrap_or(&default)
-        .to_owned();
-    model_policy::check_execution(db, &p.project, &model, None)?;
-    agent["model"] = json!(model);
+    model_policy::check_execution(
+        db,
+        &p.project,
+        agent["model"].as_str().ok_or(INTERNAL)?,
+        None,
+    )?;
     let runtime = json!({"agent":agent,"sources":sources,"instruction":p.instruction});
     if runtime.to_string().len() > 64 * 1024 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);

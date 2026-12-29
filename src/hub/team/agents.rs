@@ -214,6 +214,14 @@ pub(super) fn snapshot(db: &Connection, a: &Actor, r: &str, agent: &str) -> Res<
     )
 }
 
+fn selected_model(entry: &Value) -> String {
+    entry["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(model_policy::default_model)
+}
+
 /// Runtime-only payload for an explicitly approved project task. Never persist
 /// it in a task card, channel queue, activity log or public preview.
 pub(super) fn execution(
@@ -240,11 +248,12 @@ pub(super) fn execution(
         context::Purpose::Execution(action),
     )?;
     result["assignment_version"] = json!(prepared.assignment_version);
+    result["model"] = json!(selected_model(&entry));
     result["persona"] = entry["persona"].clone();
     result["rules"] = entry["rules"].clone();
     result["skills"] = Value::Array(prepared.documents);
     if result.to_string().len() > 32 * 1024 {
-        return Err(BUSY);
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     Ok((result, prepared.skills))
 }

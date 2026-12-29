@@ -79,8 +79,36 @@ pub(super) fn relevant(description: &str, text: &str) -> bool {
         })
 }
 
+fn match_field(skill: &Value, text: &str) -> Option<&'static str> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let query = text.to_lowercase();
+    // Explicit phrases are literal. Only actual strings participate, never
+    // JSON punctuation or synthetic "null" for a missing metadata field.
+    if skill["triggers"].as_array().is_some_and(|list| {
+        list.iter().filter_map(Value::as_str).any(|value| {
+            let value = value.trim();
+            !value.is_empty() && query.contains(&value.to_lowercase())
+        })
+    }) {
+        return Some("trigger");
+    }
+    if skill["tags"].as_array().is_some_and(|list| {
+        list.iter()
+            .filter_map(Value::as_str)
+            .any(|tag| relevant(tag, text))
+    }) {
+        return Some("tag");
+    }
+    ["name", "description"]
+        .into_iter()
+        .find(|field| skill[*field].as_str().is_some_and(|s| relevant(s, text)))
+}
+
 pub(super) struct Prepared {
     pub(super) skills: Vec<Value>,
+    pub(super) matches: usize,
     pub(super) documents: Vec<Value>,
     pub(super) memories: Vec<Value>,
     pub(super) lower: i64,
@@ -94,7 +122,7 @@ pub(super) enum Purpose<'a> {
     Discussion(&'a str),
     Recheck(&'a str, &'a [Value]),
     Execution(&'a str),
-    HostCandidate,
+    Candidate(&'a str),
 }
 
 pub(super) fn prepare(
@@ -114,11 +142,10 @@ pub(super) fn prepare(
     let policy = assignments::load(db, audience.project.as_deref(), agent)?;
     let allowed = match purpose {
         Purpose::Preview => !policy.actions.is_empty(),
-        Purpose::Discussion(mode) | Purpose::Recheck(mode, _) => {
+        Purpose::Discussion(mode) | Purpose::Recheck(mode, _) | Purpose::Candidate(mode) => {
             matches!(mode, "mention" | "host" | "active") && policy.permits(mode)
         }
         Purpose::Execution(action) => matches!(action, "read" | "write") && policy.permits(action),
-        Purpose::HostCandidate => policy.permits("host"),
     };
     if !allowed {
         return Err(DENIED);
@@ -135,6 +162,7 @@ pub(super) fn prepare(
         return Err(STALE);
     }
     let mut skills = Vec::new();
+    let mut matches = 0;
     let mut documents = Vec::new();
     let global = entry["skills"].as_array().ok_or(SKILL)?;
     // Filter before resolving IDs, matching text or producing metadata. An
@@ -152,26 +180,42 @@ pub(super) fn prepare(
         if !audience.accepts(&skill) || (index >= global.len() && skill["scope"] != "project") {
             return Err(SKILL);
         }
+        let references = import::references(&skill).map_err(|_| SKILL)?;
+        if !audience.shared_context && !references.is_empty() {
+            // The root document includes paths. Never send even a partial
+            // copy to a broader audience or let it influence active matching.
+            if pin["policy"] == "always" || selected.contains(id) {
+                return Err(SKILL);
+            }
+            continue;
+        }
         let manual = selected.remove(id);
-        let tags = format!(
-            "{} {} {}",
-            skill["name"], skill["description"], skill["tags"]
-        );
-        let loaded = match pin["policy"].as_str() {
-            Some("always") => true,
-            Some("demand") => manual || relevant(&tags, text),
-            Some("manual") => manual,
+        let matched = match_field(&skill, text);
+        let reason = match pin["policy"].as_str() {
+            Some("always") => Some("always"),
+            Some("demand" | "manual") if manual => Some("manual"),
+            Some("demand") => matched,
+            Some("manual") => None,
             _ => return Err(SKILL),
         };
+        let loaded = reason.is_some();
+        if loaded && (manual || matched.is_some()) {
+            matches += 1;
+        }
         let mut metadata = json!({"id":id,"name":skill["name"],"version":version,"policy":pin["policy"],
-            "source":skill["source"],"digest":skill["digest"],"loaded":loaded});
+            "source":skill["source"],"digest":skill["digest"],"loaded":loaded,
+            "load_reason":reason,"reference_count":if loaded { references.len() } else { 0 }});
         if index >= global.len() {
             metadata["project_id"] = skill["project_id"].clone();
             metadata["assignment_version"] = json!(policy.version);
         }
         skills.push(metadata);
-        if loaded {
-            documents.push(json!({"id":id,"version":version,"text":skill["content"]}));
+        if loaded && matches!(purpose, Purpose::Discussion(_) | Purpose::Execution(_)) {
+            let mut document = json!({"id":id,"version":version,"text":skill["content"]});
+            if !references.is_empty() {
+                document["references"] = json!(references);
+            }
+            documents.push(document);
         }
     }
     if !selected.is_empty() {
@@ -205,6 +249,7 @@ pub(super) fn prepare(
     };
     Ok(Prepared {
         skills,
+        matches,
         documents,
         memories,
         lower: audience.lower,
@@ -263,6 +308,28 @@ async fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_relevance_explains_actual_text_matches_only() {
+        let skill = json!({
+            "name":"Architecture",
+            "triggers":["备份演练", "Trace Database"],
+            "description":"External migration",
+            "tags":["审核"]
+        });
+        for (query, reason) in [
+            ("Discuss architecture", Some("name")),
+            ("migration", Some("description")),
+            ("审核一下", Some("tag")),
+            ("备份演练", Some("trigger")),
+            ("please TRACE DATABASE today", Some("trigger")),
+            ("备份", None),
+            ("trace", None),
+        ] {
+            assert_eq!(match_field(&skill, query), reason);
+        }
+        assert_eq!(match_field(&json!({"name":"Design"}), "null"), None);
+    }
 
     #[test]
     fn relevance_does_not_expand_the_audience() {

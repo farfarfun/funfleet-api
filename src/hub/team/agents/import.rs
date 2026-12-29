@@ -230,6 +230,81 @@ fn check_markdown(content: &str) -> Res<()> {
     Ok(())
 }
 
+fn content_digest(body: &Value) -> Res<Value> {
+    let values = serde_json::to_vec(&(&body["content"], &body["files"])).map_err(|_| INTERNAL)?;
+    Ok(json!(
+        ring::digest::digest(&ring::digest::SHA256, &values)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ))
+}
+
+// Resolve only direct, inline Markdown links in the reviewed SKILL.md. No
+// filesystem, Git or network access occurs here. A referenced file is data,
+// never another entry point into the bundle.
+pub(super) fn references(body: &Value) -> Res<Vec<&Value>> {
+    if body["digest"] != content_digest(body)? {
+        return Err(BAD);
+    }
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut fence: Option<&str> = None;
+    let mut comment = false;
+    for line in body["content"].as_str().ok_or(BAD)?.lines() {
+        let trimmed = line.trim_start();
+        if let Some(end) = fence {
+            if trimmed.starts_with(end) {
+                fence = None;
+            }
+            continue;
+        }
+        if comment || trimmed.contains("<!--") {
+            comment = !trimmed.contains("-->");
+            continue;
+        }
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
+            fence = Some(marker);
+            continue;
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+        let mut inline_code = false;
+        let mut rest = trimmed;
+        while let Some((label, tail)) = rest.split_once("](") {
+            let (raw, next) = tail.split_once(')').ok_or(BAD)?;
+            rest = next;
+            inline_code ^= label.matches('`').count() % 2 == 1;
+            let Some((before, title)) = label.rsplit_once('[') else {
+                continue;
+            };
+            if inline_code || before.ends_with(['!', '\\']) || title.contains(']') {
+                continue;
+            }
+            let path = raw.trim().split('#').next().ok_or(BAD)?;
+            if path.is_empty() || path == "SKILL.md" || !seen.insert(path) {
+                continue;
+            }
+            if !safe_file(path) {
+                return Err(BAD);
+            }
+            let file = body["files"]
+                .as_array()
+                .ok_or(BAD)?
+                .iter()
+                .find(|item| item["path"] == path)
+                .ok_or(BAD)?;
+            if file.as_object().is_none_or(|obj| obj.len() != 2) || !file["content"].is_string() {
+                return Err(BAD);
+            }
+            found.push(file);
+        }
+    }
+    Ok(found)
+}
+
 pub(super) fn validate(body: &mut Value) -> Res<()> {
     if ["source", "path"]
         .iter()
@@ -284,14 +359,7 @@ pub(super) fn validate(body: &mut Value) -> Res<()> {
             return Err(BAD);
         }
     }
-    let values = serde_json::to_vec(&(content, &body["files"])).map_err(|_| INTERNAL)?;
-    body["digest"] = json!(
-        ring::digest::digest(&ring::digest::SHA256, &values)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
+    body["digest"] = content_digest(body)?;
     body["source"] = json!(source);
     Ok(())
 }
@@ -317,6 +385,32 @@ mod tests {
         for path in ["md", "/a.txt", "../a.md", "A.sh", "a.md.exe", "skill.md"] {
             body["files"][0]["path"] = json!(path);
             assert_eq!(validate(&mut body), Err(BAD), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_direct_reviewed_text_is_attached_once() {
+        let mut body = json!({
+            "content":concat!(
+                "[Guide](refs/a.md) [Again](refs/a.md#one) [Data](refs/b.json) [Here](#top)\n",
+                "`[Example](example.txt)`\n~~~text\n[Fenced](fenced.md)\n~~~\n",
+                "<!-- [Comment](comment.md) -->\n\\[Escaped](escaped.md)"
+            ),
+            "files":[
+                {"path":"refs/a.md","content":"[Nested](extra.md)"},
+                {"path":"refs/b.json","content":"{}"},
+                {"path":"extra.md","content":"unused"}
+            ]
+        });
+        validate(&mut body).unwrap();
+        let files = references(&body).unwrap();
+        assert_eq!(files, [&body["files"][0], &body["files"][1]]);
+        body["files"][0]["content"] = json!("changed");
+        assert_eq!(references(&body), Err(BAD));
+        for text in ["[Absent](other.md)", "[Not text](entry.sh)"] {
+            body["content"] = json!(text);
+            validate(&mut body).unwrap();
+            assert_eq!(references(&body), Err(BAD));
         }
     }
 
