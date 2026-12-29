@@ -510,6 +510,9 @@ async fn run_slot(
         .then(|| uuid::Uuid::new_v4().to_string()),
         platform: Some(std::env::consts::OS.to_owned()),
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        kimi_quota: agents.contains(&Agent::Kimi)
+            && kimi_enabled()
+            && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         quotas: agents
             .iter()
             .any(|a| a.supports_quotas() && (*a != Agent::Kimi || kimi_enabled()))
@@ -1230,7 +1233,7 @@ fn claude_models_filter_and_roundtrip() {
 }
 
 fn kimi_enabled() -> bool {
-    env::var_os("FUNFLEET_KIMI_QUOTA_KEY").is_some()
+    env::var("FUNFLEET_KIMI_QUOTA_KEY").is_ok_and(|s| !s.trim().is_empty())
 }
 
 fn kimi_window(data: &Value, minutes: u32) -> Option<Value> {

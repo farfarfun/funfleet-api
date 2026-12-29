@@ -189,13 +189,23 @@ async fn fetch(
         }
         accounts.push(account);
     }
-    let data = json!({"accounts":accounts,"fetchedAt":time});
-    hub.lock()?
-        .execute(
-            "INSERT OR REPLACE INTO quota_cache VALUES(?1,?2,unixepoch()+?3)",
-            params![name, data.to_string(), ttl],
+    let db = hub.lock()?;
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM disabled_kimi_quota WHERE machine=?1)",
+            [&name],
+            |r| r.get::<_, bool>(0),
         )
-        .map_err(|_| INTERNAL)?;
+        .map_err(|_| INTERNAL)?
+    {
+        accounts.retain(|v| v["agent"] != "kimi");
+    }
+    let data = json!({"accounts":accounts,"fetchedAt":time});
+    db.execute(
+        "INSERT OR REPLACE INTO quota_cache VALUES(?1,?2,unixepoch()+?3)",
+        params![name, data.to_string(), ttl],
+    )
+    .map_err(|_| INTERNAL)?;
     Ok(data)
 }
 
@@ -321,12 +331,8 @@ pub(super) async fn usage_query(
     Path(name): Path<String>,
     Json(query): Json<UsageQuery>,
 ) -> Result<Response, StatusCode> {
-    hub.authorize(&h)?;
-    if !hub.owner {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if query.agent != Agent::Kimi {
-        return Err(StatusCode::BAD_REQUEST);
+    if !kimi_status(&hub, &h, &name, query.agent)? {
+        return Err(StatusCode::CONFLICT);
     }
     let data = fetch(hub, h, name, query.force).await?;
     let account = data["accounts"]
@@ -342,4 +348,110 @@ pub(super) async fn usage_query(
     };
     let result = json!({"agent":"kimi","templateId":"kimi-coding-plan","status":if account["status"]=="ok"{"success"}else{"error"},"fiveHour":window("kimi-primary"),"sevenDay":window("kimi-secondary"),"queriedAt":data["fetchedAt"],"stale":false});
     Ok(([("cache-control", "no-store")], Json(result)).into_response())
+}
+
+fn kimi_template() -> Value {
+    json!({
+        "id":"kimi-coding-plan","name":"Kimi Coding Plan",
+        "description":"Kimi For Coding 5-hour and 7-day windows.","adapter":"kimi-coding",
+        "request":{"url":"{{baseOrigin}}/coding/v1/usages","method":"GET","headers":{"Accept":"application/json","Authorization":"Bearer {{apiKey}}"}},
+        "fiveHour":{"remainingPath":"limits[0].detail.remaining","limitPath":"limits[0].detail.limit","resetPath":"limits[0].detail.resetTime","resetUnit":"iso"},
+        "sevenDay":{"remainingPath":"usage.remaining","limitPath":"usage.limit","resetPath":"usage.resetTime","resetUnit":"iso"}
+    })
+}
+
+fn kimi_status(hub: &Hub, h: &HeaderMap, name: &str, agent: Agent) -> Result<bool, StatusCode> {
+    hub.authorize(h)?;
+    if !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if agent != Agent::Kimi {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    hub.lock()?.query_row("SELECT NOT EXISTS(SELECT 1 FROM disabled_kimi_quota WHERE machine=?1) FROM machines WHERE name=?1 AND kimi_quota AND quotas AND seen>=unixepoch()-15",[name],|r|r.get(0)).optional().map_err(|_|INTERNAL)?.ok_or(StatusCode::CONFLICT)
+}
+
+fn kimi_settings(enabled: bool) -> Response {
+    let data = json!({"agent":"kimi","enabled":enabled,"templateId":"kimi-coding-plan","template":kimi_template(),
+        "credentials":{"baseUrl":{"configured":true,"source":"config"},"apiKey":{"configured":true,"source":"environment"}}});
+    ([("cache-control", "no-store")], Json(data)).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct UsageAgent {
+    agent: Agent,
+}
+
+pub(super) async fn settings(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<UsageAgent>,
+) -> Result<Response, StatusCode> {
+    Ok(kimi_settings(kimi_status(&hub, &h, &name, query.agent)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SaveUsage {
+    agent: Agent,
+    enabled: bool,
+    template_id: String,
+    template: Value,
+}
+
+pub(super) async fn save_settings(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(query): Json<SaveUsage>,
+) -> Result<Response, StatusCode> {
+    kimi_status(&hub, &h, &name, query.agent)?;
+    if query.template_id != "kimi-coding-plan" || query.template != kimi_template() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    tx.execute(
+        if query.enabled {
+            "DELETE FROM disabled_kimi_quota WHERE machine=?1"
+        } else {
+            "INSERT OR IGNORE INTO disabled_kimi_quota(machine) VALUES(?1)"
+        },
+        [&name],
+    )
+    .map_err(|_| INTERNAL)?;
+    tx.execute("DELETE FROM quota_cache WHERE machine=?1", [&name])
+        .map_err(|_| INTERNAL)?;
+    tx.commit().map_err(|_| INTERNAL)?;
+    Ok(kimi_settings(query.enabled))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TestUsage {
+    agent: Agent,
+    template: Value,
+}
+
+pub(super) async fn test_settings(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(query): Json<TestUsage>,
+) -> Result<Response, StatusCode> {
+    hub.authorize(&h)?;
+    if query.template != kimi_template() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    usage_query(
+        Tenant(hub),
+        h,
+        Path(name),
+        Json(UsageQuery {
+            agent: query.agent,
+            force: true,
+        }),
+    )
+    .await
 }

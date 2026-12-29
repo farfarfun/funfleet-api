@@ -185,6 +185,8 @@ struct Poll {
     #[serde(default)]
     quotas: bool,
     #[serde(default)]
+    kimi_quota: bool,
+    #[serde(default)]
     codex_plan: bool,
     #[serde(default)]
     peers: bool,

@@ -7,6 +7,7 @@ use tokio::process::Command;
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
     Quotas,
+    QuotasWithoutKimi,
     PiModels,
     ClaudeModels,
     KimiModels,
@@ -323,10 +324,14 @@ pub(super) async fn read(
         }
         return result;
     }
-    if matches!(request.view, View::Quotas) {
+    if matches!(request.view, View::Quotas | View::QuotasWithoutKimi) {
         result.output.clear();
         if std::env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1") {
-            result.output = runner::quotas(agents, root).await.to_string();
+            let mut enabled = agents.to_vec();
+            if matches!(request.view, View::QuotasWithoutKimi) {
+                enabled.retain(|a| *a != Agent::Kimi);
+            }
+            result.output = runner::quotas(&enabled, root).await.to_string();
             result.success = true;
         }
         return result;
@@ -391,6 +396,7 @@ pub(super) async fn read(
         | View::KimiModels
         | View::ClaudeModels
         | View::PiModels
+        | View::QuotasWithoutKimi
         | View::Quotas
         | View::LocalHistory { .. } => unreachable!(),
         View::File { path, limit, .. } => {
