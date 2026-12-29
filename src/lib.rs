@@ -11,6 +11,10 @@ mod acp;
 mod history;
 mod hub;
 pub use history::{import, import_options, import_workspace};
+#[cfg(unix)]
+mod local_auth;
+#[cfg(unix)]
+pub use local_auth::{auth_login, auth_logout};
 mod mcp;
 pub use mcp::mcp;
 mod pi;

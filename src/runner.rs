@@ -773,10 +773,20 @@ pub fn auth_status() -> Result<String, Error> {
             "missing"
         }
     };
+    let token = configured("FUNFLEET_TOKEN");
+    #[cfg(unix)]
+    let token = if env::var_os("FUNFLEET_TOKEN").is_none()
+        && env::var_os("FUNFLEET_NO_SAVED_AUTH").is_none()
+        && super::local_auth::saved(&url.origin().ascii_serialization())?.is_some()
+    {
+        "set (saved)"
+    } else {
+        token
+    };
     Ok(format!(
         "Direct Connect Status\nFUNFLEET_URL: {}\nFUNFLEET_TOKEN: {}\nFUNFLEET_RUNNER_TOKEN: {}\nFUNFLEET_PEER_TOKEN: {}",
         url.origin().ascii_serialization(),
-        configured("FUNFLEET_TOKEN"),
+        token,
         configured("FUNFLEET_RUNNER_TOKEN"),
         configured("FUNFLEET_PEER_TOKEN")
     ))
@@ -834,6 +844,7 @@ pub(super) fn agent_command(agent: Agent) -> Command {
 }
 
 pub(super) fn clear_hub_credentials(cmd: &mut Command) {
+    cmd.env("FUNFLEET_NO_SAVED_AUTH", "1");
     for key in [
         "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_GITHUB_KEY",

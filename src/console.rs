@@ -122,15 +122,26 @@ impl Console {
     pub fn connect() -> Result<Self, Error> {
         let (client, base) = runner::connection()?;
         let peer = std::env::var_os("FUNFLEET_PEER_TOKEN").is_some();
+        let token = if peer {
+            std::env::var("FUNFLEET_PEER_TOKEN")?
+        } else {
+            match std::env::var("FUNFLEET_TOKEN") {
+                Ok(value) => value,
+                #[cfg(unix)]
+                Err(std::env::VarError::NotPresent)
+                    if std::env::var_os("FUNFLEET_NO_SAVED_AUTH").is_none() =>
+                {
+                    super::local_auth::saved(&base.origin().ascii_serialization())?
+                        .ok_or("set FUNFLEET_TOKEN or use funfleet auth login")?
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         Ok(Self {
             peer,
             client,
             base,
-            token: std::env::var(if peer {
-                "FUNFLEET_PEER_TOKEN"
-            } else {
-                "FUNFLEET_TOKEN"
-            })?,
+            token,
         })
     }
 
