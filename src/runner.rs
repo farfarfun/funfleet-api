@@ -257,8 +257,13 @@ async fn execute(
             } else {
                 ""
             };
+            if let Some(ca) = env::var_os("FUNFLEET_CA_CERT")
+                && let Ok(public_cert) = std::fs::canonicalize(ca)
+            {
+                cmd.env("FUNFLEET_CA_CERT", public_cert);
+            }
             // Keep credentials out of arguments, including the MCP server config.
-            cmd.arg("-c").arg(format!(r#"mcp_servers.funfleet={{command={},args=["mcp"],env_vars=["FUNFLEET_PEER_TOKEN","FUNFLEET_URL"]{tools}}}"#,serde_json::json!(path)));
+            cmd.arg("-c").arg(format!(r#"mcp_servers.funfleet={{command={},args=["mcp"],env_vars=["FUNFLEET_PEER_TOKEN","FUNFLEET_URL","FUNFLEET_CA_CERT"]{tools}}}"#,serde_json::json!(path)));
         }
     }
     if (task.fast || task.plan)
