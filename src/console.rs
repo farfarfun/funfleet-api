@@ -1,6 +1,7 @@
 mod activity;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod watch;
+mod writes;
 use super::*;
 use serde_json::{Value, json};
 
