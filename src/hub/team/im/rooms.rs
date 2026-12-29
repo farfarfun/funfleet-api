@@ -1,5 +1,8 @@
 use super::*;
 
+mod invitations;
+pub(in crate::hub::team) use invitations::claim_invite;
+
 pub(super) fn routes() -> Router<Arc<Team>> {
     Router::new()
         .route("/api/v2/conversations", get(index).post(create))
@@ -12,9 +15,8 @@ pub(super) fn routes() -> Router<Arc<Team>> {
             "/api/v2/conversations/{room}/members/{kind}/{member}",
             axum::routing::delete(remove),
         )
-        .route("/api/v2/conversations/{room}/invites", post(invite))
-        .route("/api/v2/conversations/invites/preview", post(preview))
-        .route("/api/v2/conversations/invites/accept", post(accept))
+        .merge(invitations::routes())
+        .route("/api/v2/conversations/{room}/transfer", post(transfer))
         .route("/api/v2/conversations/{room}/pin", axum::routing::put(pin))
 }
 
@@ -33,6 +35,8 @@ struct NewRoom {
     project_id: Option<String>,
     #[serde(default)]
     members: Vec<Member>,
+    #[serde(default)]
+    invitees: Vec<String>,
     mode: Option<String>,
     host_id: Option<String>,
     external: Option<String>,
@@ -52,6 +56,15 @@ struct Settings {
 
 pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Value> {
     let acc = access(db, a, r)?;
+    let project_name: Option<String> = db
+        .query_row(
+            "SELECT p.name FROM projects p JOIN project_members pm ON pm.project=p.id
+        WHERE p.id=?1 AND p.space=?2 AND pm.user=?3 AND ?4!='guest'",
+            params![acc.project, a.space, a.user, a.role],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
     let mut result=db.query_row("SELECT c.name,c.kind,c.owner,c.external,m.pinned,c.updated,
         (SELECT count(*) FROM im_messages t WHERE t.room=c.id AND t.seq>m.last_read AND t.seq>=m.visible_from
         AND NOT t.withdrawn AND NOT (t.author_kind='user' AND t.author=m.member)
@@ -60,14 +73,18 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
             "id":r,"name":row.get::<_,String>(0)?,"kind":row.get::<_,String>(1)?,
             "owner_id":row.get::<_,String>(2)?,"external":row.get::<_,String>(3)?,
             "pinned":row.get::<_,bool>(4)?,"updated":row.get::<_,i64>(5)?,"unread":row.get::<_,i64>(6)?,
-            "project_id":acc.project,"seq":acc.seq,"version":acc.version,
+            "project_bound":acc.project.is_some(),"project_name":project_name,
+            "project_id":acc.project.as_ref().filter(|_|project_name.is_some()),"seq":acc.seq,"version":acc.version,
             "generation":acc.generation,"visible_from":acc.visible_from,"last_read_seq":acc.last_read,
             "mode":acc.mode,"host_id":acc.host,"allow_model":acc.allow_model,"internal":acc.internal
         }))).map_err(sql)?;
     let mut stmt = db
         .prepare(
             "SELECT m.member,m.kind,CASE m.kind WHEN 'user' THEN u.name ELSE g.name END,
-        m.generation,m.visible_from,m.guest FROM im_members m
+        m.generation,m.visible_from,m.guest,
+        (m.kind='user' AND NOT m.guest AND u.enabled AND m.member!=?2 AND
+         (?6 IS NULL OR EXISTS(SELECT 1 FROM project_members p WHERE p.project=?6 AND p.user=m.member AND p.role IN ('owner','admin'))))
+        FROM im_members m
         LEFT JOIN users u ON m.kind='user' AND u.id=m.member
         LEFT JOIN team_agents g ON m.kind='agent' AND g.id=m.member
         WHERE m.room=?1 AND m.active AND (m.kind='user' OR g.builtin
@@ -78,12 +95,19 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
         .map_err(sql)?;
     let members = stmt
         .query_map(
-            params![r, a.user, acc.direct, a.role != "guest", acc.internal],
+            params![
+                r,
+                a.user,
+                acc.direct,
+                a.role != "guest",
+                acc.internal,
+                acc.project
+            ],
             |row| {
                 Ok(json!({"id":row.get::<_,String>(0)?,
         "kind":row.get::<_,String>(1)?,"name":row.get::<_,Option<String>>(2)?,
         "generation":row.get::<_,i64>(3)?,"visible_from":row.get::<_,i64>(4)?,
-        "guest":row.get::<_,bool>(5)?}))
+        "guest":row.get::<_,bool>(5)?, "eligible_owner":acc.owner && row.get::<_,bool>(6)?}))
             },
         )
         .map_err(sql)?
@@ -110,7 +134,11 @@ pub(in crate::hub::team) fn list(db: &Connection, a: &Actor) -> Res<Vec<Value>> 
 }
 
 async fn index(State(team): State<Arc<Team>>, a: Actor) -> Reply {
-    team.read(&a, |db| Ok(Json(json!({"conversations":list(db,&a)?}))))
+    team.read(&a, |db| {
+        Ok(Json(
+            json!({"conversations":list(db,&a)?,"invitations":invitations::incoming(db,&a)?}),
+        ))
+    })
 }
 async fn detail(State(team): State<Arc<Team>>, a: Actor, Path(r): Path<String>) -> Reply {
     team.read(&a, |db| room(db, &a, &r).map(Json))
@@ -223,7 +251,11 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<NewRo
         }
         if !label(&input.name, 200)
             || !matches!(input.kind.as_str(), "group" | "direct")
-            || (input.kind == "direct" && (input.members.len() != 1 || input.project_id.is_some()))
+            || input.invitees.len() + input.members.len() >= 100
+            || (input.kind == "direct"
+                && (input.members.len() != 1
+                    || input.project_id.is_some()
+                    || !input.invitees.is_empty()))
         {
             return Err(BAD);
         }
@@ -251,6 +283,13 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<NewRo
             false,
         )?;
         for m in &input.members {
+            if input.kind == "group"
+                && m.kind == "user"
+                && input.project_id.is_none()
+                && !matches!(a.role.as_str(), "owner" | "admin")
+            {
+                return Err(DENIED);
+            }
             join(db, &a, &r, m, input.project_id.as_deref(), 1, false)?
         }
         policy(
@@ -261,6 +300,9 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<NewRo
             input.external.as_deref(),
             input.allow_model,
         )?;
+        for user in &input.invitees {
+            invitations::issue(db, &a, &r, 1, Some(user), 86400)?;
+        }
         audit(db, &a, "conversation.create", &r)?;
         room(db, &a, &r).map(Json)
     })
@@ -349,8 +391,18 @@ async fn add(
             kind: input.kind,
             id: input.id,
         };
+        if m.kind == "user"
+            && acc.project.is_none()
+            && !matches!(a.role.as_str(), "owner" | "admin")
+        {
+            return Err(DENIED);
+        }
         join(db, &a, &r, &m, acc.project.as_deref(), acc.seq + 1, false)?;
-        changed(db, &r, "member")?;
+        if m.kind == "user" {
+            invitations::admitted(db, &r, &m.id)?;
+        } else {
+            changed(db, &r, "member")?;
+        }
         audit(db, &a, "conversation.add", &m.id)?;
         room(db, &a, &r).map(Json)
     })
@@ -460,7 +512,7 @@ pub(in crate::hub::team) fn revoke_project(db: &Connection, project: &str, user:
         .map_err(sql)?;
     for (r, owner) in rooms {
         if owner {
-            dissolve(db, &r)?
+            return Err(STALE);
         } else {
             depart(db, &r, "user", user)?
         }
@@ -470,100 +522,34 @@ pub(in crate::hub::team) fn revoke_project(db: &Connection, project: &str, user:
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Invite {
+struct Transfer {
     version: i64,
-    ttl: Option<i64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Token {
-    token: String,
+    user: String,
 }
 
-fn digest(token: &str) -> Vec<u8> {
-    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
-        .as_ref()
-        .to_vec()
-}
-
-async fn invite(
+async fn transfer(
     State(team): State<Arc<Team>>,
     a: Actor,
     Path(r): Path<String>,
-    Json(p): Json<Invite>,
+    Json(t): Json<Transfer>,
 ) -> Reply {
-    team.tx(&a, |db| {
-        if manage(db, &a, &r, p.version)?.direct {
-            return Err(DENIED);
-        }
-        let ttl = p.ttl.unwrap_or(3600);
-        if !(60..=86400).contains(&ttl) {
-            return Err(BAD);
-        }
-        let token = format!("{}{}", id(), id());
-        let expires = now() + ttl;
-        db.execute(
-            "INSERT INTO im_invites(digest,room,version,expires) VALUES(?1,?2,?3,?4)",
-            params![digest(&token), r, p.version, expires],
-        )
-        .map_err(sql)?;
-        audit(db, &a, "conversation.invite", &r)?;
-        Ok(Json(json!({"token":token,"expires":expires})))
-    })
-}
-
-fn invitation(db: &Connection, a: &Actor, token: &str) -> Res<Value> {
-    db.query_row("SELECT c.id,c.name,c.seq+1,c.allow_model,c.external,c.project,i.expires
-        FROM im_invites i JOIN im_rooms c ON i.room=c.id AND i.version=c.version
-        WHERE i.digest=?1 AND c.space=?2 AND NOT c.closed AND i.used_by IS NULL AND i.expires>unixepoch()",
-        params![digest(token),a.space],|row|Ok(json!({"id":row.get::<_,String>(0)?,
-        "name":row.get::<_,String>(1)?,"visible_from":row.get::<_,i64>(2)?,"allow_model":row.get::<_,bool>(3)?,
-        "external":row.get::<_,String>(4)?,"project_id":row.get::<_,Option<String>>(5)?,"expires":row.get::<_,i64>(6)?})))
-        .optional().map_err(sql)?.ok_or(HIDDEN)
-}
-
-async fn preview(State(team): State<Arc<Team>>, a: Actor, Json(p): Json<Token>) -> Reply {
-    team.read(&a, |db| invitation(db, &a, &p.token).map(Json))
-}
-
-async fn accept(State(team): State<Arc<Team>>, a: Actor, Json(p): Json<Token>) -> Reply {
-    team.tx(&a, |db| {
-        if let Some(r) = db
-            .query_row(
-                "SELECT i.room FROM im_invites i JOIN im_members m ON i.room=m.room
-            AND i.used_by=m.member AND i.generation=m.generation AND m.active
-            WHERE i.digest=?1 AND i.used_by=?2",
-                params![digest(&p.token), a.user],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql)?
-        {
-            return room(db, &a, &r).map(Json);
-        }
-        let info = invitation(db, &a, &p.token)?;
-        let r = info["id"].as_str().ok_or(INTERNAL)?;
-        join(
-            db,
-            &a,
-            r,
-            &Member {
-                kind: "user".into(),
-                id: a.user.clone(),
-            },
-            info["project_id"].as_str(),
-            info["visible_from"].as_i64().ok_or(INTERNAL)?,
-            true,
-        )?;
-        changed(db, r, "member")?;
-        let generation = access(db, &a, r)?.generation;
-        db.execute(
-            "UPDATE im_invites SET used_by=?2,generation=?3 WHERE digest=?1 AND used_by IS NULL",
-            params![digest(&p.token), a.user, generation],
-        )
-        .map_err(sql)?;
-        audit(db, &a, "conversation.accept", r)?;
-        room(db, &a, r).map(Json)
+    team.tx(&a,|db|{
+        let acc=manage(db,&a,&r,t.version)?;
+        require_recent(db,&a)?;
+        if acc.direct || t.user==a.user {return Err(DENIED);}
+        let eligible:bool=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM im_members m JOIN users u ON u.id=m.member
+             JOIN space_members s ON s.user=m.member AND s.space=?3
+             WHERE m.room=?1 AND m.member=?2 AND m.active AND m.kind='user' AND NOT m.guest
+               AND u.enabled AND s.role!='guest' AND (?4 IS NULL OR EXISTS(
+                   SELECT 1 FROM project_members p WHERE p.project=?4 AND p.user=m.member AND p.role IN ('owner','admin'))))",
+            params![r,t.user,a.space,acc.project],|row|row.get(0)).map_err(sql)?;
+        if !eligible {return Err(DENIED);}
+        db.execute("UPDATE im_rooms SET owner=?2 WHERE id=?1",params![r,t.user]).map_err(sql)?;
+        db.execute("DELETE FROM im_invites WHERE room=?1 AND used_by IS NULL",[&r]).map_err(sql)?;
+        changed(db,&r,"settings")?;
+        audit(db,&a,"conversation.transfer",&format!("{r}/{}",t.user))?;
+        room(db,&a,&r).map(Json)
     })
 }
 

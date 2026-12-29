@@ -376,24 +376,31 @@ fn database() -> Result<Connection, Error> {
     let mut db = Connection::open(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;PRAGMA secure_delete=ON;")?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !(0..=2).contains(&version) {
+    if !(0..=3).contains(&version) {
         return Err("unsupported team database version".into());
     }
     let tx = db.transaction()?;
-    if version == 2 && tx.query_row(
+    if version >= 2 && tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM team_assets WHERE scope_since IS NULL OR scope_since NOT BETWEEN 1 AND head)",
         [],
         |row| row.get::<_,bool>(0),
     )? {
         return Err("invalid team Agent history boundary".into());
     }
+    if version == 3 && !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='team_project_agents')
+         AND EXISTS(SELECT 1 FROM pragma_table_info('im_invites') WHERE name='invitation_id')",[],
+        |row|row.get::<_,bool>(0),
+    )? {
+        return Err("incomplete team authorization schema".into());
+    }
     tx.execute_batch(include_str!("team/schema.sql"))?;
     im::init(&tx)?;
     agents::init(&tx)?;
     channels::init(&tx)?;
     tasks::init(&tx)?;
-    // Older Hubs do not enforce the history boundary on Agent scope changes.
-    tx.execute_batch("PRAGMA user_version=2;")?;
+    // Older Hubs cannot enforce project Agent policies or directed invitations.
+    tx.execute_batch("PRAGMA user_version=3;")?;
     tx.commit()?;
     Ok(db)
 }

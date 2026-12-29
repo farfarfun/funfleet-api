@@ -8,7 +8,7 @@ mod attachments;
 mod messages;
 mod rooms;
 pub(super) use messages::{Route, incoming, message, project_sources, publish};
-pub(super) use rooms::{list, revoke_project, room};
+pub(super) use rooms::{claim_invite, list, revoke_project, room};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const HIDDEN: StatusCode = StatusCode::NOT_FOUND;
@@ -17,7 +17,21 @@ const STALE: StatusCode = StatusCode::CONFLICT;
 const BUSY: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("im/schema.sql"))
+    // A v2 code had neither a verified issuer nor a designated recipient.
+    // Keep membership history; require a fresh invitation after the upgrade.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='im_invites')
+         AND NOT EXISTS(SELECT 1 FROM pragma_table_info('im_invites') WHERE name='invitation_id')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch("DROP TABLE im_invites")?;
+    }
+    db.execute_batch(include_str!("im/schema.sql"))?;
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS im_invites_inbox ON im_invites(recipient,expires);
+        CREATE INDEX IF NOT EXISTS im_invites_room ON im_invites(room,version);",
+    )
 }
 
 pub(super) fn routes() -> Router<Arc<Team>> {

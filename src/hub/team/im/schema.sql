@@ -17,7 +17,9 @@ CREATE TABLE IF NOT EXISTS im_members(
 CREATE INDEX IF NOT EXISTS im_members_actor ON im_members(member,kind,active,room);
 CREATE TABLE IF NOT EXISTS im_invites(
     digest BLOB PRIMARY KEY, room TEXT NOT NULL REFERENCES im_rooms(id), version INTEGER NOT NULL,
-    expires INTEGER NOT NULL, used_by TEXT, generation INTEGER
+    expires INTEGER NOT NULL, used_by TEXT, generation INTEGER,
+    invitation_id TEXT NOT NULL UNIQUE, recipient TEXT REFERENCES users(id),
+    issuer TEXT NOT NULL REFERENCES users(id), project_member INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS im_messages(
     id TEXT PRIMARY KEY, room TEXT NOT NULL REFERENCES im_rooms(id), seq INTEGER NOT NULL,

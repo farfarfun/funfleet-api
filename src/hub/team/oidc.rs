@@ -461,7 +461,9 @@ fn enroll(db: &Connection, issuer: &str, identity: &Identity, flow: &Flow, token
         }
     }
     if let Some(key) = &flow.invite {
-        projects::accept(db, &user, key)?;
+        if !im::claim_invite(db, &user, key)? {
+            projects::accept(db, &user, key)?;
+        }
     }
     let seed:String=db.query_row("SELECT space FROM space_members WHERE user=?1 ORDER BY space='default' DESC,space LIMIT 1",[&user],|r|r.get(0))
         .optional().map_err(sql)?.ok_or(FORBIDDEN)?;

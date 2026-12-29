@@ -21,8 +21,13 @@ fn audience(db: &Connection, a: &Actor, t: &Task, room: &str) -> Res<Value> {
     // Membership version, route opt-ins and source edits must survive the review window unchanged.
     let sources = t.bound_sources(db, a)?;
     let target = im::room(db, a, room)?;
-    if target["kind"] != "group"
-        || (target["project_id"] != t.plan.project && !target["project_id"].is_null())
+    // Client responses redact project ids for guests; use the actual binding here.
+    let actual = im::access(db, a, room)?;
+    if actual.direct
+        || actual
+            .project
+            .as_ref()
+            .is_some_and(|p| p != &t.plan.project)
     {
         return Err(FORBIDDEN);
     }
