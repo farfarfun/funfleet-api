@@ -252,6 +252,12 @@ impl Console {
         Ok(id.to_owned())
     }
 
+    pub async fn inline_media_status(&self) -> Result<u64, Error> {
+        self.peer_call("display_links_status", json!({})).await?["remaining"]
+            .as_u64()
+            .ok_or_else(|| "invalid display-links status".into())
+    }
+
     pub async fn display_link(&self, href: &str, title: Option<&str>) -> Result<(), Error> {
         self.peer_call("display_links", json!({"href":href,"title":title}))
             .await?;

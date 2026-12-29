@@ -217,6 +217,10 @@ pub(super) async fn tool(
             result["deliveryMode"] = json!("queue");
             result
         }
+        Some("display_links_status") => {
+            let count:i64=db.query_row("SELECT coalesce((SELECT json_array_length(body) FROM display_links WHERE task=?1),0)",[id],|r|r.get(0)).map_err(|_|INTERNAL)?;
+            json!({"sessionId":caller,"remaining":8-count})
+        }
         Some("display_links") => {
             let item = display_link(args)?;
             let tx = db.transaction().map_err(|_| INTERNAL)?;
