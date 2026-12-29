@@ -971,8 +971,8 @@ fn session(db: &Connection, thread: &str, namespace: &str) -> Result<Value, Stat
             'forkedFrom',r.branch->>'source',
             'conversationBranch',json((SELECT body FROM branch_info WHERE thread=r.id)))),
         'metadataVersion',r.head,'contentRevision',r.head,'agentState',NULL,'agentStateVersion',0,
-        'model',iif(c.thread IS NULL,s.model,c.model),'modelReasoningEffort',iif(c.thread IS NULL,s.effort,iif(r.agent='codex',c.effort,NULL)),
-        'effort',iif(r.agent='claude',iif(c.thread IS NULL,s.effort,c.effort),NULL)),json_object('serviceTier',(SELECT tier FROM codex_tiers WHERE thread=r.id),'notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
+        'model',iif(c.thread IS NULL,s.model,c.model),'modelReasoningEffort',iif(r.agent IN ('codex','opencode','dsh'),iif(c.thread IS NULL,s.effort,c.effort),NULL),
+        'effort',iif(r.agent IN ('claude','pi','kimi','copilot','grok','antigravity'),iif(c.thread IS NULL,s.effort,c.effort),NULL)),json_object('serviceTier',(SELECT tier FROM codex_tiers WHERE thread=r.id),'notifyUpdatedAt',n.updated,'blockedAck',json(n.ack),
         'lastNotify',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'status',n.status,'note',n.note))),
         'permissionMode',(SELECT mode FROM opencode_modes WHERE thread=r.id),'collaborationMode',(SELECT 'plan' FROM codex_plans WHERE thread=r.id)))
       FROM sessions r JOIN stats JOIN sessions s ON s.rowid=stats.last LEFT JOIN session_config c ON c.thread=r.id LEFT JOIN session_notify n ON n.thread=r.id

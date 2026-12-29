@@ -335,10 +335,14 @@ pub(super) async fn set_model(
         return Err(StatusCode::CONFLICT);
     }
     control::check(&db, &id, None)?;
-    if !matches!(agent.as_str(), "claude" | "codex" | "pi" | "opencode")
-        || patch.contains_key("effort")
-            && !(agent == "claude" || agent == "pi" && field == "effort")
-        || field == "modelReasoningEffort" && !matches!(agent.as_str(), "codex" | "opencode")
+    let kind = serde_json::from_value::<Agent>(json!(agent)).map_err(|_| bad)?;
+    let reasoning_field = matches!(kind, Agent::Codex | Agent::Opencode | Agent::Dsh);
+    if kind == Agent::Cursor
+        || field == "effort" && reasoning_field
+        || field == "modelReasoningEffort" && !reasoning_field
+        || field == "model"
+            && patch.contains_key("effort")
+            && !matches!(kind, Agent::Claude | Agent::Antigravity)
     {
         return Err(bad);
     }
@@ -371,11 +375,10 @@ pub(super) async fn set_model(
                     value.as_str().ok_or(bad)?.trim()
                 };
                 if key == "model" {
-                    let kind = serde_json::from_value::<Agent>(json!(agent)).map_err(|_| bad)?;
                     if !valid_agent_model(kind, s) {
                         return Err(bad);
                     }
-                } else if matches!(agent.as_str(), "codex" | "opencode")
+                } else if !matches!(kind, Agent::Claude | Agent::Pi)
                     && !matches!(s, "low" | "medium" | "high")
                     && !(agent == "codex" && s == "xhigh")
                 {

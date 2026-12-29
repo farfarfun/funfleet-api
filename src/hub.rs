@@ -287,7 +287,7 @@ async fn snapshot(
         'blocker',json(iif(n.stamp IS NULL,NULL,json_object('at',n.stamp,'note',n.note,'status',n.status))),
         'unread',(r.manual OR r.head>r.read_rev),'contentRevision',r.head,
         'readState',json_object('readRevision',r.read_rev,'manualUnread',json(iif(r.manual,'true','false')),'version',r.read_version),'active',latest.active,'agentState',json_object('controlledByUser',json(iif(EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),'true','false'))),'pinned',r.pinned=1,'globalPinned',r.pinned=2,'archived',r.archived,'machine',s.machine,'workspace',s.workspace,'agent',s.agent,
-        'sessionDefaults',CASE WHEN r.agent IN ('claude','codex','opencode','pi') AND r.native IS NOT NULL AND NOT latest.active AND NOT r.archived
+        'sessionDefaults',CASE WHEN r.agent IN ('claude','codex','opencode','pi','grok','kimi','dsh','copilot','antigravity') AND r.native IS NOT NULL AND NOT latest.active AND NOT r.archived
           AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id)
           THEN json_object('model',(SELECT model FROM session_config WHERE thread=r.id),'effort',(SELECT effort FROM session_config WHERE thread=r.id)) END,
         'collaborationMode',CASE WHEN r.agent='codex' AND r.native IS NOT NULL AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id) AND EXISTS(SELECT 1 FROM machines WHERE name=r.machine AND codex_plan AND seen>=unixepoch()-15) THEN iif(EXISTS(SELECT 1 FROM codex_plans WHERE thread=r.id),'plan','default') END,
@@ -416,6 +416,15 @@ pub(super) fn valid_model(model: &str) -> bool {
 }
 
 pub(super) fn valid_agent_model(agent: Agent, model: &str) -> bool {
+    if agent == Agent::Dsh && model.starts_with('[') {
+        return model.len() <= 100
+            && serde_json::from_str::<[String; 2]>(model).is_ok_and(|parts| {
+                parts
+                    .iter()
+                    .all(|part| valid_model(part) && !part.starts_with('.'))
+                    && json!(parts).to_string() == model
+            });
+    }
     if agent == Agent::Claude
         && let Some(base) = model.strip_suffix("[1m]")
     {
