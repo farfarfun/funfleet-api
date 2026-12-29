@@ -144,6 +144,7 @@ struct Report {
 
 #[derive(Serialize, Deserialize)]
 struct Poll {
+    supervised_instance: Option<String>,
     #[serde(default)]
     pinned_fork: bool,
     #[serde(default)]

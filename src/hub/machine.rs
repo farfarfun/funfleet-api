@@ -28,13 +28,59 @@ pub(super) async fn stop(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<S
     Ok(Json(json!({"thread":thread,"state":"cancelled"})))
 }
 
+pub(super) async fn restart(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    hub.authorize(&h)?;
+    let db = hub.lock()?;
+    let state: Option<(bool,Option<String>,bool)>=db.query_row(
+        "SELECT seen>=unixepoch()-15,supervised_instance,EXISTS(SELECT 1 FROM sessions WHERE machine=?1 AND state='running')
+         FROM machines WHERE name=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?;
+    let (status, code, error) = match state {
+        None => (
+            StatusCode::NOT_FOUND,
+            "machine_not_found",
+            "Machine not found",
+        ),
+        Some((false, ..)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "machine_offline",
+            "Machine is offline",
+        ),
+        Some((_, None, _)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "restart_unsupported",
+            "Restart requires a supervised single-slot foreground runner",
+        ),
+        Some((_, _, true)) => (
+            StatusCode::CONFLICT,
+            "restart_failed",
+            "Runner has an active task",
+        ),
+        Some((true, Some(instance), false)) => {
+            db.execute(
+                "INSERT OR REPLACE INTO runner_restarts VALUES(?1,?2,unixepoch()+15)",
+                params![id, instance],
+            )
+            .map_err(|_| INTERNAL)?;
+            return Ok((
+                StatusCode::OK,
+                Json(json!({"message":"Runner stop requested; supervisor must relaunch"})),
+            ));
+        }
+    };
+    Ok((status, Json(json!({"error":error,"code":code}))))
+}
+
 pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
     hub.authorize(&h)?;
     let db = hub.lock()?;
     let machines=query(&db,"SELECT json_object('id',m.name,'namespace',?1,'seq',m.seen,'active',json('true'),
       'createdAt',m.first_seen*1000,'updatedAt',m.seen*1000,'activeAt',m.seen*1000,
       'metadata',json_patch(json_object('host',m.name,'platform',coalesce(m.platform,'unknown'),
-        'happyCliVersion',coalesce(m.version,'unknown'),'workspaceRoots',json(m.workspaces)),
+        'happyCliVersion',coalesce(m.version,'unknown'),'supervisedRestart',json(iif(m.supervised_instance IS NULL,'false','true')),'workspaceRoots',json(m.workspaces)),
         json_object('displayName',n.label)),
       'metadataVersion',coalesce(n.version,0),'runnerState',NULL,'runnerStateVersion',0)
       FROM machines m LEFT JOIN machine_labels n ON m.name=n.machine WHERE m.seen>=unixepoch()-15 ORDER BY m.name",

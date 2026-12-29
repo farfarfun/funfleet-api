@@ -501,6 +501,10 @@ async fn run_slot(
     ready: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let mut pending = Poll {
+        supervised_instance: (ready.is_none()
+            && parallel == 1
+            && env::var("FUNFLEET_RUNNER_SUPERVISED").as_deref() == Ok("1"))
+        .then(|| uuid::Uuid::new_v4().to_string()),
         platform: Some(std::env::consts::OS.to_owned()),
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         quotas: agents.iter().any(Agent::supports_quotas)
@@ -575,6 +579,18 @@ async fn run_slot(
         match response {
             Ok(r) if r.status().is_success() => {
                 if let Ok(next) = r.json::<Value>().await {
+                    if let Some(instance) = &pending.supervised_instance
+                        && next["restart"].as_str() == Some(instance.as_str())
+                        && next.get("project").is_none()
+                        && next.get("id").is_none()
+                        && worker.is_none()
+                        && pending.report.is_none()
+                        && pending.progress.is_none()
+                        && pending.result.is_none()
+                    {
+                        eprintln!("Restart requested, returning control to supervisor");
+                        return Ok(());
+                    }
                     if next["stop"]
                         .as_str()
                         .is_some_and(|id| pending.progress.as_ref().is_some_and(|p| p.id == id))

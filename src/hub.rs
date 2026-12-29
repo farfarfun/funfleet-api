@@ -267,7 +267,7 @@ async fn snapshot(
         .map_err(|_| INTERNAL)?;
     let mut machines = query(
         &db,
-        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'opencodeModels',opencode_models,'kimiModels',kimi_models,'grokModels',grok_models,'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'opencodeModels',opencode_models,'kimiModels',kimi_models,'grokModels',grok_models,'supervisedRestart',json(iif(supervised_instance IS NULL,'false','true')),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     for machine in &mut machines {
@@ -1786,6 +1786,11 @@ async fn poll(
 }
 
 fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Relay>) -> Reply {
+    if let Some(id) = &request.supervised_instance
+        && (request.parallel != Some(1) || uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let tools = tools::encode(request.tools)?;
     let mut db = hub.lock()?;
     let roots = request
@@ -1837,14 +1842,14 @@ fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Re
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND opencode_models=?12 AND project=?13 AND kimi_models=?14 AND grok_models=?15 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.opencode_models,request.project,request.kimi_models,request.grok_models],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND opencode_models=?12 AND project=?13 AND kimi_models=?14 AND grok_models=?15 AND supervised_instance IS ?16 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.opencode_models,request.project,request.kimi_models,request.grok_models,request.supervised_instance],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM agent_catalog WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         params![
             name,
             agents,
@@ -1853,7 +1858,7 @@ fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Re
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models,request.claude_models,request.opencode_models,request.kimi_models,request.grok_models
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models,request.claude_models,request.opencode_models,request.kimi_models,request.grok_models,request.supervised_instance
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -2052,6 +2057,11 @@ fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Re
     if request.busy {
         return Ok(Json(Value::Null));
     }
+    if let Some(instance)=request.supervised_instance && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_restarts WHERE machine=?1 AND instance=?2 AND expires>unixepoch())",
+        params![name,instance],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+        return Ok(Json(json!({"restart":instance})));
+    }
     if jobs::wake(&mut db, name)? {
         hub.notify();
     }
@@ -2162,7 +2172,8 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         CREATE TEMP TRIGGER replace_review AFTER UPDATE ON approvals BEGIN DELETE FROM telegram_reviews WHERE task=OLD.task; END;
         CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER,opencode_models INTEGER,kimi_models INTEGER,grok_models INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER,opencode_models INTEGER,kimi_models INTEGER,grok_models INTEGER,supervised_instance TEXT);
+        CREATE TEMP TABLE runner_restarts(machine TEXT PRIMARY KEY,instance TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
         state TEXT DEFAULT 'queued', created INTEGER DEFAULT(unixepoch()), started INTEGER,output TEXT DEFAULT '');")?;
@@ -2616,6 +2627,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/machines/{id}/codex-models",get(machine::codex_models))
         .route("/api/sessions/{id}/codex-models",get(machine::codex_models))
         .route("/api/machines/{id}",axum::routing::patch(machine::rename))
+        .route("/api/machines/{id}/restart-runner",post(machine::restart))
         .route("/api/machines/{id}/agent-availability",get(machine::availability))
         .route("/api/machines/{id}/agent-quotas",get(quotas::one))
         .route("/api/usage/summary", get(activity::usage))
