@@ -577,21 +577,20 @@ async fn logout(
     if input.all && input.session.is_some() {
         return Err(BAD);
     }
-    let clear=team.tx(&a,|db|{
+    let clear=team.system(|db|{
+        let (current, delegated)=verified_session(db,&a.space,&a.user,&a.session)?;
+        if current!=a{return Err(INVALID);}
         let key=if let Some(session)=input.session{
             db.query_row("SELECT session FROM login_sessions WHERE id=?1 AND user=?2",params![session,a.user],|r|r.get::<_,String>(0))
                 .optional().map_err(sql)?.ok_or(MISSING)?
         }else{a.session.clone()};
-        if input.all || key!=a.session{
-            db.query_row("SELECT 1 FROM login_sessions WHERE session=?1 AND space IS NULL",[&a.session],|_|Ok(()))
-                .optional().map_err(sql)?.ok_or(FORBIDDEN)?;
-        }
+        if delegated && (input.all || key!=a.session){return Err(FORBIDDEN);}
         if input.all{
             db.execute("UPDATE login_sessions SET revoked=unixepoch() WHERE user=?1 AND revoked IS NULL",[&a.user]).map_err(sql)?;
             db.execute("DELETE FROM upstream_tokens WHERE session IN(SELECT session FROM login_sessions WHERE user=?1)",[&a.user]).map_err(sql)?;
         }else{revoke_device(db,&a.user,&key)?;}
         audit(db,&a,if input.all{"auth.logout_all"}else{"auth.logout"},&a.user)?;
-        Ok(input.all||key==a.session)
+        Ok(!delegated && (input.all||key==a.session))
     })?;
     let reply = Json(json!({"ok":true})).into_response();
     Ok(if clear {

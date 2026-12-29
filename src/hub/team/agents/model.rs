@@ -130,3 +130,46 @@ pub(super) async fn request(
     }
     completed(&serde_json::from_slice(&buf).map_err(|_| "INCOMPLETE")?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response() -> Value {
+        json!({"status":"completed","usage":{"total_tokens":103},"output":[
+            {"type":"reasoning","summary":"never shown"},
+            {"type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"第"},
+                {"type":"output_text","text":"一轮"}
+            ]}
+        ]})
+    }
+
+    #[test]
+    fn accepts_only_a_metered_text_response() {
+        let mut value = response();
+        let answer = completed(&value).unwrap();
+        assert_eq!(answer.used, 103);
+        assert_eq!(answer.text, "第一轮");
+        for count in [json!(-1), json!(0), Value::Null, json!("2")] {
+            value["usage"]["total_tokens"] = count;
+            assert!(matches!(completed(&value), Err("METERING_UNAVAILABLE")));
+        }
+    }
+
+    #[test]
+    fn mixed_tool_and_non_text_output_never_commits_partial_text() {
+        let mut value = response();
+        value["output"][1]["content"][1]["type"] = json!("refusal");
+        assert!(matches!(completed(&value), Err("UNSAFE_OUTPUT")));
+        let mut value = response();
+        value["output"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"function_call"}));
+        assert!(matches!(completed(&value), Err("UNSAFE_OUTPUT")));
+        let mut value = response();
+        value["status"] = json!("incomplete");
+        assert!(matches!(completed(&value), Err("INCOMPLETE")));
+    }
+}

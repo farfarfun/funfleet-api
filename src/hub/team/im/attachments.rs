@@ -109,3 +109,21 @@ async fn download(
             }).optional().map_err(sql)?.ok_or(HIDDEN)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::valid;
+
+    #[test]
+    fn rejects_empty_mislabelled_and_binary_text_uploads() {
+        assert!(valid("text/markdown", "## 核对".as_bytes()));
+        assert!(valid("application/pdf", b"%PDF-1.7"));
+        assert!(!valid("text/plain", b""));
+        assert!(!valid("text/plain", b"a\x00b"));
+        assert!(!valid("text/plain", b"\xff"));
+        assert!(!valid("image/png", b"plain"));
+        assert!(!valid("image/jpeg", b"\xff\xd8\xff"));
+        assert!(!valid("image/webp", b"RIFF"));
+        assert!(!valid("image/svg+xml", b"<svg/>"));
+    }
+}

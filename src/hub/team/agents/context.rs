@@ -219,3 +219,27 @@ async fn preview(
 ) -> Reply {
     show(&team, &a, &r, &agent, &input)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relevance_does_not_expand_the_audience() {
+        assert!(relevant("数据库设计", "怎样设计索引"));
+        assert!(relevant("Review Guide", "please REVIEW this"));
+        assert!(!relevant("数据库设计", "数"));
+        assert!(!relevant("Review", ""));
+        let guest_group = Audience {
+            lower: 1,
+            private: false,
+            internal: false,
+            members_only: false,
+            project: Some("one".into()),
+        };
+        for scope in ["personal", "project", "space"] {
+            assert!(!guest_group.accepts(&json!({"scope":scope,"project_id":"one"})));
+        }
+        assert!(guest_group.accepts(&json!({"scope":"space","builtin":true})));
+    }
+}

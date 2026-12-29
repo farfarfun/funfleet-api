@@ -123,7 +123,31 @@ fn available(db: &Connection, cfg: &App) -> Res<()> {
     if !cfg.enabled || paused(db, cfg)? {
         return Err(UNAVAILABLE);
     }
+    cfg.key()?;
+    if cfg.provider == "telegram" {
+        cfg.webhook()?;
+    }
     Ok(())
+}
+
+/// Called by active_device, including the transaction-time recheck. Do not
+/// re-enter Link::valid here, since it also checks the active device.
+pub(super) fn check_device(db: &Connection, space: &str, user: &str, session: &str) -> Res<()> {
+    let (alias, scope): (String, String) = db
+        .query_row(
+            "SELECT app,scope FROM channel_connections WHERE active=1
+             AND session=?1 AND space=?2 AND user=?3",
+            params![session, space, user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(INVALID)?;
+    let cfg = app(&alias).map_err(|e| if e == MISSING { INVALID } else { e })?;
+    if cfg.scope() != scope || cfg.space != space {
+        return Err(INVALID);
+    }
+    available(db, &cfg)
 }
 
 // Rejections must not roll back the counter for unauthenticated guesses.

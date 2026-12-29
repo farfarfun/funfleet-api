@@ -7,7 +7,7 @@ use funfleet_core::source::{PinnedRepository, TreeBudget, relative_name};
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 fn safe_file(path: &str) -> bool {
-    relative_name(path) && matches!(path.rsplit('.').next(), Some("md" | "txt" | "json"))
+    relative_name(path) && matches!(path.rsplit_once('.'), Some((_, "md" | "txt" | "json")))
 }
 
 async fn object(client: &reqwest::Client, url: String) -> Res<Value> {
@@ -251,4 +251,45 @@ pub(super) fn validate(body: &mut Value) -> Res<()> {
     );
     body["source"] = json!(source);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_bounded_inert_documents_and_hashes_references() {
+        let mut body = json!({
+            "source":"local", "path":"review/SKILL.md",
+            "content":"---\nengine: codex\nallowed-tools: []\n---\n[指南](refs/指南.md#limits)",
+            "files":[{"path":"refs/指南.md","content":"one"}]
+        });
+        validate(&mut body).unwrap();
+        let original = body["digest"].clone();
+        validate(&mut body).unwrap();
+        assert_eq!(original, body["digest"]);
+        body["files"][0]["content"] = json!("two");
+        validate(&mut body).unwrap();
+        assert_ne!(original, body["digest"]);
+        for path in ["md", "/a.txt", "../a.md", "A.sh", "a.md.exe", "skill.md"] {
+            body["files"][0]["path"] = json!(path);
+            assert_eq!(validate(&mut body), Err(BAD), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_truncation_unsupported_dependencies_and_unsafe_links() {
+        assert!(tree(&json!({"truncated":true,"tree":[]})).is_err());
+        assert!(tree(&json!({"tree":[]})).is_err());
+        for content in [
+            "---\nallowed-tools: [shell]\n---\nDanger",
+            "---\nengine: other\n---\nUnknown",
+            "---\nname: no-end",
+            "[resource](../other.md)",
+            "![pixel](https://example.invalid/pixel)",
+            "<IMG src=x>",
+        ] {
+            assert_eq!(check_markdown(content), Err(BAD));
+        }
+    }
 }

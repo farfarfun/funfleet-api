@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS channel_connections(
     created INTEGER NOT NULL DEFAULT(unixepoch())
 );
 CREATE UNIQUE INDEX IF NOT EXISTS channel_one_link ON channel_connections(scope,subject) WHERE active=1;
+CREATE UNIQUE INDEX IF NOT EXISTS channel_device ON channel_connections(session) WHERE active=1;
 CREATE INDEX IF NOT EXISTS channel_user ON channel_connections(space,user,active);
 CREATE TABLE IF NOT EXISTS channel_bots(
     scope TEXT NOT NULL,subject TEXT NOT NULL,started INTEGER NOT NULL,PRIMARY KEY(scope,subject)

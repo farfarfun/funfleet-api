@@ -139,7 +139,11 @@ impl FromRequestParts<Arc<Team>> for Actor {
                 db.query_row("SELECT space FROM space_members WHERE user=?1 ORDER BY space='default' DESC,space LIMIT 1",
                     [&user],|r|r.get(0)).optional().map_err(sql)?.ok_or(INVALID)?
             };
-            active_device(&db, &selected, &user, &key)?
+            if parts.uri.path() == "/api/v2/auth/logout" {
+                verified_session(&db, &selected, &user, &key)?.0
+            } else {
+                active_device(&db, &selected, &user, &key)?
+            }
         };
         if !browser {
             let path = parts.uri.path();
@@ -184,18 +188,27 @@ fn current(db: &Connection, space: &str, user: &str) -> Res<Actor> {
         session: String::new(),
     })
 }
-fn active_device(db: &Connection, space: &str, user: &str, session: &str) -> Res<Actor> {
+// Logout authenticates the session even when its channel has been suspended.
+// Every other request also requires an active, currently authorized device.
+fn verified_session(db: &Connection, space: &str, user: &str, session: &str) -> Res<(Actor, bool)> {
     let mut a = current(db, space, user)?;
-    db.query_row(
-        "SELECT 1 FROM login_sessions WHERE session=?1 AND user=?2 AND (space IS NULL OR space=?3)
+    let delegated = db.query_row(
+        "SELECT space IS NOT NULL FROM login_sessions WHERE session=?1 AND user=?2 AND (space IS NULL OR space=?3)
         AND revoked IS NULL AND expires>unixepoch()",
         params![session, user, space],
-        |_| Ok(()),
+        |row| row.get(0),
     )
     .optional()
     .map_err(sql)?
     .ok_or(INVALID)?;
     a.session = session.into();
+    Ok((a, delegated))
+}
+fn active_device(db: &Connection, space: &str, user: &str, session: &str) -> Res<Actor> {
+    let (a, delegated) = verified_session(db, space, user, session)?;
+    if delegated {
+        channels::check_device(db, space, user, session)?;
+    }
     Ok(a)
 }
 fn require_recent(db: &Connection, a: &Actor) -> Res<()> {
