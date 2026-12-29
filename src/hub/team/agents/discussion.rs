@@ -51,7 +51,7 @@ fn candidate_model(db: &Connection, a: &Actor, room: &str, entry: &Value) -> Res
 }
 
 fn step(db: &Connection, a: &Actor, r: &str, agent: &str, role: &str, mode: &str) -> Res<Step> {
-    let current = snapshot(db, a, r, agent)?;
+    let current = context::room_agent(db, a, r, agent)?;
     if !model::available(&current) {
         return Err(DENIED);
     }
@@ -77,7 +77,7 @@ fn participants(db: &Connection, a: &Actor, r: &str) -> Res<Vec<String>> {
         .map_err(sql)?;
     let mut visible = Vec::new();
     for agent in ids {
-        match snapshot(db, a, r, &agent) {
+        match context::room_agent(db, a, r, &agent) {
             Ok(_) => visible.push(agent),
             Err(HIDDEN | DENIED) => continue,
             Err(code) => return Err(code),
@@ -96,7 +96,7 @@ fn choose(
 ) -> Res<Vec<Step>> {
     let mut choices = Vec::new();
     for agent in participants(db, a, r)? {
-        let entry = published(db, a, &agent, "agent", None)?;
+        let entry = context::room_agent(db, a, r, &agent)?;
         if entry["proactive"] != true || !candidate_model(db, a, r, &entry)? {
             continue;
         }

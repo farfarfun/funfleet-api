@@ -59,7 +59,8 @@ fn read(
             SELECT json_group_array(j.value ORDER BY j.key) FROM json_each(m.mentions) j
             JOIN im_members t ON t.room=m.room AND t.member=j.value
             LEFT JOIN team_assets g ON t.kind='agent' AND g.id=t.member
-            WHERE t.kind='user' OR g.builtin OR (g.scope='space' AND ?5)
+            WHERE t.kind='user' OR ((g.builtin OR g.scope='space') AND ?5)
+                OR EXISTS(SELECT 1 FROM team_guest_agents v WHERE v.room=m.room AND v.id=t.member)
                 OR (g.scope='personal' AND c.kind='direct' AND g.owner=?6)
                 OR (g.scope='project' AND ?4 AND g.project=c.project)
         ) END,m.version,m.withdrawn,m.created,m.task,

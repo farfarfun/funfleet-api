@@ -43,6 +43,7 @@ impl Audience {
 
     fn accepts(&self, item: &Value) -> bool {
         match item["scope"].as_str() {
+            Some("guest") => !self.members_only,
             Some("personal") => self.private,
             Some("project") => {
                 self.internal && item["project_id"].as_str() == self.project.as_deref()
@@ -51,6 +52,31 @@ impl Audience {
             _ => false,
         }
     }
+}
+
+// Every participant, including the room owner, uses the same reduced profile
+// while a guest is present. Neither hosts nor proactive matching see the original.
+pub(super) fn room_agent(db: &Connection, a: &Actor, r: &str, id: &str) -> Res<Value> {
+    if Audience::load(db, a, r)?.members_only {
+        return member_agent(db, a, r, id);
+    }
+    db.query_row(
+        "SELECT name,published,engine,model,proactive,persona,generation
+         FROM team_guest_agents WHERE room=?1 AND id=?2",
+        params![r, id],
+        |row| {
+            Ok(json!({
+                "id":id,"scope":"guest","name":row.get::<_,String>(0)?,
+                "version":row.get::<_,i64>(1)?,"engine":row.get::<_,String>(2)?,
+                "model":row.get::<_,String>(3)?,"proactive":row.get::<_,bool>(4)?,
+                "persona":row.get::<_,String>(5)?,"generation":row.get::<_,i64>(6)?,
+                "rules":"","skills":[]
+            }))
+        },
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or(HIDDEN)
 }
 
 pub(super) fn relevant(description: &str, text: &str) -> bool {
@@ -275,8 +301,7 @@ fn show(team: &Team, a: &Actor, r: &str, agent: &str, input: &Preview) -> Reply 
         return Err(BAD);
     }
     team.read(a, |db| {
-        snapshot(db, a, r, agent)?;
-        let entry = published(db, a, agent, "agent", None)?;
+        let entry = room_agent(db, a, r, agent)?;
         let purpose = match input.action.as_deref() {
             Some(action @ ("read" | "write")) if im::access(db, a, r)?.internal => {
                 Purpose::Execution(action)

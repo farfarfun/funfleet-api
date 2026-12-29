@@ -116,7 +116,7 @@ fn authorize(db: &Connection, a: &Actor, fact: &Fact) -> Res<bool> {
             {
                 return Err(HIDDEN);
             }
-            snapshot(db, a, &fact.target, &fact.agent)?;
+            member_agent(db, a, &fact.target, &fact.agent)?;
             acc.owner || fact.scope == "session"
         }
         "task" => {
@@ -268,7 +268,7 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input
                 .map_err(sql)?
                 .ok_or(HIDDEN)?;
             let original = im::message(db, &a, &r, mid)?;
-            snapshot(db, &a, &r, &input.agent_id)?;
+            member_agent(db, &a, &r, &input.agent_id)?;
             if matches!(input.scope.as_str(), "group" | "session") && target != r {
                 return Err(DENIED);
             }

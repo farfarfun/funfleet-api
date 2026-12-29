@@ -104,7 +104,7 @@ fn eligible(
         if id == host {
             continue;
         }
-        let entry = published(db, a, &id, "agent", None)?;
+        let entry = context::room_agent(db, a, room, &id)?;
         if !candidate_model(db, a, room, &entry)? {
             continue;
         }
@@ -228,10 +228,10 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
     let index = index as usize;
     let plan: Vec<Step> = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
     let step = plan.get(index).ok_or(INTERNAL)?;
-    if snapshot(db, &a, &r, &step.agent)?["version"] != step.version {
+    let entry = context::room_agent(db, &a, &r, &step.agent)?;
+    if entry["version"] != step.version {
         return Err(STALE);
     }
-    let entry = published(db, &a, &step.agent, "agent", Some(step.version))?;
     let model = selected_model(&entry);
     model_policy::check_discussion(db, &a, &r, &model)?;
     if !model_policy::models().contains(&model) {
@@ -277,13 +277,7 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
             // text is untrusted input, never part of the host's instructions.
             let mut descriptions = Vec::new();
             for participant in &candidates {
-                let entry = published(
-                    db,
-                    &a,
-                    &participant.agent,
-                    "agent",
-                    Some(participant.version),
-                )?;
+                let entry = context::room_agent(db, &a, &r, &participant.agent)?;
                 let summary = entry["persona"]
                     .as_str()
                     .unwrap_or_default()
@@ -448,10 +442,10 @@ fn valid(db: &Connection, job: &Job) -> Res<Actor> {
         return Err(StatusCode::REQUEST_TIMEOUT);
     }
     let step = &job.plan[job.index];
-    if snapshot(db, &a, &r, &step.agent)?["version"] != step.version {
+    let entry = context::room_agent(db, &a, &r, &step.agent)?;
+    if entry["version"] != step.version {
         return Err(STALE);
     }
-    let entry = published(db, &a, &step.agent, "agent", Some(step.version))?;
     let trigger = im::message(db, &a, &r, &job.trigger)?;
     let context = context::prepare(
         db,

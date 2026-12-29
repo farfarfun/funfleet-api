@@ -85,11 +85,12 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
             "SELECT m.member,m.kind,CASE m.kind WHEN 'user' THEN u.name ELSE g.name END,
         m.generation,m.visible_from,m.guest,
         (m.kind='user' AND NOT m.guest AND u.enabled AND m.member!=?2 AND
-         (?6 IS NULL OR EXISTS(SELECT 1 FROM project_members p WHERE p.project=?6 AND p.user=m.member AND p.role IN ('owner','admin'))))
+         (?6 IS NULL OR EXISTS(SELECT 1 FROM project_members p WHERE p.project=?6 AND p.user=m.member AND p.role IN ('owner','admin')))),
+        EXISTS(SELECT 1 FROM team_guest_agents v WHERE v.room=m.room AND v.id=m.member) AS guest_ready
         FROM im_members m
         LEFT JOIN users u ON m.kind='user' AND u.id=m.member
         LEFT JOIN team_agents g ON m.kind='agent' AND g.id=m.member
-        WHERE m.room=?1 AND m.active AND (m.kind='user' OR g.builtin
+        WHERE m.room=?1 AND m.active AND (m.kind='user' OR guest_ready
         OR (g.scope='personal' AND g.owner=?2 AND ?3)
         OR (g.scope='space' AND ?4) OR (g.scope='project' AND ?5))
         ORDER BY m.rowid",
@@ -109,7 +110,8 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
                 Ok(json!({"id":row.get::<_,String>(0)?,
         "kind":row.get::<_,String>(1)?,"name":row.get::<_,Option<String>>(2)?,
         "generation":row.get::<_,i64>(3)?,"visible_from":row.get::<_,i64>(4)?,
-        "guest":row.get::<_,bool>(5)?, "eligible_owner":acc.owner && row.get::<_,bool>(6)?}))
+        "guest":row.get::<_,bool>(5)?, "eligible_owner":acc.owner && row.get::<_,bool>(6)?,
+        "guest_ready":row.get::<_,bool>(7)?}))
             },
         )
         .map_err(sql)?

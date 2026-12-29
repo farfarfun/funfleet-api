@@ -218,6 +218,7 @@ fn body_fields(kind: Kind, body: &Value) -> Res<()> {
             "name",
             "avatar",
             "persona",
+            "guest_persona",
             "rules",
             "model",
             "engine",
@@ -345,6 +346,12 @@ fn validate(
             || body["avatar"]
                 .as_str()
                 .is_some_and(|s| s.contains("://") || s.chars().any(char::is_control))
+        {
+            return Err(BAD);
+        }
+        text_field(body, "guest_persona", 4096)?;
+        if let Some(profile) = body["guest_persona"].as_str().filter(|s| !s.is_empty())
+            && (scope != "space" || profile.trim().is_empty() || memory::sensitive(profile))
         {
             return Err(BAD);
         }
@@ -575,6 +582,9 @@ async fn update(
         body.as_object_mut()
             .ok_or(INTERNAL)?
             .extend(p.as_object().ok_or(BAD)?.clone());
+        if moved {
+            body.as_object_mut().ok_or(INTERNAL)?.remove("guest_persona");
+        }
         validate(db, &a, kind, next_scope, next_project, &mut body)?;
         if moved {
             // Keep the identity, never publish earlier versions or memories to a new audience.
@@ -620,7 +630,10 @@ async fn action(
             if asset.version(&a)? != p.version || asset.archived || !asset.enabled {
                 return Err(STALE);
             }
-            let (body, published) = read_version(db, &key, p.version)?;
+            let (mut body, published) = read_version(db, &key, p.version)?;
+            body.as_object_mut()
+                .ok_or(INTERNAL)?
+                .remove("guest_persona");
             if !published && asset.owner != a.user {
                 return Err(DENIED);
             }
@@ -678,6 +691,11 @@ async fn action(
                     return Err(BAD);
                 }
                 let (mut previous, published) = read_version(db, &key, target)?;
+                // Reusing a prior version must not re-open a guest audience.
+                previous
+                    .as_object_mut()
+                    .ok_or(INTERNAL)?
+                    .remove("guest_persona");
                 if !published {
                     return Err(DENIED);
                 }

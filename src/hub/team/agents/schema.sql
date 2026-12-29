@@ -28,6 +28,22 @@ CREATE TABLE IF NOT EXISTS team_project_agents(
 );
 CREATE INDEX IF NOT EXISTS team_project_agent_id ON team_project_agents(agent,project);
 
+-- A guest may address this identity only in an authorized room. Project
+-- grants can narrow it. Never project the original body or its dependencies.
+CREATE VIEW IF NOT EXISTS team_guest_agents AS
+    SELECT c.id AS room, a.id, m.generation, a.name, a.published, a.body->>'engine' AS engine,
+           a.body->>'model' AS model, a.body->>'proactive' AS proactive,
+           CASE WHEN a.builtin THEN a.body->>'persona' ELSE a.body->>'guest_persona' END AS persona
+    FROM im_rooms c JOIN im_members m ON m.room=c.id AND m.kind='agent' AND m.active
+    JOIN team_agents a ON a.id=m.member AND (a.builtin OR a.space=c.space)
+    LEFT JOIN team_project_agents p ON p.project=c.project AND p.agent=a.id
+    WHERE NOT c.closed AND a.enabled AND NOT a.archived AND a.scope='space'
+        AND EXISTS(SELECT 1 FROM team_asset_versions v WHERE v.asset=a.id
+            AND v.version=a.published AND v.reviewed_by IS NOT NULL)
+        AND (a.builtin OR length(a.body->>'guest_persona')>0)
+        AND (p.project IS NULL OR EXISTS(
+            SELECT 1 FROM json_each(p.actions) WHERE value IN ('mention','host','active')));
+
 CREATE TABLE IF NOT EXISTS team_memories(
     id TEXT PRIMARY KEY, space TEXT NOT NULL, agent TEXT NOT NULL REFERENCES team_assets(id),
     author TEXT NOT NULL, scope TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,

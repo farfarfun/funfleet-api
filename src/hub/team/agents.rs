@@ -1,5 +1,5 @@
-//! Versioned discussion identities. Only the text-only Responses transport below
-//! can receive an IM discussion. No Runner, native CLI session or tool is used.
+//! Versioned identities use text-only requests for IM discussions.
+//! No Runner, native CLI session or tool is used for a discussion.
 use super::*;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -199,18 +199,16 @@ pub(super) fn assignable(db: &Connection, a: &Actor, agent: &str, room: &str) ->
     Ok(())
 }
 
-pub(super) fn snapshot(db: &Connection, a: &Actor, r: &str, agent: &str) -> Res<Value> {
+fn member_agent(db: &Connection, a: &Actor, r: &str, agent: &str) -> Res<Value> {
     let acc = im::access(db, a, r)?;
-    let entry = published(db, a, agent, "agent", None)?;
+    let mut entry = published(db, a, agent, "agent", None)?;
     if entry["scope"] == "project" && entry["project_id"].as_str() != acc.project.as_deref() {
         return Err(DENIED);
     }
     let generation:i64=db.query_row("SELECT generation FROM im_members WHERE room=?1 AND kind='agent' AND member=?2 AND active",
         params![r,agent],|row|row.get(0)).optional().map_err(sql)?.ok_or(HIDDEN)?;
-    Ok(
-        json!({"id":agent,"name":entry["name"],"version":entry["version"],"engine":entry["engine"],
-        "model":entry["model"],"generation":generation}),
-    )
+    entry["generation"] = json!(generation);
+    Ok(entry)
 }
 
 fn selected_model(entry: &Value) -> String {
@@ -235,8 +233,9 @@ pub(super) fn execution(
     if !im::access(db, a, r)?.internal {
         return Err(DENIED);
     }
-    let mut result = snapshot(db, a, r, agent)?;
-    let entry = published(db, a, agent, "agent", None)?;
+    let entry = context::room_agent(db, a, r, agent)?;
+    let mut result = json!({"id":agent,"name":entry["name"],"version":entry["version"],
+        "engine":entry["engine"],"generation":entry["generation"]});
     let prepared = context::prepare(
         db,
         a,
