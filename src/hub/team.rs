@@ -281,6 +281,7 @@ impl Team {
     }
     fn system<T>(&self, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
         let mut db = self.db.lock().map_err(|_| INTERNAL)?;
+        agents::expire(self, &db)?;
         let before = db.total_changes();
         let start = std::time::Instant::now();
         let result: Res<T> = (|| {
@@ -310,6 +311,7 @@ impl Team {
     }
     fn read<T>(&self, a: &Actor, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
         let db = self.db.lock().map_err(|_| INTERNAL)?;
+        agents::expire(self, &db)?;
         if &active_device(&db, &a.space, &a.user, &a.session)? != a {
             return Err(INVALID);
         }
