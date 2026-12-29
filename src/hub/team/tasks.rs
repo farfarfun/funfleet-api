@@ -109,8 +109,15 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
         .optional()
         .map_err(sql)?
         .ok_or(MISSING)?;
-    let (mut agent, bindings) =
-        agents::execution(db, a, &p.room, &p.agent, &p.instruction, &p.skills)?;
+    let (mut agent, bindings) = agents::execution(
+        db,
+        a,
+        &p.room,
+        &p.agent,
+        &p.instruction,
+        &p.skills,
+        &p.action,
+    )?;
     if agent["engine"] != "codex" {
         return Err(FORBIDDEN);
     }
@@ -300,6 +307,27 @@ pub(super) fn invalidate_user(db: &Connection, user: &str) -> Res<()> {
         db,
         "SELECT id FROM team_tasks WHERE user=?1 AND state IN('queued','waiting','running')",
         [user],
+        "AUTHORIZATION_CHANGED",
+    )
+}
+
+pub(super) fn invalidate_project(db: &Connection, project: &str) -> Res<()> {
+    db.execute(
+        "UPDATE team_proposals SET expires=0 WHERE expires>unixepoch() AND request->>'project'=?1
+         AND NOT EXISTS(SELECT 1 FROM team_tasks WHERE proposal=team_proposals.id)",
+        [project],
+    )
+    .map_err(sql)?;
+    db.execute(
+        "UPDATE task_publications SET expires=0 WHERE expires>unixepoch() AND message IS NULL AND task IN
+         (SELECT id FROM team_tasks WHERE project=?1)",
+        [project],
+    )
+    .map_err(sql)?;
+    stop_tasks(
+        db,
+        "SELECT id FROM team_tasks WHERE project=?1 AND state IN('queued','waiting','running')",
+        [project],
         "AUTHORIZATION_CHANGED",
     )
 }

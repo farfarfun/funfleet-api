@@ -11,6 +11,8 @@ pub(super) fn routes() -> Router<Arc<Team>> {
         .route("/api/v2/projects/{project}", get(detail))
         .route("/api/v2/projects/{project}/members", post(member))
         .route("/api/v2/projects/{project}/transfer", post(transfer))
+        .route("/api/v2/projects/{project}/leave", post(leave))
+        .route("/api/v2/projects/{project}/archive", post(archive))
         .route("/api/v2/projects/{project}/resources", post(register))
         .route(
             "/api/v2/projects/{project}/resources/{resource}/revoke",
@@ -49,13 +51,21 @@ fn manager(role: &str) -> Res<()> {
     }
     Ok(())
 }
-fn changes(db: &Connection, p: &str) -> Res<i64> {
-    db.query_row(
-        "UPDATE projects SET version=version+1 WHERE id=?1 RETURNING version",
-        [p],
-        |r| r.get(0),
-    )
-    .map_err(sql)
+fn revise(db: &Connection, project: &str, expected: Option<i64>) -> Res<i64> {
+    let version = db
+        .query_row(
+            "UPDATE projects SET version=version+1
+             WHERE id=?1 AND (?2 IS NULL OR version=?2) RETURNING version",
+            params![project, expected],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(CONFLICT)?;
+    // The project revision already participates in every execution fingerprint.
+    // Revoke its pending approvals in the same transaction, before the next poll.
+    tasks::invalidate_project(db, project)?;
+    Ok(version)
 }
 async fn space(State(team): State<Arc<Team>>, a: Actor, Json(n): Json<Name>) -> Reply {
     team.tx(&a, |db| {
@@ -254,6 +264,21 @@ pub(super) fn accept(db: &Connection, user: &str, proof: &str) -> Res<String> {
         .optional().map_err(sql)?.ok_or(FORBIDDEN)?;
     let inviter = current(db, &space, &issuer)?;
     may_invite(db, &inviter, project.as_deref(), &role)?;
+    if project.is_some() && !matches!(inviter.role.as_str(), "owner" | "admin") {
+        // A project administrator cannot admit a new space member or upgrade
+        // a space guest. Both capabilities are checked at redemption time.
+        let member: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM space_members
+                 WHERE space=?1 AND user=?2 AND role!='guest')",
+                params![space, user],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if !member {
+            return Err(FORBIDDEN);
+        }
+    }
     db.execute(
         "INSERT INTO invitation_uses VALUES(?1,?2)",
         params![key, user],
@@ -268,7 +293,7 @@ pub(super) fn accept(db: &Connection, user: &str, proof: &str) -> Res<String> {
             params![p, user, role],
         )
         .map_err(sql)?;
-        changes(db, &p)?;
+        revise(db, &p, None)?;
     }
     audit(db, &current(db, &space, user)?, "invite.accept", &key)?;
     Ok(space)
@@ -321,7 +346,9 @@ async fn detail(State(team): State<Arc<Team>>, a: Actor, Path(p): Path<String>) 
             FROM project_members m JOIN users u ON m.user=u.id WHERE m.project=?1 ORDER BY m.role='owner' DESC,u.name",[&p])?;
         let resources=if role=="viewer"{vec![]}else{query(db,"SELECT json_object('id',id,'machine',machine,'root',root,'actions',json(actions),
                 'enabled',json(iif(enabled,'true','false'))) FROM project_resources WHERE project=?1 ORDER BY rowid",[&p])?};
-        Ok(Json(json!({"id":p,"name":name,"role":role,"version":version,"members":members,"resources":resources})))
+        let blockers = if role == "owner" { archive_blockers(db, &p)? } else { Vec::new() };
+        Ok(Json(json!({"id":p,"name":name,"role":role,"version":version,"members":members,"resources":resources,
+            "can_archive":role=="owner" && blockers.is_empty(),"archive_blockers":blockers})))
     })
 }
 #[derive(Deserialize)]
@@ -329,36 +356,104 @@ async fn detail(State(team): State<Arc<Team>>, a: Actor, Path(p): Path<String>) 
 struct Member {
     user: String,
     role: String,
+    version: Option<i64>,
 }
+
+fn require_handover(db: &Connection, project: &str, user: &str) -> Res<()> {
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM im_rooms WHERE project=?1 AND owner=?2 AND NOT closed)",
+            params![project, user],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(sql)?
+    {
+        return Err(CONFLICT);
+    }
+    Ok(())
+}
+
+fn remove_member(db: &Connection, project: &str, user: &str) -> Res<()> {
+    require_handover(db, project, user)?;
+    im::revoke_project(db, project, user)?;
+    if db
+        .execute(
+            "DELETE FROM project_members WHERE project=?1 AND user=?2 AND role!='owner'",
+            params![project, user],
+        )
+        .map_err(sql)?
+        != 1
+    {
+        return Err(MISSING);
+    }
+    revoke_invitations(db, project, user)
+}
+
+fn revoke_invitations(db: &Connection, project: &str, issuer: &str) -> Res<()> {
+    db.execute(
+        "UPDATE invitations SET revoked=1 WHERE project=?1 AND issuer=?2",
+        params![project, issuer],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 async fn member(
     State(team): State<Arc<Team>>,
     a: Actor,
     Path(p): Path<String>,
     Json(m): Json<Member>,
 ) -> Reply {
-    team.tx(&a,|db|{
-        require_recent(db,&a)?;
-        let role=project_role(db,&a,&p)?;
+    team.tx(&a, |db| {
+        require_recent(db, &a)?;
+        let role = project_role(db, &a, &p)?;
         manager(&role)?;
-        if !matches!(m.role.as_str(),"admin"|"developer"|"viewer"|"remove"){return Err(BAD);}
-        let existing:Option<String>=db.query_row("SELECT role FROM project_members WHERE user=?1 AND project=?2",
-            params![m.user,p],|r|r.get(0)).optional().map_err(sql)?;
-        if existing.as_deref()==Some("owner") || (role!="owner" && (m.role=="admin"||existing.as_deref()==Some("admin"))){return Err(FORBIDDEN);}
-        if m.role=="remove"{
-            if existing.is_none(){return Err(MISSING);}
-            im::revoke_project(db,&p,&m.user)?;
-            db.execute("DELETE FROM project_members WHERE project=?1 AND user=?2",params![p,m.user]).map_err(sql)?;
-        }else{
-            let target=current(db,&a.space,&m.user).map_err(|_|MISSING)?;
-            if target.role=="guest"{return Err(FORBIDDEN);}
-            db.execute("INSERT INTO project_members VALUES(?1,?2,?3) ON CONFLICT(project,user) DO UPDATE SET role=excluded.role",
-                params![p,m.user,m.role]).map_err(sql)?;
+        if !matches!(m.role.as_str(), "admin" | "developer" | "viewer" | "remove") {
+            return Err(BAD);
         }
-        if matches!(m.role.as_str(),"viewer"|"developer"|"remove"){
-            db.execute("UPDATE invitations SET revoked=1 WHERE project=?1 AND issuer=?2",params![p,m.user]).map_err(sql)?;
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT role FROM project_members WHERE user=?1 AND project=?2",
+                params![m.user, p],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if a.user == m.user
+            || existing.as_deref() == Some("owner")
+            || (role != "owner" && (m.role == "admin" || existing.as_deref() == Some("admin")))
+        {
+            return Err(FORBIDDEN);
         }
-        let version=changes(db,&p)?;
-        audit(db,&a,&format!("project.{}",m.role),&format!("{p}/{}",m.user))?;
+        if m.role == "remove" {
+            if existing.is_none() {
+                return Err(MISSING);
+            }
+            remove_member(db, &p, &m.user)?;
+        } else {
+            let target = current(db, &a.space, &m.user)
+                .map_err(|e| if e == INVALID { MISSING } else { e })?;
+            if target.role == "guest" {
+                return Err(FORBIDDEN);
+            }
+            if m.role != "admin" && existing.is_some() {
+                require_handover(db, &p, &m.user)?;
+                revoke_invitations(db, &p, &m.user)?;
+            }
+            db.execute(
+                "INSERT INTO project_members VALUES(?1,?2,?3)
+                 ON CONFLICT(project,user) DO UPDATE SET role=excluded.role",
+                params![p, m.user, m.role],
+            )
+            .map_err(sql)?;
+        }
+        let version = revise(db, &p, m.version)?;
+        audit(
+            db,
+            &a,
+            &format!("project.{}", m.role),
+            &format!("{p}/{}", m.user),
+        )?;
         Ok(Json(json!({"version":version})))
     })
 }
@@ -381,9 +476,7 @@ async fn transfer(
         }
         let target = current(db, &a.space, &t.user).map_err(|_| MISSING)?;
         project_role(db, &target, &p)?;
-        if changes(db, &p)? != t.version.checked_add(1).ok_or(BAD)? {
-            return Err(CONFLICT);
-        }
+        let version = revise(db, &p, Some(t.version))?;
         db.execute(
             "UPDATE project_members SET role='admin' WHERE project=?1 AND user=?2",
             params![p, a.user],
@@ -400,9 +493,92 @@ async fn transfer(
         )
         .map_err(sql)?;
         audit(db, &a, "project.transfer", &format!("{p}/{}", t.user))?;
-        Ok(Json(json!({"version":t.version+1})))
+        Ok(Json(json!({"version":version})))
     })
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    version: i64,
+}
+
+async fn leave(
+    State(team): State<Arc<Team>>,
+    a: Actor,
+    Path(p): Path<String>,
+    Json(input): Json<Revision>,
+) -> Reply {
+    team.tx(&a, |db| {
+        require_recent(db, &a)?;
+        if project_role(db, &a, &p)? == "owner" {
+            return Err(FORBIDDEN);
+        }
+        let version = revise(db, &p, Some(input.version))?;
+        remove_member(db, &p, &a.user)?;
+        audit(db, &a, "project.leave", &p)?;
+        Ok(Json(json!({"left":true,"version":version})))
+    })
+}
+
+fn archive_blockers(db: &Connection, project: &str) -> Res<Vec<&'static str>> {
+    // A project owner cannot close another person's rooms or release a
+    // Runner whose side effects are still being checked.
+    let (rooms, tasks): (bool, bool) = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM im_rooms WHERE project=?1 AND NOT closed),
+                    EXISTS(SELECT 1 FROM team_tasks WHERE project=?1
+                        AND state IN ('running','waiting','stopping','unknown'))",
+            [project],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(sql)?;
+    let mut blockers = Vec::new();
+    if rooms {
+        blockers.push("rooms");
+    }
+    if tasks {
+        blockers.push("tasks");
+    }
+    Ok(blockers)
+}
+
+async fn archive(
+    State(team): State<Arc<Team>>,
+    a: Actor,
+    Path(p): Path<String>,
+    Json(input): Json<Revision>,
+) -> Reply {
+    team.tx(&a, |db| {
+        require_recent(db, &a)?;
+        if project_role(db, &a, &p)? != "owner" {
+            return Err(FORBIDDEN);
+        }
+        if !archive_blockers(db, &p)?.is_empty() {
+            return Err(CONFLICT);
+        }
+        let version = revise(db, &p, Some(input.version))?;
+        db.execute("UPDATE invitations SET revoked=1 WHERE project=?1", [&p])
+            .map_err(sql)?;
+        db.execute(
+            "UPDATE project_resources SET enabled=0,token=lower(hex(randomblob(32))) WHERE project=?1",
+            [&p],
+        )
+        .map_err(sql)?;
+        db.execute(
+            "UPDATE team_project_agents SET version=version+1,actions='[]',skills='[]' WHERE project=?1",
+            [&p],
+        )
+        .map_err(sql)?;
+        // Keep the project and its history. No access path, including a
+        // reviewed backup restore, grants access without project membership.
+        db.execute("DELETE FROM project_members WHERE project=?1", [&p])
+            .map_err(sql)?;
+        audit(db, &a, "project.archive", &p)?;
+        Ok(Json(json!({"archived":true,"version":version})))
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Resource {
@@ -416,19 +592,36 @@ async fn register(
     Path(p): Path<String>,
     Json(r): Json<Resource>,
 ) -> Reply {
-    team.tx(&a,|db|{
-        require_recent(db,&a)?;
-        manager(&project_role(db,&a,&p)?)?;
-        if !valid_name(&r.machine,96)||!r.machine.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.".contains(&b))
-            || !valid_name(&r.root,2048) || !r.root.starts_with('/') || r.root[1..].split('/').any(|s|matches!(s,""|"."|".."|".git"))
-            || r.actions.is_empty()||r.actions.len()>2||r.actions.iter().any(|s|!matches!(s.as_str(),"read"|"write"))
-            || r.actions.len()==2 && r.actions[0]==r.actions[1]{return Err(BAD);}
-        let key=id();
-        let token=secret();
-        db.execute("INSERT INTO project_resources(id,project,machine,root,actions,token) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![key,p,r.machine,r.root,json!(r.actions).to_string(),digest(&token)]).map_err(sql)?;
-        let version=changes(db,&p)?;
-        audit(db,&a,"resource.create",&key)?;
+    team.tx(&a, |db| {
+        require_recent(db, &a)?;
+        manager(&project_role(db, &a, &p)?)?;
+        if !valid_name(&r.machine, 96)
+            || !r.machine.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || !valid_name(&r.root, 2048)
+            || !r.root.starts_with('/')
+            || r.root[1..].split('/').any(|s| matches!(s, "" | "." | ".." | ".git"))
+            || r.actions.is_empty()
+            || r.actions.len() > 2
+            || r.actions.iter().any(|s| !matches!(s.as_str(), "read" | "write"))
+            || r.actions.len() == 2 && r.actions[0] == r.actions[1] {
+            return Err(BAD);
+        }
+        let occupied: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_resources r JOIN team_tasks t ON t.resource=r.id
+             WHERE r.machine=?1 AND t.state IN ('running','waiting','stopping','unknown'))",
+            [&r.machine], |row| row.get(0),
+        ).map_err(sql)?;
+        if occupied {
+            return Err(CONFLICT);
+        }
+        let key = id();
+        let token = secret();
+        db.execute(
+            "INSERT INTO project_resources(id,project,machine,root,actions,token) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![key, p, r.machine, r.root, json!(r.actions).to_string(), digest(&token)],
+        ).map_err(sql)?;
+        let version = revise(db, &p, None)?;
+        audit(db, &a, "resource.create", &key)?;
         Ok(Json(json!({"id":key,"token":token,"version":version})))
     })
 }
@@ -450,7 +643,7 @@ async fn disable(
         {
             return Err(MISSING);
         }
-        let version = changes(db, &p)?;
+        let version = revise(db, &p, None)?;
         audit(db, &a, "resource.revoke", &key)?;
         Ok(Json(json!({"version":version})))
     })
