@@ -412,6 +412,10 @@ fn modify(
 ) -> Res<Value> {
     let acc = access(db, a, r)?;
     let original = message(db, a, r, mid)?;
+    // Task transitions own the card text and version, even for room owners.
+    if !original["task_id"].is_null() {
+        return Err(DENIED);
+    }
     let own = original["author_kind"] == "user" && original["author_id"] == a.user;
     if !own && !(acc.owner && text.is_none()) {
         return Err(DENIED);
@@ -434,9 +438,7 @@ fn modify(
     };
     agents::invalidate_source(db, r, mid)?;
     event(db, r, kind, Some(mid))?;
-    if original["task_id"].is_null() {
-        enqueue(db, r, mid)?
-    }
+    enqueue(db, r, mid)?;
     audit(db, a, kind, mid)?;
     message(db, a, r, mid)
 }

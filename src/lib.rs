@@ -15,6 +15,8 @@ mod isolation;
 #[cfg(target_os = "linux")]
 mod write_runner;
 pub use history::{import, import_options, import_workspace};
+#[cfg(target_os = "linux")]
+pub use write_runner::team_runner;
 #[cfg(unix)]
 mod local_auth;
 #[cfg(windows)]

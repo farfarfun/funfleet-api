@@ -28,7 +28,10 @@ stream_max_retries = 0
     '--skip-git-repo-check','--output-schema','schema.json','--output-last-message','answer',
     '--model',input.model,'-'], {env:{PATH:process.env.PATH,HOME:'/tmp',CODEX_HOME:'/tmp'},
     stdio:['pipe','ignore','inherit']});
-  cli.stdin.end('Return the complete revised contents of this single file as JSON with one string field content. Do not use tools.\n'+JSON.stringify(input));
+  const action = input.review
+    ? 'Review this single file. Return a concise analysis as JSON with one string field content. Do not modify it.'
+    : 'Return the complete revised contents of this single file as JSON with one string field content.';
+  cli.stdin.end(action+' Do not use tools.\n'+JSON.stringify(input));
   cli.on('close',code=>{
     relay.close();
     if(code!==0)process.exit(1);

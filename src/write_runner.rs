@@ -1,4 +1,5 @@
 use super::*;
+mod team;
 use axum::{Json, Router, http::StatusCode, routing::post};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use std::{
     },
     time::Duration,
 };
+pub use team::team_runner;
 
 #[derive(Deserialize)]
 struct Assignment {
@@ -20,6 +22,8 @@ struct Assignment {
     generation: i64,
     scope: hub::writes::Scope,
     lease: String,
+    #[serde(skip)]
+    team: Option<team::Gate>,
 }
 
 pub(super) struct Config {
@@ -70,10 +74,16 @@ async fn forward(
     config: Arc<Config>,
     model: String,
     used: Arc<AtomicBool>,
+    gate: Option<team::Gate>,
     mut body: Value,
 ) -> Result<([(&'static str, &'static str); 1], Vec<u8>), StatusCode> {
     let bad = StatusCode::BAD_GATEWAY;
     if body["model"] != model || body["stream"] != true || used.swap(true, Ordering::SeqCst) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(gate) = gate
+        && !gate.authorized().await
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     body["tools"] = json!([]);
@@ -169,6 +179,12 @@ impl Assignment {
         state: &str,
         dirty: Option<bool>,
     ) -> Result<Value, Error> {
+        if let Some(gate) = &self.team {
+            if !gate.authorized().await {
+                return Err("team authorization ended".into());
+            }
+            return Ok(json!({"stop":false}));
+        }
         let url = endpoint.join(&format!("/api/v2/runner/writes/{}/report", self.id))?;
         let reply = client
             .post(url)
@@ -195,9 +211,12 @@ impl Assignment {
         {
             return Err("invalid task".into());
         }
-        let (meta, content) = project::write_source(root, &self.scope.path)
-            .await
-            .ok_or("source unavailable")?;
+        let (meta, content) = if self.team.is_some() {
+            team::source(root, &self.scope.path).await
+        } else {
+            project::write_source(root, &self.scope.path).await
+        }
+        .ok_or("source unavailable")?;
         if meta["head"] != self.scope.head || meta["digest"] != self.scope.digest {
             return Err("baseline changed".into());
         }
@@ -210,13 +229,18 @@ impl Assignment {
         // The parent directory is private. Only the socket is mounted inside the container.
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o666))?;
         let model = self.scope.model.clone().ok_or("missing model")?;
-        let body = json!({"path":self.scope.path,"content":content,"instruction":self.scope.prompt,"model":model});
+        let mut body = json!({"path":self.scope.path,"content":content,"instruction":self.scope.prompt,"model":model});
+        if let Some(gate) = &self.team {
+            body["instruction"] = gate.context.clone();
+            body["review"] = json!(gate.read_only);
+        }
         let used = Arc::new(AtomicBool::new(false));
         let auth = config.clone();
+        let gate = self.team.clone();
         let app = Router::new()
             .route(
                 "/v1/responses",
-                post(move |Json(body): Json<Value>| forward(auth, model, used, body)),
+                post(move |Json(body): Json<Value>| forward(auth, model, used, gate, body)),
             )
             .layer(axum::extract::DefaultBodyLimit::max(524288));
         let name = run_name(&self.lease);
