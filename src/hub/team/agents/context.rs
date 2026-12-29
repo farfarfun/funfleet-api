@@ -22,21 +22,21 @@ struct Audience {
 impl Audience {
     fn load(db: &Connection, a: &Actor, r: &str) -> Res<Self> {
         let acc = im::access(db, a, r)?;
-        let (lower,people,outsiders,external,guests):(i64,i64,i64,String,i64)=db.query_row(
-            "SELECT max(max(m.visible_from),coalesce((SELECT seq FROM im_model_floor WHERE room=?1),1)),sum(m.kind='user'),sum(m.kind='user' AND (m.guest OR p.role IS NULL
-            OR p.role NOT IN('owner','admin','developer') OR s.role IS NULL OR s.role='guest' OR u.enabled=0)),c.external,
-            sum(m.kind='user' AND (m.guest OR s.role IS NULL OR s.role='guest' OR u.enabled=0))
+        let members_only = !im::has_guests(db, r)?;
+        let (lower,people,outsiders,external):(i64,i64,i64,String)=db.query_row(
+            "SELECT max(max(m.visible_from),coalesce((SELECT seq FROM im_model_floor WHERE room=?1),1)),
+            sum(m.kind='user'),sum(m.kind='user' AND (p.role IS NULL OR p.role NOT IN('owner','admin','developer'))),c.external
             FROM im_members m JOIN im_rooms c ON m.room=c.id LEFT JOIN project_members p ON p.user=m.member AND p.project=c.project
-            LEFT JOIN space_members s ON s.user=m.member AND s.space=c.space LEFT JOIN users u ON u.id=m.member
             WHERE m.room=?1 AND m.active GROUP BY c.external",[r],
-            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).map_err(sql)?;
-        let internal = acc.internal && outsiders == 0 && external == "off";
+            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(sql)?;
+        let internal = acc.internal && members_only && outsiders == 0 && external == "off";
         Ok(Self {
             lower,
             private: acc.direct && people == 1 && external == "off",
             internal,
-            members_only: guests == 0,
-            shared_context: internal || (acc.project.is_none() && guests == 0 && external == "off"),
+            members_only,
+            shared_context: internal
+                || (acc.project.is_none() && members_only && external == "off"),
             project: acc.project,
         })
     }
@@ -57,9 +57,10 @@ impl Audience {
 // Every participant, including the room owner, uses the same reduced profile
 // while a guest is present. Neither hosts nor proactive matching see the original.
 pub(super) fn room_agent(db: &Connection, a: &Actor, r: &str, id: &str) -> Res<Value> {
-    if Audience::load(db, a, r)?.members_only {
+    if !im::has_guests(db, r)? {
         return member_agent(db, a, r, id);
     }
+    im::access(db, a, r)?;
     db.query_row(
         "SELECT name,published,engine,model,proactive,persona,generation
          FROM team_guest_agents WHERE room=?1 AND id=?2",

@@ -199,16 +199,21 @@ pub(super) fn check_combined(global: &[Value], local: &[Value]) -> Res<()> {
 fn invalidate(db: &Connection, project: &str, agent: &str) -> Res<()> {
     let mut stmt = db
         .prepare(
-            "SELECT c.id FROM im_rooms c JOIN im_members m ON m.room=c.id
+            "SELECT c.id,m.active AND NOT c.closed FROM im_rooms c JOIN im_members m ON m.room=c.id
          WHERE c.project=?1 AND m.kind='agent' AND m.member=?2",
         )
         .map_err(sql)?;
     let rooms = stmt
-        .query_map(params![project, agent], |r| r.get::<_, String>(0))
+        .query_map(params![project, agent], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    for room in rooms {
+    for (room, active) in rooms {
+        if active {
+            im::event(db, &room, "member", None)?;
+        }
         interrupt_agent(db, &room, agent)?;
         tasks::invalidate_agent(db, &room, agent)?;
     }

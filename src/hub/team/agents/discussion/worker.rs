@@ -78,6 +78,7 @@ struct Job {
     memories: Vec<Value>,
     manual: Vec<String>,
     internal: bool,
+    guest_profile: bool,
     supplements: Vec<Contribution>,
     candidates: Vec<Step>,
 }
@@ -427,6 +428,7 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
         memories,
         manual,
         internal: context.internal,
+        guest_profile: entry["scope"] == "guest",
         supplements,
         candidates,
     })
@@ -457,6 +459,7 @@ fn valid(db: &Connection, job: &Job) -> Res<Actor> {
         context::Purpose::Recheck(&step.mode, &job.memories),
     )?;
     if job.internal != context.internal
+        || job.guest_profile != (entry["scope"] == "guest")
         || job.memories.iter().any(|old| {
             !context
                 .memories

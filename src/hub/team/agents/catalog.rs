@@ -468,6 +468,9 @@ fn cancel(db: &Connection, key: &str) -> Res<()> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
     for (room, agent) in rooms {
+        if agent == key {
+            im::event(db, &room, "member", None)?;
+        }
         assignments::interrupt_agent(db, &room, &agent)?;
         tasks::invalidate_agent(db, &room, &agent)?;
     }
@@ -583,6 +586,9 @@ async fn update(
             .ok_or(INTERNAL)?
             .extend(p.as_object().ok_or(BAD)?.clone());
         if moved {
+            if p.get("guest_persona").is_some_and(|value| value != "") {
+                return Err(BAD);
+            }
             body.as_object_mut().ok_or(INTERNAL)?.remove("guest_persona");
         }
         validate(db, &a, kind, next_scope, next_project, &mut body)?;
@@ -659,7 +665,7 @@ async fn action(
                     params![key, enabled, p.action == "archive"],
                 )
                 .map_err(sql)?;
-                if !enabled {
+                if !enabled || (kind.0 == "agent" && !asset.enabled) {
                     cancel(db, &key)?
                 }
             }

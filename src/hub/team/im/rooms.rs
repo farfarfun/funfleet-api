@@ -57,6 +57,7 @@ struct Settings {
 pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Value> {
     let acc = access(db, a, r)?;
     let (can_discuss, can_execute) = model_policy::room_permissions(db, &acc)?;
+    let has_guests = has_guests(db, r)?;
     let project_name: Option<String> = db
         .query_row(
             "SELECT p.name FROM projects p JOIN project_members pm ON pm.project=p.id
@@ -78,7 +79,7 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
             "project_id":acc.project.as_ref().filter(|_|project_name.is_some()),"seq":acc.seq,"version":acc.version,
             "generation":acc.generation,"visible_from":acc.visible_from,"last_read_seq":acc.last_read,
             "mode":acc.mode,"host_id":acc.host,"allow_model":acc.allow_model,"internal":acc.internal,
-            "can_discuss":can_discuss,"can_execute":can_execute
+            "can_discuss":can_discuss,"can_execute":can_execute,"has_guests":has_guests
         }))).map_err(sql)?;
     let mut stmt = db
         .prepare(

@@ -72,6 +72,21 @@ pub(super) fn access(db: &Connection, a: &Actor, r: &str) -> Res<Access> {
         .optional().map_err(sql)?.ok_or(HIDDEN)
 }
 
+// A room invitation can be independent of a later project membership.
+// Preserve that boundary for all senders, including the project owner.
+pub(super) fn has_guests(db: &Connection, r: &str) -> Res<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM im_members m JOIN im_rooms c ON c.id=m.room
+         LEFT JOIN space_members s ON s.user=m.member AND s.space=c.space
+         LEFT JOIN users u ON u.id=m.member
+         WHERE m.room=?1 AND m.kind='user' AND m.active
+         AND (m.guest OR s.role IS NULL OR s.role='guest' OR u.enabled IS NOT 1))",
+        [r],
+        |row| row.get(0),
+    )
+    .map_err(sql)
+}
+
 pub(super) fn event(db: &Connection, r: &str, kind: &str, message: Option<&str>) -> Res<i64> {
     let seq=db.query_row("UPDATE im_rooms SET seq=seq+1,updated=unixepoch() WHERE id=?1 AND closed=0 RETURNING seq",[r],|row|row.get::<_,i64>(0))
         .optional().map_err(sql)?.ok_or(HIDDEN)?;
