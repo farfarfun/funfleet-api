@@ -172,54 +172,68 @@ impl Relay {
         format!("{}:{}", passkeys::fingerprint(hub), self.endpoint)
     }
 
-    pub(super) fn ready(&self, hub: &Arc<Hub>, db: &Connection, task: &str) {
+    pub(super) fn notify(&self, hub: &Arc<Hub>, db: &Connection, task: &str, ask: Option<&Ask>) {
         let Ok(thread) = db.query_row("SELECT thread FROM sessions WHERE id=?1", [task], |row| {
             row.get::<_, String>(0)
         }) else {
             return;
         };
+        let (preference, kind, text, severity) = match ask {
+            Some(request) if request.question => {
+                ("inputRequest", "input-request", "需要回答", "warning")
+            }
+            Some(_) => (
+                "permissionRequest",
+                "permission-request",
+                "需要工具审批",
+                "warning",
+            ),
+            None => ("ready", "ready", "任务已完成", "info"),
+        };
+        let mut body = json!({"body":text,"contractVersion":"1","hubId":self.hub_id,
+            "sessionId":thread,"sessionName":"FunFleet","severity":severity,"title":"FunFleet",
+            "type":kind,"url":format!("/sessions/{thread}")});
+        if let Some(request) = ask {
+            body["requestId"] = json!(request.key);
+        }
+        let payload = body.to_string();
         let Ok(mut stmt) = db.prepare(
             "SELECT revision FROM push_targets JOIN devices USING(device,platform)
-            WHERE binding=?1 AND preferences->>'$.ready'=1 AND push_key IS NOT NULL LIMIT 32",
+            WHERE binding=?1 AND json_extract(preferences,?2)=1 AND push_key IS NOT NULL LIMIT 32",
         ) else {
             return;
         };
-        let Ok(targets) = stmt.query_map([self.binding(hub)], |row| row.get::<_, String>(0)) else {
+        let Ok(targets) = stmt.query_map([self.binding(hub), format!("$.{preference}")], |row| {
+            row.get::<_, String>(0)
+        }) else {
             return;
         };
         for revision in targets.flatten() {
             let Ok(slot) = self.slots.clone().try_acquire_owned() else {
                 break;
             };
-            let (relay, hub, thread) = (self.clone(), hub.clone(), thread.clone());
+            let (relay, hub, payload) = (self.clone(), hub.clone(), payload.clone());
             tokio::spawn(async move {
                 let _slot = slot;
-                relay.send(&hub, &revision, &thread).await;
+                relay.send(&hub, &revision, payload).await;
             });
         }
     }
 
-    async fn send(&self, hub: &Hub, revision: &str, thread: &str) -> Option<()> {
+    async fn send(&self, hub: &Hub, revision: &str, payload: String) -> Option<()> {
         use ring::rand::{SecureRandom, SystemRandom};
         let (platform,token,key):(String,String,String)=hub.lock().ok()?.query_row(
             "SELECT platform,token,push_key FROM push_targets JOIN devices USING(device,platform)
-             WHERE revision=?1 AND binding=?2 AND preferences->>'$.ready'=1",
+             WHERE revision=?1 AND binding=?2",
             params![revision,self.binding(hub)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok()?;
         let platform = match platform.as_str() {
             "phone" => "android",
             "ios" => "ios",
             _ => return None,
         };
-        let body = json!({"body":"任务已完成","contractVersion":"1","hubId":self.hub_id,
-            "sessionId":thread,"sessionName":"FunFleet","severity":"info","title":"FunFleet",
-            "type":"ready","url":format!("/sessions/{thread}")});
         let mut nonce = [0; 12];
         SystemRandom::new().fill(&mut nonce).ok()?;
-        let encrypted = envelope(
-            &STANDARD.decode(key).ok()?,
-            nonce,
-            body.to_string().into_bytes(),
-        )?;
+        let encrypted = envelope(&STANDARD.decode(key).ok()?, nonce, payload.into_bytes())?;
         let mut response = self
             .client
             .post(self.endpoint.clone())
@@ -264,7 +278,7 @@ fn envelope(key: &[u8], nonce: [u8; 12], mut data: Vec<u8>) -> Option<String> {
             &mut data,
         )
         .ok()?;
-    Ok(STANDARD.encode([nonce.as_slice(), &data].concat()))
+    Some(STANDARD.encode([nonce.as_slice(), &data].concat()))
 }
 
 #[test]

@@ -1750,7 +1750,7 @@ async fn poll(
     } else {
         None
     };
-    let Json(mut response) = dispatch(&hub, name, request)?;
+    let Json(mut response) = dispatch(&hub, name, request, relay)?;
     if (contract.0 && response["agent"] == "claude") || (contract.1 && response["agent"] == "pi") {
         response["summary_contract"] = json!(true);
     }
@@ -1760,7 +1760,7 @@ async fn poll(
     Ok(Json(response))
 }
 
-fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
+fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Relay>) -> Reply {
     let tools = tools::encode(request.tools)?;
     let mut db = hub.lock()?;
     let roots = request
@@ -1956,7 +1956,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             && report.success
             && let Some(relay) = relay
         {
-            relay.ready(&hub, &db, &report.id);
+            relay.notify(hub, &db, &report.id, None);
         }
         return Ok(Json(Value::Null));
     }
@@ -1991,7 +1991,7 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
             {
                 return Ok(Json(json!({"key":ask.key,"allow":false,"answer":null})));
             }
-            db.execute(
+            let changed = db.execute(
                 "INSERT INTO approvals(task,key,details,question) VALUES(?1,?2,?3,?4)
                 ON CONFLICT(task) DO UPDATE SET key=?2,details=?3,question=?4,allow=NULL,answer=NULL WHERE key!=?2",
                 params![progress.id, ask.key, ask.details,ask.question],
@@ -2007,6 +2007,11 @@ fn dispatch(hub: &Hub, name: &str, request: Poll) -> Reply {
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 )
                 .map_err(|_| StatusCode::CONFLICT)?;
+            if changed == 1
+                && let Some(relay) = relay
+            {
+                relay.notify(hub, &db, &progress.id, Some(&ask));
+            }
             return Ok(Json(json!({"key":ask.key,"allow":allow,"answer":answer})));
         }
         db.execute("DELETE FROM approvals WHERE task=?1", [&progress.id])
