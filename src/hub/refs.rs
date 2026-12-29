@@ -183,3 +183,28 @@ pub(super) async fn remove(
     refs.retain(|v| v["role"] != "primary");
     save(&hub, &db, &id, refs)
 }
+
+pub(super) async fn primary(
+    Tenant(hub): Tenant,
+    State(registry): State<Registry>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Value>,
+) -> Reply {
+    hub.authorize(&h)?;
+    check(&registry)?;
+    let expected = input.get("expected").ok_or(BAD)?;
+    let change = input.get("input").ok_or(BAD)?;
+    let db = hub.lock()?;
+    let mut refs = read(&db, &id)?;
+    let current = refs.iter().find(|v| v["role"] == "primary");
+    if current.map(|v| &v["url"]).unwrap_or(&Value::Null) != expected {
+        return Err(StatusCode::CONFLICT);
+    }
+    if change.is_null() {
+        refs.retain(|v| v["role"] != "primary");
+        return save(&hub, &db, &id, refs);
+    }
+    let (repo, n) = github_pr(change.as_str().ok_or(BAD)?).ok_or(BAD)?;
+    upsert(&hub, &db, &id, build(repo, n, "primary", "user"))
+}

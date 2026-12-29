@@ -2632,6 +2632,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/git-diff-file",get(session_git))
         .route("/api/sessions/{id}/slash-commands",get(catalog))
         .route("/api/sessions/{id}/external-refs",get(refs::get).put(refs::put))
+        .route("/api/sessions/{id}/external-refs/primary",axum::routing::put(refs::primary))
         .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
         .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
         .route("/api/sessions/{id}/title-suggestion",post(title::suggest).layer(axum::middleware::map_response(auth::private_response)))
