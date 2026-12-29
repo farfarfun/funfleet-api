@@ -75,6 +75,7 @@ fn review(db: &Connection, a: &Actor, link: &Link, input: &Choice) -> Res<Review
     if !allowed(policy, &input.mode) {
         return Err(DENIED);
     }
+    let mut target = None;
     if input.mode != "off" {
         let cfg = app(&link.app)?;
         link.valid(db, &cfg)?;
@@ -103,6 +104,7 @@ fn review(db: &Connection, a: &Actor, link: &Link, input: &Choice) -> Res<Review
                 return Err(CONFLICT);
             }
         }
+        target = Some((cfg.template, cfg.robot_code));
     }
     let previous = db
         .query_row(
@@ -114,7 +116,9 @@ fn review(db: &Connection, a: &Actor, link: &Link, input: &Choice) -> Res<Review
         .map_err(sql)?;
     Ok(Review {
         generation: room["generation"].as_i64().ok_or(INTERNAL)?,
-        stamp: digest(&json!([room["version"], room["name"], policy, link.session]).to_string()),
+        stamp: digest(
+            &json!([room["version"], room["name"], policy, link.session, target]).to_string(),
+        ),
         previous,
         name: room["name"].as_str().ok_or(INTERNAL)?.to_owned(),
     })
@@ -236,8 +240,9 @@ pub(super) async fn consent(
         ).optional().map_err(sql)?;
         if input.accepted {
             let route=route.ok_or(CONFLICT)?;
-            db.execute("INSERT INTO channel_consents(route,after_row) VALUES(?1,(SELECT coalesce(max(rowid),0) FROM channel_deliveries))
-                ON CONFLICT(route) DO UPDATE SET after_row=excluded.after_row,claim=NULL",[route]).map_err(sql)?;
+            db.execute("INSERT INTO channel_consents(route,after_row,template) VALUES(?1,(SELECT coalesce(max(rowid),0) FROM channel_deliveries),?2)
+                ON CONFLICT(route) DO UPDATE SET after_row=excluded.after_row,template=excluded.template,claim=NULL",
+                params![route,cfg.template]).map_err(sql)?;
         } else if let Some(route)=route {
             db.execute("DELETE FROM channel_consents WHERE route=?1",[route]).map_err(sql)?;
         }

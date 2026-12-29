@@ -46,7 +46,7 @@ CREATE INDEX IF NOT EXISTS channel_room ON channel_routes(room);
 -- A retry resumes the reservation of its own delivery only.
 CREATE TABLE IF NOT EXISTS channel_consents(
     route TEXT PRIMARY KEY REFERENCES channel_routes(id) ON DELETE CASCADE,
-    after_row INTEGER NOT NULL,claim TEXT
+    after_row INTEGER NOT NULL,claim TEXT,template TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS channel_inbound(
     scope TEXT NOT NULL,event TEXT NOT NULL,external TEXT NOT NULL,state TEXT NOT NULL,stamp TEXT NOT NULL,

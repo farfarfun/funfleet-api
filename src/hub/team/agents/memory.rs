@@ -111,22 +111,23 @@ fn authorize(db: &Connection, a: &Actor, fact: &Fact) -> Res<bool> {
             acc.owner || fact.scope == "session"
         }
         "task" => {
-            let (room, project, user, agent): (String, String, String, String) = db
+            let (project, user, agent): (String, String, String) = db
                 .query_row(
-                    "SELECT room,project,user,agent FROM team_tasks WHERE id=?1 AND space=?2",
+                    "SELECT project,user,agent FROM team_tasks WHERE id=?1 AND space=?2",
                     params![fact.target, a.space],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(sql)?
                 .ok_or(HIDDEN)?;
-            if fact.agent != agent || !im::access(db, a, &room)?.internal {
-                return Err(HIDDEN);
-            }
             let admin = project_access(db, a, &project)?;
-            if !admin && user != a.user {
+            if fact.agent != agent || (!admin && user != a.user) {
                 return Err(HIDDEN);
             }
+            // A task note cannot outlive the right to read the task's sources
+            // and the original result card, even for project administrators.
+            tasks::visible(db, a, &fact.target)
+                .map_err(|code| if code.is_server_error() { code } else { HIDDEN })?;
             true
         }
         _ => return Err(HIDDEN),
@@ -185,6 +186,7 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input
         if a.role == "guest" {
             return Err(DENIED);
         }
+        published(db, &a, &input.agent_id,"agent",None)?;
         let kind = input.kind.as_deref().unwrap_or("fact");
         if !matches!(kind, "fact" | "relationship" | "experience" | "skill")
             || !valid_fact(&input.text, input.expires)
@@ -224,10 +226,12 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input
             }
             seq = original["seq"].as_i64();
             source_version = original["version"].as_i64();
-            if input.source_version.is_some() && input.source_version!=source_version{return Err(STALE)}
+            if input.source_version.is_some() && input.source_version!=source_version {
+                return Err(STALE);
+            }
             room = Some(r);
-        } else if input.source_version.is_some(){
-            return Err(BAD)
+        } else if input.source_version.is_some() {
+            return Err(BAD);
         } else if matches!(input.scope.as_str(), "group" | "session") {
             im::access(db, &a, &target)?;
             seq = Some(im::event(db, &target, "memory", None)?);
@@ -287,10 +291,10 @@ async fn update(
 ) -> Reply {
     team.tx(&a, |db| {
         let f = metadata(db, &a, &key)?;
+        let reviewer = authorize(db, &a, &f)?;
         if f.version != change.version {
             return Err(STALE);
         }
-        let reviewer = authorize(db, &a, &f)?;
         if !reviewer && f.author != a.user {
             return Err(DENIED);
         }

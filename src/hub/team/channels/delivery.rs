@@ -154,8 +154,8 @@ impl Dispatch {
                     JOIN im_rooms g ON g.id=r.room AND NOT g.closed
                     WHERE d.id=?1 AND d.state='sending' AND NOT d.redact AND r.generation=?2
                     AND m.seq>=?3 AND (g.external='full' OR (g.external='notice' AND r.mode='notice'))
-                    AND (?4<>'wechat' OR EXISTS(SELECT 1 FROM channel_consents WHERE route=r.id AND claim=d.id)))",
-                params![d.id,access.generation,access.visible_from,cfg.provider],|r|r.get(0)
+                    AND (?4<>'wechat' OR EXISTS(SELECT 1 FROM channel_consents WHERE route=r.id AND claim=d.id AND template=?5)))",
+                params![d.id,access.generation,access.visible_from,cfg.provider,cfg.template],|r|r.get(0)
             ).map_err(sql)?;
             if !permitted{return Err(STALE);}
             Ok(())
@@ -287,9 +287,9 @@ fn claim(db: &Connection, cfg: &App) -> Res<Option<Dispatch>> {
         if cfg.provider == "wechat"
             && db
                 .execute(
-                    "UPDATE channel_consents SET claim=?1 WHERE route=?2 AND
+                    "UPDATE channel_consents SET claim=?1 WHERE route=?2 AND template=?3 AND
                          (claim=?1 OR (claim IS NULL AND after_row<(SELECT rowid FROM channel_deliveries WHERE id=?1)))",
-                    params![row.id,row.route],
+                    params![row.id,row.route,cfg.template],
                 )
                 .map_err(sql)?
                 == 0

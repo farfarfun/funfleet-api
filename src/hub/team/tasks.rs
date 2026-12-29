@@ -5,7 +5,17 @@ mod dispatch;
 mod publication;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("tasks/schema.sql"))
+    db.execute_batch(include_str!("tasks/schema.sql"))?;
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_proposals') WHERE name='source_digest')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        // Older proposals cannot prove which source revision was reviewed.
+        db.execute_batch("ALTER TABLE team_proposals ADD COLUMN source_digest TEXT;
+            UPDATE team_proposals SET expires=0")?;
+    }
+    Ok(())
 }
 pub(super) fn routes() -> Router<Arc<Team>> {
     Router::new()
@@ -172,8 +182,8 @@ async fn propose(State(team): State<Arc<Team>>, a: Actor, Json(plan): Json<Plan>
             SELECT 1 FROM team_tasks WHERE proposal=team_proposals.id)",[]).map_err(sql)?;
         let count:i64=db.query_row("SELECT count(*) FROM team_proposals WHERE user=?1 AND expires>unixepoch()",[&a.user],|r|r.get(0)).map_err(sql)?;
         if count>=60{return Err(StatusCode::TOO_MANY_REQUESTS);}
-        db.execute("INSERT INTO team_proposals(id,space,user,request,fingerprint,expires) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![key,a.space,a.user,json!(plan).to_string(),scope.fingerprint,expires]).map_err(sql)?;
+        db.execute("INSERT INTO team_proposals(id,space,user,request,fingerprint,expires,source_digest) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![key,a.space,a.user,json!(plan).to_string(),scope.fingerprint,expires,digest(&scope.preview["sources"].to_string())]).map_err(sql)?;
         audit(db,&a,"proposal.preview",&key)?;
         scope.preview["id"]=json!(key);
         scope.preview["version"]=json!(1);
@@ -229,20 +239,34 @@ struct Task {
     expires: i64,
     plan: Plan,
     fingerprint: String,
+    source_digest: Option<String>,
     progress: String,
     seen: Option<i64>,
 }
 fn task(db: &Connection, id: &str) -> Res<Task> {
-    db.query_row("SELECT t.generation,t.space,t.user,t.session,t.state,t.expires,p.request,p.fingerprint,t.progress,t.seen
+    db.query_row("SELECT t.generation,t.space,t.user,t.session,t.state,t.expires,p.request,p.fingerprint,t.progress,t.seen,p.source_digest
         FROM team_tasks t JOIN team_proposals p ON p.id=t.proposal WHERE t.id=?1",[id],|r|{
             let raw:String=r.get(6)?;
             let plan=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(6,rusqlite::types::Type::Text,Box::new(e)))?;
             Ok(Task{id:id.into(),generation:r.get(0)?,space:r.get(1)?,user:r.get(2)?,session:r.get(3)?,state:r.get(4)?,
-                expires:r.get(5)?,plan,fingerprint:r.get(7)?,progress:r.get(8)?,seen:r.get(9)?})
+                expires:r.get(5)?,plan,fingerprint:r.get(7)?,progress:r.get(8)?,seen:r.get(9)?,source_digest:r.get(10)?})
         }).optional().map_err(sql)?.ok_or(MISSING)
 }
 
+pub(super) fn visible(db: &Connection, a: &Actor, id: &str) -> Res<()> {
+    let t = task(db, id)?;
+    t.visible(db, a)?;
+    t.bound_sources(db, a).map(|_| ())
+}
+
 impl Task {
+    fn bound_sources(&self, db: &Connection, a: &Actor) -> Res<Vec<Value>> {
+        let rows = sources(db, a, &self.plan)?;
+        if self.source_digest.as_deref() != Some(digest(&json!(rows).to_string()).as_str()) {
+            return Err(CONFLICT);
+        }
+        Ok(rows)
+    }
     fn visible(&self, db: &Connection, a: &Actor) -> Res<()> {
         if a.space != self.space
             || !im::access(db, a, &self.plan.room)?.internal
@@ -351,12 +375,25 @@ impl Task {
         Ok(end)
     }
     fn describe(&self, db: &Connection, a: &Actor, detail: bool) -> Res<Value> {
-        self.visible(db, a)?;
         let p = &self.plan;
+        let can_reconcile = self.state == "unknown"
+            && self.space == a.space
+            && project_role(db, a, &p.project)? == "owner";
+        let readable = self.visible(db, a);
+        let rows = readable.and_then(|_| self.bound_sources(db, a));
+        if can_reconcile && matches!(rows, Err(MISSING | CONFLICT | FORBIDDEN)) {
+            return Ok(
+                json!({"id":self.id,"generation":self.generation,"project":p.project,
+                "state":self.state,"progress":self.progress,"resource_id":p.resource,
+                "redacted":true,"reconcile_only":true,"can_resolve":true}),
+            );
+        }
+        readable?;
         let mut out = json!({"id":self.id,"generation":self.generation,"user":self.user,"state":self.state,
             "project":p.project,"room":p.room,"agent":p.agent,"recipient":p.recipient,"progress":self.progress,
+            "can_resolve":can_reconcile || (self.state=="unknown" && self.user==a.user),
             "budget":p.budget,"action":p.action,"expires":self.expires});
-        match sources(db, a, p) {
+        match rows {
             Ok(rows) => {
                 out["instruction"] = json!(p.instruction);
                 if detail {
@@ -392,9 +429,11 @@ impl Task {
 async fn list(State(team): State<Arc<Team>>, a: Actor) -> Reply {
     team.read(&a,|db|{
         let mut stmt=db.prepare("SELECT t.id FROM team_tasks t JOIN project_members p ON p.project=t.project AND p.user=?2
-            JOIN im_members src ON src.room=t.room AND src.member=?2 AND src.active AND NOT src.guest
-            JOIN im_members dest ON dest.room=t.recipient AND dest.member=?2 AND dest.active AND NOT dest.guest
-            WHERE t.space=?1 AND p.role IN ('owner','admin','developer') ORDER BY t.generation DESC LIMIT 200").map_err(sql)?;
+            WHERE t.space=?1 AND p.role IN ('owner','admin','developer') AND (
+              (t.state='unknown' AND p.role='owner') OR (
+                EXISTS(SELECT 1 FROM im_members WHERE room=t.room AND member=?2 AND kind='user' AND active AND NOT guest)
+                AND EXISTS(SELECT 1 FROM im_members WHERE room=t.recipient AND member=?2 AND kind='user' AND active AND NOT guest)))
+            ORDER BY t.state='unknown' DESC, t.generation DESC LIMIT 200").map_err(sql)?;
         let ids=stmt.query_map(params![a.space,a.user],|r|r.get::<_,String>(0)).map_err(sql)?;
         let mut items=vec![];
         for row in ids {

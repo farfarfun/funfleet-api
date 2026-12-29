@@ -469,7 +469,7 @@ async fn create(
     body_fields(kind, &body)?;
     if kind.0 == "skill" && body["source"] == "git" {
         team.read(&a, |db| validate_scope(db, &a, &scope, project.as_deref()))?;
-        import::prepare(&mut body).await?;
+        import::prepare(&mut body, team.testing).await?;
     }
     team.tx(&a, |db| {
         create_asset(db, &a, kind, &scope, project.as_deref(), body).map(Json)
@@ -495,7 +495,7 @@ async fn update(
         team.read(&a, |db| {
             Asset::get(db, &a, &key, kind)?.check(&a, version, false)
         })?;
-        import::prepare(&mut p).await?;
+        import::prepare(&mut p, team.testing).await?;
     }
     team.tx(&a, |db| {
         let asset = Asset::get(db, &a, &key, kind)?;

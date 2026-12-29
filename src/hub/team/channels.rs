@@ -23,7 +23,20 @@ const LIMITED: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 pub(super) use delivery::{enqueue, leave, start};
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("channels/schema.sql"))
+    db.execute_batch(include_str!("channels/schema.sql"))?;
+    // The first development schema had no template identity. Never reuse a
+    // grant whose approved template cannot be established after an upgrade.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_consents') WHERE name='template')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "DELETE FROM channel_consents;
+             ALTER TABLE channel_consents ADD COLUMN template TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn routes() -> Router<Arc<Team>> {

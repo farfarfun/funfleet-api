@@ -156,7 +156,7 @@ pub(super) fn telegram(auth: &str, key: &str) -> Res<(String, String)> {
     }
     let signature = fields
         .remove("hash")
-        .filter(|s| s.len() == 64 && s.is_ascii())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or(INVALID)?;
     let mut tag = [0u8; 32];
     for (i, b) in tag.iter_mut().enumerate() {
@@ -299,6 +299,11 @@ async fn request(req: RequestBuilder, side_effect: bool) -> Result<Value, Outcom
     if code.is_server_error() || code == StatusCode::REQUEST_TIMEOUT {
         return Err(interrupted());
     }
+    // A WeChat one-shot subscription can be consumed or denied externally.
+    // Do not block a new consent behind a permanently refused template send.
+    if code.is_success() && side_effect && value["errcode"] == 43101 {
+        return Err(Cancelled);
+    }
     if !code.is_success()
         || value["ok"] == false
         || value["errcode"].as_i64().is_some_and(|v| v != 0)
@@ -376,10 +381,12 @@ pub(super) async fn exchange(team: &Team, cfg: &App, grant: &str) -> Res<(String
             .map_err(map)?;
             // Only enterprise-internal applications are supported. A staff ID is
             // always scoped to the configured app and its authorized corporation.
-            if let Some(corp) = data["result"]["corpId"].as_str()
-                && corp != cfg.tenant
-            {
-                return Err(INVALID);
+            for name in ["corpId", "corp_id", "corpid"] {
+                if let Some(corp) = data["result"].get(name)
+                    && corp.as_str() != Some(&cfg.tenant)
+                {
+                    return Err(INVALID);
+                }
             }
             data["result"]["userid"].as_str().map(String::from)
         }
@@ -513,11 +520,17 @@ async fn send(team: &Team, cfg: &App, job: &delivery::Dispatch) -> Result<String
             if result["invalidStaffIdList"]
                 .as_array()
                 .is_some_and(|ids| !ids.is_empty())
-                || result["flowControlledStaffIdList"]
-                    .as_array()
-                    .is_some_and(|ids| !ids.is_empty())
             {
                 return Err(Permanent("recipient_denied"));
+            }
+            if let Some(ids) = result["flowControlledStaffIdList"].as_array()
+                && !ids.is_empty()
+            {
+                return if ids.iter().any(|id| id.as_str() == Some(who)) {
+                    Err(Retry(1))
+                } else {
+                    Err(Unknown)
+                };
             }
             result["processQueryKey"]
                 .as_str()

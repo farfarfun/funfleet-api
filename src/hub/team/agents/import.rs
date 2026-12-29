@@ -10,7 +10,15 @@ fn safe_file(path: &str) -> bool {
     relative_name(path) && matches!(path.rsplit_once('.'), Some((_, "md" | "txt" | "json")))
 }
 
-async fn object(client: &reqwest::Client, url: String) -> Res<Value> {
+async fn object(client: &reqwest::Client, url: String, test_port: Option<u16>) -> Res<Value> {
+    // Only a debug Hub whose own origin is loopback can enter fixture mode.
+    // The client still constructs all paths from a validated public Git pin.
+    let url = if let Some(port) = test_port {
+        let path = url.strip_prefix("https://api.github.com/").ok_or(BAD)?;
+        format!("http://127.0.0.1:{port}/{path}")
+    } else {
+        url
+    };
     let mut response = client.get(url).send().await.map_err(|_| UNAVAILABLE)?;
     if !response.status().is_success() {
         return Err(UNAVAILABLE);
@@ -29,22 +37,42 @@ fn sha(item: &Value) -> Res<&str> {
     item["sha"].as_str().ok_or(BAD)
 }
 
-fn tree(body: &Value) -> Res<&Vec<Value>> {
-    if body["truncated"] != false {
+fn tree<'a>(body: &'a Value, expected: &str) -> Res<&'a Vec<Value>> {
+    if body["truncated"] != false || sha(body)? != expected {
         return Err(BAD);
     }
     body["tree"].as_array().ok_or(BAD)
 }
 
-async fn fetch(pin: &PinnedRepository, path: &str, commit: &str) -> Res<(String, Value)> {
+async fn fetch(
+    pin: &PinnedRepository,
+    path: &str,
+    commit: &str,
+    testing: bool,
+) -> Res<(String, Value)> {
+    let test_port = if testing {
+        if !cfg!(debug_assertions) {
+            return Err(UNAVAILABLE);
+        }
+        Some(
+            std::env::var("FUNFLEET_TEAM_GIT_TEST_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .ok_or(UNAVAILABLE)?,
+        )
+    } else {
+        None
+    };
     let client = reqwest::Client::builder()
         .no_proxy()
+        .https_only(test_port.is_none())
         .user_agent("FunFleet-skill-preview")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
         .build()
         .map_err(|_| INTERNAL)?;
-    let point = object(&client, pin.commit_url()).await?;
+    let point = object(&client, pin.commit_url(), test_port).await?;
     if !sha(&point)?.eq_ignore_ascii_case(commit) {
         return Err(BAD);
     }
@@ -55,8 +83,8 @@ async fn fetch(pin: &PinnedRepository, path: &str, commit: &str) -> Res<(String,
             return Err(BAD);
         }
         for directory in base.split('/') {
-            let level = object(&client, pin.tree_url(&subtree).ok_or(BAD)?).await?;
-            let entry = tree(&level)?
+            let level = object(&client, pin.tree_url(&subtree).ok_or(BAD)?, test_port).await?;
+            let entry = tree(&level, &subtree)?
                 .iter()
                 .find(|obj| obj["path"] == directory)
                 .ok_or(HIDDEN)?;
@@ -69,9 +97,10 @@ async fn fetch(pin: &PinnedRepository, path: &str, commit: &str) -> Res<(String,
     let root = object(
         &client,
         format!("{}?recursive=1", pin.tree_url(&subtree).ok_or(BAD)?),
+        test_port,
     )
     .await?;
-    let entries = tree(&root)?;
+    let entries = tree(&root, &subtree)?;
     if entries.len() > 32 {
         return Err(BAD);
     }
@@ -97,7 +126,7 @@ async fn fetch(pin: &PinnedRepository, path: &str, commit: &str) -> Res<(String,
     let mut files = Vec::new();
     let mut content = None;
     for (path, size, hash) in blobs {
-        let blob = object(&client, pin.blob_url(hash).ok_or(BAD)?).await?;
+        let blob = object(&client, pin.blob_url(hash).ok_or(BAD)?, test_port).await?;
         if sha(&blob)? != hash || blob["encoding"] != "base64" {
             return Err(BAD);
         }
@@ -119,7 +148,7 @@ async fn fetch(pin: &PinnedRepository, path: &str, commit: &str) -> Res<(String,
     Ok((content.ok_or(BAD)?, json!(files)))
 }
 
-pub(super) async fn prepare(body: &mut Value) -> Res<()> {
+pub(super) async fn prepare(body: &mut Value, testing: bool) -> Res<()> {
     if body["source"] != "git" {
         return Ok(());
     }
@@ -129,10 +158,18 @@ pub(super) async fn prepare(body: &mut Value) -> Res<()> {
     let repo = body["repository"].as_str().ok_or(BAD)?;
     let commit = body["commit"].as_str().ok_or(BAD)?;
     let pin = PinnedRepository::github(repo, commit).ok_or(BAD)?;
-    let path = body["path"].as_str().unwrap_or_default();
-    let (content, files) = tokio::time::timeout(Duration::from_secs(20), fetch(&pin, path, commit))
-        .await
-        .map_err(|_| UNAVAILABLE)??;
+    let path = match body.get("path") {
+        None => "SKILL.md",
+        Some(v) => v.as_str().ok_or(BAD)?,
+    };
+    if !path.is_empty() && !relative_name(path) {
+        return Err(BAD);
+    }
+    let (content, files) =
+        tokio::time::timeout(Duration::from_secs(20), fetch(&pin, path, commit, testing))
+            .await
+            .map_err(|_| UNAVAILABLE)??;
+    body["path"] = json!(path);
     body["content"] = json!(content);
     body["files"] = files;
     Ok(())
@@ -194,6 +231,12 @@ fn check_markdown(content: &str) -> Res<()> {
 }
 
 pub(super) fn validate(body: &mut Value) -> Res<()> {
+    if ["source", "path"]
+        .iter()
+        .any(|field| body.get(*field).is_some_and(|v| !v.is_string()))
+    {
+        return Err(BAD);
+    }
     let source = body["source"].as_str().unwrap_or("manual").to_owned();
     let path = body["path"].as_str().unwrap_or("SKILL.md");
     if !relative_name(path) && !(source == "git" && path.is_empty()) {
@@ -279,8 +322,9 @@ mod tests {
 
     #[test]
     fn rejects_truncation_unsupported_dependencies_and_unsafe_links() {
-        assert!(tree(&json!({"truncated":true,"tree":[]})).is_err());
-        assert!(tree(&json!({"tree":[]})).is_err());
+        assert!(tree(&json!({"sha":"x","truncated":true,"tree":[]}), "x").is_err());
+        assert!(tree(&json!({"sha":"x","tree":[]}), "x").is_err());
+        assert!(tree(&json!({"sha":"y","truncated":false,"tree":[]}), "x").is_err());
         for content in [
             "---\nallowed-tools: [shell]\n---\nDanger",
             "---\nengine: other\n---\nUnknown",

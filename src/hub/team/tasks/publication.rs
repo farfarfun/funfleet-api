@@ -19,7 +19,7 @@ fn audience(db: &Connection, a: &Actor, t: &Task, room: &str) -> Res<Value> {
         return Err(CONFLICT);
     }
     // Membership version, route opt-ins and source edits must survive the review window unchanged.
-    let sources = sources(db, a, &t.plan)?;
+    let sources = t.bound_sources(db, a)?;
     let target = im::room(db, a, room)?;
     if target["kind"] != "group"
         || (target["project_id"] != t.plan.project && !target["project_id"].is_null())
