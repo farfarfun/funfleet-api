@@ -6,6 +6,10 @@ use tokio::process::Command;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
+    WriteBaseline {
+        workspace: String,
+        path: String,
+    },
     Quotas,
     QuotasWithoutKimi,
     PiModels,
@@ -82,6 +86,82 @@ pub(super) fn valid_path(path: &str) -> bool {
         && path.len() <= 1024
         && !path.contains(['\0', '\n', '\r', '\\', ':'])
         && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+pub(super) fn writable_path(path: &str) -> bool {
+    valid_path(path)
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|part| part.starts_with('.'))
+        && matches!(
+            path.rsplit_once('.').map(|(_, ext)| ext),
+            Some(
+                "rs" | "dart"
+                    | "py"
+                    | "ts"
+                    | "js"
+                    | "go"
+                    | "java"
+                    | "c"
+                    | "cpp"
+                    | "h"
+                    | "md"
+                    | "txt"
+            )
+        )
+}
+
+pub(super) async fn write_source(root: &std::path::Path, path: &str) -> Option<(Value, String)> {
+    if !writable_path(path) || !root.join(".git").is_dir() || root.join(".git").is_symlink() {
+        return None;
+    }
+    let command = async |args: &[&str]| {
+        let mut cmd = git(root);
+        cmd.args(args);
+        let (ok, out) = funfleet_core::capture(cmd, "", 4096, Duration::from_secs(5))
+            .await
+            .ok()?;
+        ok.then_some(out)
+    };
+    let head = command(&["rev-parse", "--verify", "HEAD"]).await?;
+    let file = command(&[
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        path,
+    ])
+    .await?;
+    if !file.starts_with("100")
+        || !file.ends_with(&format!(" 0\t{path}\0"))
+        || file.matches('\0').count() != 1
+    {
+        return None;
+    }
+    let dirty = !command(&[
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--",
+        path,
+    ])
+    .await?
+    .is_empty();
+    let content = String::from_utf8(read_regular(root, path, 32768).ok()?).ok()?;
+    if content.contains('\0') || content.contains("PRIVATE KEY-----") {
+        return None;
+    }
+    let hash = ring::digest::digest(&ring::digest::SHA256, content.as_bytes());
+    let digest: String = hash
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some((
+        json!({"head":head.trim(),"digest":digest,"dirty":dirty}),
+        content,
+    ))
 }
 
 impl View {
@@ -200,6 +280,17 @@ pub(super) async fn read(
         {
             result.output = serde_json::json!(flags).to_string();
             result.success = true;
+        }
+        return result;
+    }
+    if let View::WriteBaseline { workspace, path } = &request.view {
+        if std::env::var("FUNFLEET_WRITES").as_deref() == Ok("1")
+            && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
+            && let Some(root) = roots.get(workspace)
+            && let Some((meta, _)) = write_source(root, path).await
+        {
+            result.success = true;
+            result.output = meta.to_string();
         }
         return result;
     }
@@ -386,7 +477,8 @@ pub(super) async fn read(
     };
     let mut cmd = git(root);
     match &request.view {
-        View::Paths { .. }
+        View::WriteBaseline { .. }
+        | View::Paths { .. }
         | View::ForkSnapshot { .. }
         | View::OpencodeModels { .. }
         | View::CopilotModels { .. }

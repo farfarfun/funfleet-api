@@ -28,7 +28,7 @@ mod translation;
 mod uploads;
 mod voice;
 mod web_push;
-mod writes;
+pub(crate) mod writes;
 use super::*;
 use axum::{
     Json, Router,
@@ -1666,6 +1666,7 @@ async fn inspect(
     if matches!(
         view,
         project::View::ForkSnapshot { .. }
+            | project::View::WriteBaseline { .. }
             | project::View::QuotasWithoutKimi
             | project::View::PiModels
             | project::View::ClaudeModels
@@ -2772,6 +2773,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/events", get(events))
         .route("/api/events",get(sync::events))
         .route("/api/visibility",post(sync::visibility))
+        .route("/api/v2/writes/prepare",post(writes::prepare))
+        .route("/api/v2/runner/writes/claim",post(writes::claim))
+        .route("/api/v2/runner/writes/{id}/report",post(writes::report))
         .route("/api/v2/writes",post(writes::request))
         .route("/api/v2/writes/{id}",get(writes::get_task).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/v2/writes/{id}/approve",post(writes::approve))

@@ -12,6 +12,8 @@ mod history;
 mod hub;
 #[cfg(target_os = "linux")]
 mod isolation;
+#[cfg(target_os = "linux")]
+mod write_runner;
 pub use history::{import, import_options, import_workspace};
 #[cfg(unix)]
 mod local_auth;

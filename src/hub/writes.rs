@@ -9,6 +9,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             expires INTEGER NOT NULL DEFAULT(unixepoch()+900),
             state TEXT NOT NULL DEFAULT 'requested'
         );
+        CREATE TABLE IF NOT EXISTS write_runs(id TEXT PRIMARY KEY REFERENCES write_tasks(id),lease TEXT NOT NULL,dirty INTEGER);
         CREATE TRIGGER IF NOT EXISTS write_scope_fixed
         BEFORE UPDATE OF id,scope,generation,expires ON write_tasks
         BEGIN SELECT raise(ABORT,'immutable write scope'); END;
@@ -27,15 +28,15 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Scope {
-    thread: String,
-    machine: String,
-    workspace: String,
-    path: String,
-    head: String,
-    digest: String,
-    prompt: String,
-    model: Option<String>,
+pub(crate) struct Scope {
+    pub(crate) thread: String,
+    pub(crate) machine: String,
+    pub(crate) workspace: String,
+    pub(crate) path: String,
+    pub(crate) head: String,
+    pub(crate) digest: String,
+    pub(crate) prompt: String,
+    pub(crate) model: Option<String>,
 }
 
 fn hex(value: &str) -> bool {
@@ -45,14 +46,20 @@ fn hex(value: &str) -> bool {
 }
 
 impl Scope {
-    fn validate(&self) -> Result<(), StatusCode> {
-        if !project::valid_path(&self.path)
-            || self.path.split('/').any(|part| part.starts_with('.'))
-            || self.path.chars().any(char::is_control)
+    fn validate_options(&self) -> Result<(), StatusCode> {
+        if !project::writable_path(&self.path)
             || self.prompt.trim().is_empty()
             || self.prompt.len() > 16384
             || self.model.as_deref().is_some_and(|m| !valid_model(m))
-            || !matches!(self.head.len(), 40 | 64)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), StatusCode> {
+        self.validate_options()?;
+        if !matches!(self.head.len(), 40 | 64)
             || !hex(&self.head)
             || self.digest.len() != 64
             || !hex(&self.digest)
@@ -104,7 +111,7 @@ fn read(db: &Connection, id: &str) -> Result<Value, StatusCode> {
     query(
         db,
         "SELECT json_object('id',id,'generation',generation,'scope',json(scope),
-        'expires',expires,'state',state) FROM write_tasks WHERE id=?1",
+        'expires',expires,'state',state,'dirty',(SELECT dirty FROM write_runs r WHERE r.id=write_tasks.id)) FROM write_tasks WHERE id=?1",
         [id],
     )?
     .pop()
@@ -193,4 +200,168 @@ pub(super) async fn approve(
     }
     hub.notify();
     Ok(Json(read(&db, &id)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Prepare {
+    thread: String,
+    path: String,
+    prompt: String,
+    model: String,
+}
+
+pub(super) async fn prepare(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Json(input): Json<Prepare>,
+) -> Reply {
+    owner(&hub, &h)?;
+    enabled()?;
+    let mut scope = {
+        let db = hub.lock()?;
+        let (machine, workspace) = db
+            .query_row(
+                "SELECT machine,workspace FROM sessions WHERE id=thread AND id=?1",
+                [&input.thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| INTERNAL)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let scope = Scope {
+            thread: input.thread,
+            machine,
+            workspace,
+            path: input.path,
+            model: Some(input.model),
+            prompt: input.prompt,
+            head: String::new(),
+            digest: String::new(),
+        };
+        scope.validate_options()?;
+        scope.check_target(&db)?;
+        scope
+    };
+    let Json(data) = request_inspection(
+        &hub,
+        scope.machine.clone(),
+        project::View::WriteBaseline {
+            workspace: scope.workspace.clone(),
+            path: scope.path.clone(),
+        },
+    )
+    .await?;
+    if !data.success {
+        return Err(StatusCode::CONFLICT);
+    }
+    let value: Value = serde_json::from_str(&data.output).map_err(|_| INTERNAL)?;
+    scope.head = value["head"].as_str().ok_or(INTERNAL)?.to_owned();
+    scope.digest = value["digest"].as_str().ok_or(INTERNAL)?.to_owned();
+    scope.validate()?;
+    Ok(Json(
+        json!({"scope":scope,"dirty":value["dirty"].as_bool().ok_or(INTERNAL)?}),
+    ))
+}
+
+fn runner<'a>(hub: &'a Hub, h: &HeaderMap) -> Result<&'a str, StatusCode> {
+    if !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    hub.runners
+        .get(credential(h)?)
+        .map(String::as_str)
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
+    let machine = runner(&hub, &h)?;
+    enabled()?;
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    let id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM write_tasks WHERE state='approved' AND expires>unixepoch()
+        AND scope->>'machine'=?1 AND NOT EXISTS(SELECT 1 FROM write_tasks WHERE scope->>'machine'=?1
+            AND state IN ('claimed','running','stopping','unknown')) ORDER BY generation LIMIT 1",
+            [machine],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?;
+    let Some(id) = id else {
+        return Ok(Json(Value::Null));
+    };
+    let mut task = read(&tx, &id)?;
+    let scope: Scope = serde_json::from_value(task["scope"].clone()).map_err(|_| INTERNAL)?;
+    if scope.check_target(&tx).is_err() {
+        return Ok(Json(Value::Null));
+    }
+    if tx.execute("UPDATE write_tasks SET state='claimed' WHERE id=?1 AND state='approved' AND expires>unixepoch()",[&id]).map_err(|_|INTERNAL)?!=1{
+        return Err(StatusCode::CONFLICT);
+    }
+    let lease = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO write_runs(id,lease) VALUES(?1,?2)",
+        params![id, lease],
+    )
+    .map_err(|_| INTERNAL)?;
+    tx.commit().map_err(|_| INTERNAL)?;
+    task["lease"] = json!(lease);
+    task["state"] = json!("claimed");
+    hub.notify();
+    Ok(Json(task))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Report {
+    generation: i64,
+    lease: String,
+    state: String,
+    dirty: Option<bool>,
+}
+
+pub(super) async fn report(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Report>,
+) -> Reply {
+    let machine = runner(&hub, &h)?;
+    let mut db = hub.lock()?;
+    let tx = db.transaction().map_err(|_| INTERNAL)?;
+    let current: String = tx
+        .query_row(
+            "SELECT t.state FROM write_tasks t JOIN write_runs r USING(id)
+        WHERE t.id=?1 AND t.generation=?2 AND t.scope->>'machine'=?3 AND r.lease=?4",
+            params![id, input.generation, machine, input.lease],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| INTERNAL)?
+        .ok_or(StatusCode::CONFLICT)?;
+    if current == input.state {
+        return Ok(Json(json!({"ok":true})));
+    }
+    match (current.as_str(), input.state.as_str()) {
+        ("claimed", "running") if input.dirty.is_some() => {
+            enabled()?;
+            tx.execute(
+                "UPDATE write_runs SET dirty=?2 WHERE id=?1",
+                params![id, input.dirty],
+            )
+            .map_err(|_| INTERNAL)?;
+        }
+        ("claimed" | "running", "failed" | "unknown") | ("running", "review") => {}
+        _ => return Err(StatusCode::CONFLICT),
+    }
+    tx.execute(
+        "UPDATE write_tasks SET state=?2 WHERE id=?1",
+        params![id, input.state],
+    )
+    .map_err(|_| INTERNAL)?;
+    tx.commit().map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(json!({"ok":true})))
 }

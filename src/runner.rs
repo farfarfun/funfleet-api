@@ -514,7 +514,17 @@ pub async fn runner_with_roots(
         std::fs::File::create_new(path)?;
         eprintln!("runner ready (pid {})", std::process::id());
     }
-    futures_util::future::try_join_all((0..parallel).map(|_| {
+    #[cfg(target_os = "linux")]
+    let config = if isolation::probe(&agents, parallel).await {
+        write_runner::Config::load(&roots)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let write_isolation = config.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let write_isolation = false;
+    let slots = futures_util::future::try_join_all((0..parallel).map(|_| {
         run_slot(
             &roots,
             &client,
@@ -524,9 +534,17 @@ pub async fn runner_with_roots(
             parallel,
             models.clone(),
             ready.as_deref(),
+            write_isolation,
         )
-    }))
-    .await?;
+    }));
+    #[cfg(target_os = "linux")]
+    if let Some(config) = config {
+        return tokio::select! {
+            result=slots=>result.map(|_|()),
+            _=write_runner::work(config,&roots,&client,&endpoint,&token,ready.as_deref())=>Err("write runner stopped".into())
+        };
+    }
+    slots.await?;
     Ok(())
 }
 
@@ -539,12 +557,10 @@ async fn run_slot(
     parallel: u8,
     catalog: Option<Vec<codex::Model>>,
     ready: Option<&std::path::Path>,
+    write_isolation: bool,
 ) -> Result<(), Error> {
     let mut pending = Poll {
-        #[cfg(target_os = "linux")]
-        write_isolation: isolation::probe(&agents, parallel).await,
-        #[cfg(not(target_os = "linux"))]
-        write_isolation: false,
+        write_isolation,
         supervised_instance: (ready.is_none()
             && parallel == 1
             && env::var("FUNFLEET_RUNNER_SUPERVISED").as_deref() == Ok("1"))
@@ -897,6 +913,9 @@ pub(super) fn clear_hub_credentials(cmd: &mut Command) {
     cmd.env("FUNFLEET_NO_SAVED_AUTH", "1");
     for key in [
         "FUNFLEET_PEER_TOKEN",
+        "FUNFLEET_WRITE_MODEL_KEY",
+        "FUNFLEET_WRITE_MODEL_URL",
+        "FUNFLEET_WRITE_ROOT",
         "FUNFLEET_GITHUB_KEY",
         "FUNFLEET_KIMI_QUOTA_KEY",
         "FUNFLEET_TRANSCRIPTION_KEY",

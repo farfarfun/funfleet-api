@@ -1,0 +1,247 @@
+use super::*;
+use axum::{Json, Router, http::StatusCode, routing::post};
+use reqwest::{Client, Url};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+#[derive(Deserialize)]
+struct Assignment {
+    id: String,
+    generation: i64,
+    scope: hub::writes::Scope,
+    lease: String,
+}
+
+pub(super) struct Config {
+    home: PathBuf,
+    image: String,
+    url: Url,
+    key: String,
+}
+
+impl Config {
+    pub(super) fn load(roots: &BTreeMap<String, PathBuf>) -> Option<Self> {
+        let home = PathBuf::from(env::var_os("FUNFLEET_WRITE_ROOT")?);
+        let meta = fs::symlink_metadata(&home).ok()?;
+        let url = Url::parse(&env::var("FUNFLEET_WRITE_MODEL_URL").ok()?).ok()?;
+        let key = env::var("FUNFLEET_WRITE_MODEL_KEY").ok()?;
+        if !home.is_absolute()
+            || home.canonicalize().ok()? != home
+            || !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+            || roots
+                .values()
+                .any(|r| r.starts_with(&home) || home.starts_with(r))
+            || home.to_str()?.contains([',', ':'])
+            || home.as_os_str().len() > 57
+            || !(url.scheme() == "https"
+                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1")))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.path().ends_with("/v1/responses")
+            || key.trim().is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            home,
+            image: env::var("FUNFLEET_WRITE_IMAGE").ok()?,
+            url,
+            key,
+        })
+    }
+}
+
+// Only this broker holds the provider credential. A task can issue one bounded request.
+async fn forward(
+    config: Arc<Config>,
+    model: String,
+    used: Arc<AtomicBool>,
+    mut body: Value,
+) -> Result<([(&'static str, &'static str); 1], Vec<u8>), StatusCode> {
+    let bad = StatusCode::BAD_GATEWAY;
+    if body["model"] != model || body["stream"] != true || used.swap(true, Ordering::SeqCst) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    body["tools"] = json!([]);
+    body["tool_choice"] = json!("none");
+    body["store"] = json!(false);
+    body["max_output_tokens"] = json!(8192);
+    let mut reply = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|_| bad)?
+        .post(config.url.clone())
+        .bearer_auth(&config.key)
+        .json(&body)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| bad)?;
+    let mut bytes = vec![];
+    while let Some(part) = reply.chunk().await.map_err(|_| bad)? {
+        if bytes.len() + part.len() > 2 * 1024 * 1024 {
+            return Err(bad);
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Ok(([("content-type", "text/event-stream")], bytes))
+}
+
+impl Assignment {
+    async fn report(
+        &self,
+        client: &Client,
+        endpoint: &Url,
+        token: &str,
+        state: &str,
+        dirty: Option<bool>,
+    ) -> Result<(), Error> {
+        let url = endpoint.join(&format!("/api/v2/runner/writes/{}/report", self.id))?;
+        client
+            .post(url)
+            .bearer_auth(token)
+            .json(&json!({"generation":self.generation,
+            "lease":self.lease,"state":state,"dirty":dirty}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn execute(
+        &self,
+        config: Arc<Config>,
+        root: &Path,
+        client: &Client,
+        endpoint: &Url,
+        token: &str,
+    ) -> Result<&'static str, Error> {
+        self.scope.validate().map_err(|_| "invalid scope")?;
+        if !history::local_id(Agent::Codex, &self.id)
+            || !history::local_id(Agent::Codex, &self.lease)
+        {
+            return Err("invalid task".into());
+        }
+        let (meta, content) = project::write_source(root, &self.scope.path)
+            .await
+            .ok_or("source unavailable")?;
+        if meta["head"] != self.scope.head || meta["digest"] != self.scope.digest {
+            return Err("baseline changed".into());
+        }
+        let dir = config.home.join(&self.id);
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::write(dir.join("base"), &content)?;
+        let socket = dir.join("model.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        // The parent directory is private. Only the socket is mounted inside the container.
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o666))?;
+        let model = self.scope.model.clone().ok_or("missing model")?;
+        let body = json!({"path":self.scope.path,"content":content,"instruction":self.scope.prompt,"model":model});
+        let used = Arc::new(AtomicBool::new(false));
+        let auth = config.clone();
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                post(move |Json(body): Json<Value>| forward(auth, model, used, body)),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(524288));
+        let name = format!("funfleet-edit-{}", self.id);
+        let mut cmd = funfleet_core::offline_container(&config.image, &name)?;
+        cmd.args([
+            "--mount",
+            &format!(
+                "type=bind,src={},dst=/model.sock,readonly",
+                socket.display()
+            ),
+            "--entrypoint=/usr/local/bin/node",
+            &config.image,
+            "-e",
+            include_str!("write_worker.cjs"),
+        ]);
+        self.report(client, endpoint, token, "running", meta["dirty"].as_bool())
+            .await?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let result =
+            funfleet_core::capture(cmd, &body.to_string(), 262144, Duration::from_secs(150)).await;
+        server.abort();
+        let _ = fs::remove_file(socket);
+        let mut remove = tokio::process::Command::new("/usr/bin/docker");
+        remove.env_clear().args(["rm", "-f", &name]);
+        if !matches!(
+            funfleet_core::capture(remove, "", 4096, Duration::from_secs(15)).await,
+            Ok((true, _))
+        ) {
+            return Ok("unknown");
+        }
+        let (ok, output) = result?;
+        if !ok {
+            return Err("container failed".into());
+        }
+        let answer: Value = serde_json::from_str(&output)?;
+        let text = answer["content"].as_str().ok_or("no result")?;
+        if text.len() > 32768 || text.contains('\0') || text == content {
+            return Err("invalid or unchanged result".into());
+        }
+        fs::write(dir.join("candidate"), text)?;
+        Ok("review")
+    }
+}
+
+pub(super) async fn work(
+    config: Config,
+    roots: &BTreeMap<String, PathBuf>,
+    client: &Client,
+    endpoint: &Url,
+    token: &str,
+    ready: Option<&Path>,
+) {
+    let config = Arc::new(config);
+    let url = endpoint.join("/api/v2/runner/writes/claim").unwrap();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if ready.is_some_and(|p| !p.exists()) {
+            continue;
+        }
+        let Ok(reply) = client
+            .post(url.clone())
+            .bearer_auth(token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        else {
+            continue;
+        };
+        let Ok(Some(task)) = reply.json::<Option<Assignment>>().await else {
+            continue;
+        };
+        let state = if let Some(root) = roots.get(&task.scope.workspace) {
+            task.execute(config.clone(), root, client, endpoint, token)
+                .await
+                .unwrap_or("failed")
+        } else {
+            "failed"
+        };
+        if task
+            .report(client, endpoint, token, state, None)
+            .await
+            .is_err()
+        {
+            eprintln!("Write outcome not confirmed by Hub");
+        }
+    }
+}
