@@ -366,7 +366,7 @@ pub(super) async fn review(
         path,
         head,
         digest,
-        action,
+        decision: action,
     } = view
     else {
         return None;

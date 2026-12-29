@@ -544,7 +544,7 @@ async fn review(hub: &Hub, id: &str, resolution: Option<Resolution>) -> Reply {
             digest: scope.digest,
             id: id.to_owned(),
             lease,
-            action: action.into(),
+            decision: action.into(),
         },
     )
     .await?;

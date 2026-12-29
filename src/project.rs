@@ -13,7 +13,7 @@ pub(super) enum View {
         path: String,
         head: String,
         digest: String,
-        action: String,
+        decision: String,
     },
     WriteBaseline {
         workspace: String,
