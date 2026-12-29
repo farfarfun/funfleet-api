@@ -20,10 +20,15 @@ impl Policy {
     }
 
     fn describe(&self, agent: &Value) -> Value {
+        let actions: Vec<_> = self
+            .actions
+            .iter()
+            .filter(|v| agent["engine"] == "codex" || !matches!(v.as_str(), "read" | "write"))
+            .collect();
         json!({
-            "agent_id":agent["id"], "name":agent["name"], "scope":agent["scope"],
+            "agent_id":agent["id"], "name":agent["name"], "scope":agent["scope"],"engine":agent["engine"],
             "agent_version":agent["version"], "version":self.version,
-            "actions":self.actions, "skills":self.skills
+            "actions":actions, "skills":self.skills
         })
     }
 }
@@ -65,7 +70,7 @@ async fn index(State(team): State<Arc<Team>>, a: Actor, Path(project): Path<Stri
         let can_manage = manage(db, &a, &project)?;
         let mut stmt = db
             .prepare(
-                "SELECT id,name,scope,published FROM team_agents
+                "SELECT id,name,scope,published,body->>'engine' FROM team_agents
              WHERE (space=?1 OR builtin) AND enabled AND NOT archived
              AND (scope='space' OR (scope='project' AND project=?2))
              ORDER BY builtin DESC,name,id",
@@ -75,7 +80,7 @@ async fn index(State(team): State<Arc<Team>>, a: Actor, Path(project): Path<Stri
             .query_map(params![a.space, project], |row| {
                 Ok(json!({
                     "id":row.get::<_,String>(0)?, "name":row.get::<_,String>(1)?,
-                    "scope":row.get::<_,String>(2)?, "version":row.get::<_,i64>(3)?
+                    "scope":row.get::<_,String>(2)?, "version":row.get::<_,i64>(3)?,"engine":row.get::<_,String>(4)?
                 }))
             })
             .map_err(sql)?;
@@ -130,6 +135,14 @@ async fn update(
         {
             return Err(BAD);
         }
+        if entry["engine"] != "codex"
+            && input
+                .actions
+                .iter()
+                .any(|v| matches!(v.as_str(), "read" | "write"))
+        {
+            return Err(DENIED);
+        }
         let global = entry["skills"].as_array().ok_or(INTERNAL)?;
         check_combined(global, &input.skills)?;
         for pin in &input.skills {
@@ -137,6 +150,7 @@ async fn update(
             if skill["scope"] != "project" || skill["project_id"] != project {
                 return Err(DENIED);
             }
+            import::check_engine(&skill, &entry)?;
         }
         let policy = Policy {
             version: current.version.checked_add(1).ok_or(STALE)?,

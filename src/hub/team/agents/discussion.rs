@@ -40,7 +40,7 @@ struct Request {
 // participate. Database errors must abort selection, not become NO_MATCH.
 fn candidate_model(db: &Connection, a: &Actor, room: &str, entry: &Value) -> Res<bool> {
     let model = selected_model(entry);
-    if !model_policy::models().contains(&model) {
+    if !model_policy::models().contains(&model) || !model::available(entry) {
         return Ok(false);
     }
     match model_policy::check_discussion(db, a, room, &model) {
@@ -52,6 +52,9 @@ fn candidate_model(db: &Connection, a: &Actor, room: &str, entry: &Value) -> Res
 
 fn step(db: &Connection, a: &Actor, r: &str, agent: &str, role: &str, mode: &str) -> Res<Step> {
     let current = snapshot(db, a, r, agent)?;
+    if !model::available(&current) {
+        return Err(DENIED);
+    }
     model_policy::check_discussion(db, a, r, &selected_model(&current))?;
     let room = im::access(db, a, r)?;
     if !assignments::load(db, room.project.as_deref(), agent)?.permits(mode) {
@@ -355,11 +358,17 @@ fn show(db: &Connection, a: &Actor, did: &str) -> Res<Value> {
         result["turns"] = json!([]);
         return Ok(result);
     }
-    let mut stmt=db.prepare("SELECT agent,version,role,status,skills,used,reserved,model FROM im_turns WHERE discussion=?1 ORDER BY step").map_err(sql)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT agent,version,role,status,skills,used,reserved,model,
+        (SELECT body->>'engine' FROM team_asset_versions WHERE asset=t.agent AND version=t.version)
+        FROM im_turns t WHERE discussion=?1 ORDER BY step",
+        )
+        .map_err(sql)?;
     let turns=stmt.query_map([did],|row|Ok(json!({"agent_id":row.get::<_,String>(0)?,"version":row.get::<_,i64>(1)?,
         "role":row.get::<_,String>(2)?,"status":row.get::<_,String>(3)?,
         "skills":serde_json::from_str::<Value>(&row.get::<_,String>(4)?).unwrap_or_default(),
-        "used":row.get::<_,Option<i64>>(5)?,"reserved":row.get::<_,i64>(6)?,"model":row.get::<_,String>(7)?})))
+        "used":row.get::<_,Option<i64>>(5)?,"reserved":row.get::<_,i64>(6)?,"model":row.get::<_,String>(7)?,"engine":row.get::<_,Option<String>>(8)?})))
         .map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
     result["turns"] = json!(turns);
     Ok(result)

@@ -7,6 +7,11 @@ pub(super) struct Answer {
 
 type Outcome<T> = Result<T, &'static str>;
 
+pub(super) fn available(agent: &Value) -> bool {
+    agent["engine"] == "codex"
+        || (agent["engine"] == "chat" && model_policy::chat_endpoint().is_some())
+}
+
 fn completed(response: &Value) -> Outcome<Answer> {
     if response["status"] != "completed" || response.get("error").is_some_and(|v| !v.is_null()) {
         return Err("INCOMPLETE");
@@ -32,6 +37,37 @@ fn completed(response: &Value) -> Outcome<Answer> {
             _ => return Err("UNSAFE_OUTPUT"),
         }
     }
+    metered(response, text)
+}
+
+fn chat_completed(response: &Value) -> Outcome<Answer> {
+    let [choice] = response["choices"]
+        .as_array()
+        .ok_or("INCOMPLETE")?
+        .as_slice()
+    else {
+        return Err("INCOMPLETE");
+    };
+    let msg = &choice["message"];
+    if !response["error"].is_null()
+        || choice["finish_reason"] != "stop"
+        || msg["role"] != "assistant"
+    {
+        return Err("INCOMPLETE");
+    }
+    if ["tool_calls", "function_call", "refusal", "audio"]
+        .iter()
+        .any(|k| !msg[*k].is_null())
+    {
+        return Err("UNSAFE_OUTPUT");
+    }
+    metered(
+        response,
+        msg["content"].as_str().ok_or("INCOMPLETE")?.to_owned(),
+    )
+}
+
+fn metered(response: &Value, text: String) -> Outcome<Answer> {
     let used = response["usage"]["total_tokens"]
         .as_i64()
         .filter(|v| (1..=i64::from(i32::MAX)).contains(v))
@@ -55,7 +91,13 @@ pub(super) async fn request(
     {
         return Err("MODEL_NOT_ALLOWED");
     }
-    let url = model_policy::endpoint().ok_or("MODEL_DISABLED")?;
+    let chat = payload.get("messages").is_some();
+    let url = if chat {
+        model_policy::chat_endpoint()
+    } else {
+        model_policy::endpoint()
+    }
+    .ok_or("MODEL_DISABLED")?;
     if testing != (url.scheme() == "http") {
         return Err("MODEL_DISABLED");
     }
@@ -83,6 +125,9 @@ pub(super) async fn request(
         .get("content-type")
         .and_then(|h| h.to_str().ok())
         .is_some_and(|h| h.starts_with("text/event-stream"));
+    if chat && streaming {
+        return Err("INCOMPLETE");
+    }
     let mut buf = Vec::new();
     let mut size = 0;
     let mut text = String::new();
@@ -138,7 +183,12 @@ pub(super) async fn request(
     if streaming {
         return Err("INCOMPLETE");
     }
-    completed(&serde_json::from_slice(&buf).map_err(|_| "INCOMPLETE")?)
+    let data = serde_json::from_slice(&buf).map_err(|_| "INCOMPLETE")?;
+    if chat {
+        chat_completed(&data)
+    } else {
+        completed(&data)
+    }
 }
 
 #[cfg(test)]

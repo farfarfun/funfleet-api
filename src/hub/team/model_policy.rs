@@ -27,8 +27,8 @@ pub(super) fn models() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn endpoint() -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(&env::var("FUNFLEET_TEAM_MODEL_URL").ok()?).ok()?;
+fn parse_endpoint(variable: &str, suffix: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(&env::var(variable).ok()?).ok()?;
     let local = cfg!(debug_assertions)
         && env::var("FUNFLEET_TEAM_TEST").as_deref() == Ok("1")
         && url.scheme() == "http"
@@ -39,11 +39,21 @@ pub(super) fn endpoint() -> Option<reqwest::Url> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !url.path().ends_with("/responses")
+        || !url.path().ends_with(suffix)
     {
         return None;
     }
     Some(url)
+}
+
+pub(super) fn endpoint() -> Option<reqwest::Url> {
+    parse_endpoint("FUNFLEET_TEAM_MODEL_URL", "/responses")
+}
+
+// A second protocol must not add an implicit recipient for project data.
+pub(super) fn chat_endpoint() -> Option<reqwest::Url> {
+    let chat = parse_endpoint("FUNFLEET_TEAM_CHAT_URL", "/chat/completions")?;
+    (chat.origin() == endpoint()?.origin()).then_some(chat)
 }
 
 fn gateway() -> Option<String> {

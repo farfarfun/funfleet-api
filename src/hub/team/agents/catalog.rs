@@ -332,7 +332,9 @@ fn validate(
         for (field, n) in [("avatar", 128), ("model", 120), ("engine", 24)] {
             text_field(body, field, n)?
         }
-        if body.get("engine").is_some_and(|v| v != "codex")
+        if body
+            .get("engine")
+            .is_some_and(|v| v != "codex" && v != "chat")
             || body.get("proactive").is_some_and(|v| !v.is_boolean())
             || body["model"].as_str().is_some_and(|s| {
                 s.starts_with('-')
@@ -346,7 +348,12 @@ fn validate(
         {
             return Err(BAD);
         }
-        body["engine"] = json!("codex");
+        if body.get("engine").is_none() {
+            body["engine"] = json!("codex");
+        }
+        if !model::available(body) {
+            return Err(DENIED);
+        }
         if !body["role_id"].is_null() {
             let key = body["role_id"].as_str().ok_or(BAD)?;
             let version = if body["role_version"].is_null() {
@@ -395,6 +402,9 @@ fn validate(
         }
         let skill = pinned_skill(db, a, pin)?;
         binding(scope, project, &skill)?;
+        if kind.0 == "agent" {
+            import::check_engine(&skill, body)?;
+        }
     }
     Ok(())
 }

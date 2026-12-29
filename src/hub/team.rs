@@ -361,7 +361,8 @@ async fn private(mut response: Response) -> Response {
 async fn capabilities(State(team): State<Arc<Team>>) -> Json<Value> {
     Json(
         json!({"team":true,"origin":team.origin,"channels":env::var_os("FUNFLEET_CHANNELS").is_some(),
-        "discussion":env::var_os("FUNFLEET_TEAM_MODEL_URL").is_some()}),
+        "discussion":model_policy::endpoint().is_some(),
+        "engines":if model_policy::chat_endpoint().is_some() {vec!["codex","chat"]} else {vec!["codex"]}}),
     )
 }
 
