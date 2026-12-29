@@ -280,8 +280,11 @@ async fn update(
             db.execute("UPDATE im_rooms SET name=?2 WHERE id=?1", params![r, name])
                 .map_err(sql)?;
         }
-        if p.external.as_deref().is_some_and(|mode| mode != "full") {
-            channels::leave(db, &r, None)?;
+        if let Some(next)=p.external.as_deref() {
+            let previous:String=db.query_row("SELECT external FROM im_rooms WHERE id=?1",[&r],|row|row.get(0)).map_err(sql)?;
+            if matches!((previous.as_str(),next),("full","notice"|"off")|("notice","off")){
+                channels::leave(db, &r, None)?;
+            }
         }
         policy(
             db,

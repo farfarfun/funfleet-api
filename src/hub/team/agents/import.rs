@@ -1,0 +1,254 @@
+//! Read GitHub objects by immutable ID. A tree is inspected before any blob is
+//! fetched. Symlinks, executables, submodules and unknown media are rejected.
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use funfleet_core::source::{PinnedRepository, TreeBudget, relative_name};
+
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+fn safe_file(path: &str) -> bool {
+    relative_name(path) && matches!(path.rsplit('.').next(), Some("md" | "txt" | "json"))
+}
+
+async fn object(client: &reqwest::Client, url: String) -> Res<Value> {
+    let mut response = client.get(url).send().await.map_err(|_| UNAVAILABLE)?;
+    if !response.status().is_success() {
+        return Err(UNAVAILABLE);
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
+        if data.len() + chunk.len() > 768 * 1024 {
+            return Err(BAD);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&data).map_err(|_| BAD)
+}
+
+fn sha(item: &Value) -> Res<&str> {
+    item["sha"].as_str().ok_or(BAD)
+}
+
+fn tree(body: &Value) -> Res<&Vec<Value>> {
+    if body["truncated"] != false {
+        return Err(BAD);
+    }
+    body["tree"].as_array().ok_or(BAD)
+}
+
+async fn fetch(pin: &PinnedRepository, path: &str, commit: &str) -> Res<(String, Value)> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .user_agent("FunFleet-skill-preview")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|_| INTERNAL)?;
+    let point = object(&client, pin.commit_url()).await?;
+    if !sha(&point)?.eq_ignore_ascii_case(commit) {
+        return Err(BAD);
+    }
+    let mut subtree = sha(&point["tree"])?.to_owned();
+    let base = path.strip_suffix("/SKILL.md").unwrap_or(path);
+    if !matches!(base, "" | "SKILL.md") {
+        if !relative_name(base) {
+            return Err(BAD);
+        }
+        for directory in base.split('/') {
+            let level = object(&client, pin.tree_url(&subtree).ok_or(BAD)?).await?;
+            let entry = tree(&level)?
+                .iter()
+                .find(|obj| obj["path"] == directory)
+                .ok_or(HIDDEN)?;
+            if entry["type"] != "tree" || entry["mode"] != "040000" {
+                return Err(BAD);
+            }
+            subtree = sha(entry)?.to_owned();
+        }
+    }
+    let root = object(
+        &client,
+        format!("{}?recursive=1", pin.tree_url(&subtree).ok_or(BAD)?),
+    )
+    .await?;
+    let entries = tree(&root)?;
+    if entries.len() > 32 {
+        return Err(BAD);
+    }
+    let mut budget = TreeBudget::new(16, 196_608);
+    let mut blobs = Vec::new();
+    for item in entries {
+        let path = item["path"].as_str().ok_or(BAD)?;
+        if item["type"] == "tree" && item["mode"] == "040000" && relative_name(path) {
+            continue;
+        }
+        let size = item["size"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(BAD)?;
+        if item["type"] != "blob"
+            || !safe_file(path)
+            || !budget.reserve(path, item["mode"].as_str().ok_or(BAD)?, size)
+        {
+            return Err(BAD);
+        }
+        blobs.push((path, size, sha(item)?));
+    }
+    let mut files = Vec::new();
+    let mut content = None;
+    for (path, size, hash) in blobs {
+        let blob = object(&client, pin.blob_url(hash).ok_or(BAD)?).await?;
+        if sha(&blob)? != hash || blob["encoding"] != "base64" {
+            return Err(BAD);
+        }
+        let clean = blob["content"]
+            .as_str()
+            .ok_or(BAD)?
+            .replace(['\n', '\r'], "");
+        let bytes = STANDARD.decode(clean).map_err(|_| BAD)?;
+        if bytes.len() != size {
+            return Err(BAD);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| BAD)?;
+        if path == "SKILL.md" {
+            content = Some(text)
+        } else {
+            files.push(json!({"path":path,"content":text}))
+        }
+    }
+    Ok((content.ok_or(BAD)?, json!(files)))
+}
+
+pub(super) async fn prepare(body: &mut Value) -> Res<()> {
+    if body["source"] != "git" {
+        return Ok(());
+    }
+    if body.get("content").is_some() || body.get("files").is_some() {
+        return Err(BAD);
+    }
+    let repo = body["repository"].as_str().ok_or(BAD)?;
+    let commit = body["commit"].as_str().ok_or(BAD)?;
+    let pin = PinnedRepository::github(repo, commit).ok_or(BAD)?;
+    let path = body["path"].as_str().unwrap_or_default();
+    let (content, files) = tokio::time::timeout(Duration::from_secs(20), fetch(&pin, path, commit))
+        .await
+        .map_err(|_| UNAVAILABLE)??;
+    body["content"] = json!(content);
+    body["files"] = files;
+    Ok(())
+}
+
+fn check_markdown(content: &str) -> Res<()> {
+    if content.trim().is_empty() || content.len() > 96 * 1024 || content.contains('\0') {
+        return Err(BAD);
+    }
+    let mut lines = content.lines();
+    if lines.next().map(str::trim) == Some("---") {
+        let mut closed = false;
+        for line in lines {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+            if let Some((k, v)) = line.trim().split_once(':') {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "requires" | "requirements" | "dependencies" | "tools" | "allowed-tools"
+                    | "mcp" | "scripts"
+                        if v.trim() != "[]" =>
+                    {
+                        return Err(BAD);
+                    }
+                    "engine" if v.trim() != "codex" => return Err(BAD),
+                    _ => {}
+                }
+            }
+        }
+        if !closed {
+            return Err(BAD);
+        }
+    }
+    // Markdown remains inert text. Refuse linked objects that could load an
+    // external resource or resolve outside the supplied directory.
+    for link in content.split("](").skip(1) {
+        let target = link.split(')').next().unwrap_or_default().trim();
+        if !target.starts_with('#') && !relative_name(target.split('#').next().unwrap_or_default())
+        {
+            return Err(BAD);
+        }
+    }
+    let lowercase = content.to_ascii_lowercase();
+    if [
+        "<script",
+        "<iframe",
+        "<img",
+        "javascript:",
+        "file://",
+        "data:text/html",
+    ]
+    .iter()
+    .any(|pattern| lowercase.contains(pattern))
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+pub(super) fn validate(body: &mut Value) -> Res<()> {
+    let source = body["source"].as_str().unwrap_or("manual").to_owned();
+    let path = body["path"].as_str().unwrap_or("SKILL.md");
+    if !relative_name(path) && !(source == "git" && path.is_empty()) {
+        return Err(BAD);
+    }
+    if source == "git" {
+        PinnedRepository::github(
+            body["repository"].as_str().ok_or(BAD)?,
+            body["commit"].as_str().ok_or(BAD)?,
+        )
+        .ok_or(BAD)?;
+    } else if !matches!(source.as_str(), "manual" | "local")
+        || !body["repository"].is_null()
+        || !body["commit"].is_null()
+        || path.rsplit('/').next() != Some("SKILL.md")
+    {
+        return Err(BAD);
+    }
+    let content = body["content"].as_str().ok_or(BAD)?;
+    check_markdown(content)?;
+    let mut budget = TreeBudget::new(16, 196_608);
+    if !budget.reserve("SKILL.md", "100644", content.len()) {
+        return Err(BAD);
+    }
+    if let Some(files) = body.get("files") {
+        for file in files.as_array().ok_or(BAD)? {
+            if file.as_object().is_none_or(|object| object.len() != 2) {
+                return Err(BAD);
+            }
+            let path = file["path"].as_str().ok_or(BAD)?;
+            let text = file["content"].as_str().ok_or(BAD)?;
+            if !safe_file(path)
+                || !budget.reserve(path, "100644", text.len())
+                || text.contains('\0')
+            {
+                return Err(BAD);
+            }
+            if path.ends_with(".md") {
+                check_markdown(text)?
+            }
+        }
+    }
+    if let Some(dependencies) = body.get("dependencies") {
+        if dependencies.as_array().is_none_or(|v| !v.is_empty()) {
+            return Err(BAD);
+        }
+    }
+    let values = serde_json::to_vec(&(content, &body["files"])).map_err(|_| INTERNAL)?;
+    body["digest"] = json!(
+        ring::digest::digest(&ring::digest::SHA256, &values)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    body["source"] = json!(source);
+    Ok(())
+}

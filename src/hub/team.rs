@@ -120,7 +120,12 @@ impl FromRequestParts<Arc<Team>> for Actor {
             .transpose()?;
         let actor = {
             let db = team.db.lock().map_err(|_| INTERNAL)?;
-            let (user,bound):(String,Option<String>)=db.query_row("SELECT user,space FROM login_sessions WHERE session=?1 AND revoked IS NULL AND expires>unixepoch()",[&key],
+            let expected = h
+                .get("x-funfleet-session")
+                .map(|v| v.to_str().map_err(|_| INVALID))
+                .transpose()?;
+            let (user,bound):(String,Option<String>)=db.query_row("SELECT user,space FROM login_sessions WHERE session=?1 AND revoked IS NULL AND expires>unixepoch()
+                AND (?2 IS NULL OR id=?2)",params![key,expected],
                 |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?.ok_or(INVALID)?;
             if browser != bound.is_none() {
                 return Err(INVALID);

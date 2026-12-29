@@ -920,6 +920,14 @@ pub(super) fn agent_command(agent: Agent) -> Command {
 
 pub(super) fn clear_hub_credentials(cmd: &mut Command) {
     cmd.env("FUNFLEET_NO_SAVED_AUTH", "1");
+    for (name, _) in env::vars_os() {
+        if ["FUNFLEET_TEAM_", "FUNFLEET_OIDC_", "FUNFLEET_CHANNEL"]
+            .iter()
+            .any(|prefix| name.to_string_lossy().starts_with(prefix))
+        {
+            cmd.env_remove(name);
+        }
+    }
     for key in [
         "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_CA_CERT",

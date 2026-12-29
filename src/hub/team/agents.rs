@@ -1,10 +1,14 @@
 //! Versioned discussion identities. Only the text-only Responses transport below
 //! can receive an IM discussion. No Runner, native CLI session or tool is used.
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
+mod catalog;
+mod context;
 mod discussion;
+mod import;
+mod memory;
 mod model;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -19,12 +23,22 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
 
 pub(super) fn routes() -> Router<Arc<Team>> {
     Router::new()
-        .route("/api/v2/agents", get(agents))
+        .merge(catalog::routes())
+        .merge(context::routes())
+        .merge(memory::routes())
         .merge(discussion::routes())
 }
 
 pub(super) fn start(team: Arc<Team>) {
     discussion::start(team)
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Limits {
+    budget:Option<i64>,
+    max_calls:Option<i64>,
+    timeout:Option<i64>,
 }
 
 pub(super) fn mentioned(
@@ -34,8 +48,9 @@ pub(super) fn mentioned(
     mid: &str,
     agents: &[String],
     skills: &[String],
+    limits:&Limits,
 ) -> Res<()> {
-    discussion::mentioned(db, a, r, mid, agents, skills)
+    discussion::mentioned(db, a, r, mid, agents, skills,limits)
 }
 
 pub(super) fn interrupt(db: &Connection, r: &str, reason: &str) -> Res<()> {
@@ -148,12 +163,4 @@ pub(super) fn snapshot(db: &Connection, a: &Actor, r: &str, agent: &str) -> Res<
         json!({"id":agent,"name":entry["name"],"version":entry["version"],"engine":entry["engine"],
         "model":entry["model"],"generation":generation}),
     )
-}
-
-async fn agents(State(team): State<Arc<Team>>, a: Actor) -> Reply {
-    team.read(&a, |db| {
-        Ok(Json(
-            json!({"agents":[published(db,&a,"codex","agent",None)?]}),
-        ))
-    })
 }

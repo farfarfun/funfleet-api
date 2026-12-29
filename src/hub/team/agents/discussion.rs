@@ -75,13 +75,24 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
         {
             continue;
         }
+        let Ok(prepared) = context::load(db, a, r, &entry, text, &[]) else {
+            continue;
+        };
         let terms = [&entry["name"], &entry["persona"], &entry["rules"]];
         let relevant = terms
             .into_iter()
             .filter_map(|v| v.as_str())
-            .flat_map(|v| v.split(|c: char| !c.is_alphanumeric()))
-            .filter(|t| t.chars().count() >= 2 && text.to_lowercase().contains(&t.to_lowercase()))
-            .count();
+            .filter(|term| context::relevant(term, text))
+            .count()
+            + prepared
+                .skills
+                .iter()
+                .filter(|skill| {
+                    skill["name"]
+                        .as_str()
+                        .is_some_and(|name| context::relevant(name, text))
+                })
+                .count();
         if relevant > 0 {
             choices.push((std::cmp::Reverse(relevant), agent))
         }
@@ -202,12 +213,16 @@ pub(super) fn mentioned(
     mid: &str,
     agents: &[String],
     skills: &[String],
+    limits:&Limits,
 ) -> Res<()> {
     let p = Request {
         conversation_id: r.into(),
         trigger_id: mid.into(),
         mode: "mention".into(),
         skills: skills.to_vec(),
+        budget:limits.budget,
+        max_calls:limits.max_calls,
+        timeout:limits.timeout,
         ..Default::default()
     };
     schedule(db, a, &p, Some(agents)).map(|_| ())
