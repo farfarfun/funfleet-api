@@ -430,10 +430,14 @@ pub(super) fn connection() -> Result<(Client, Url), Error> {
     {
         return Err("remote runners require HTTPS".into());
     }
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(6))
-        .build()?;
+        .timeout(Duration::from_secs(6));
+    if let Some(path) = env::var_os("FUNFLEET_CA_CERT") {
+        builder =
+            builder.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(path)?)?);
+    }
+    let client = builder.build()?;
     Ok((client, base))
 }
 pub async fn runner(root: PathBuf) -> Result<(), Error> {
@@ -913,6 +917,7 @@ pub(super) fn clear_hub_credentials(cmd: &mut Command) {
     cmd.env("FUNFLEET_NO_SAVED_AUTH", "1");
     for key in [
         "FUNFLEET_PEER_TOKEN",
+        "FUNFLEET_CA_CERT",
         "FUNFLEET_WRITE_MODEL_KEY",
         "FUNFLEET_WRITE_MODEL_URL",
         "FUNFLEET_WRITE_ROOT",
