@@ -652,11 +652,13 @@ async fn action(
                 store(db, &a, kind, &key, asset.head + 1, &previous, true)?;
             }
             "transfer" => {
+                require_recent(db, &a)?;
                 let receiver = p.owner_id.as_deref().ok_or(BAD)?;
-                let target = current(db, &a.space, receiver)?;
-                if target.role == "guest" || asset.scope == "personal" {
+                if receiver == a.user || asset.scope == "personal" {
                     return Err(DENIED);
                 }
+                let target = current(db, &a.space, receiver)
+                    .map_err(|code| if code == INVALID { HIDDEN } else { code })?;
                 validate_scope(db, &target, &asset.scope, asset.project.as_deref())?;
                 db.execute(
                     "UPDATE team_assets SET owner=?2 WHERE id=?1",
@@ -664,6 +666,11 @@ async fn action(
                 )
                 .map_err(sql)?;
                 cancel(db, &key)?;
+                audit(db, &a, "asset.transfer", &format!("{key}/{receiver}"))?;
+                // The former owner may no longer be allowed to read the draft.
+                return Ok(Json(
+                    json!({"id":key,"version":asset.head,"owner_id":receiver}),
+                ));
             }
             _ => return Err(BAD),
         }
