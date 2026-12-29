@@ -65,7 +65,8 @@ pub(super) fn cancel(db: &Connection, cid: &str, reason: &str) -> Res<()> {
         )
         .map_err(sql)?;
         db.execute(
-            "UPDATE channel_routes SET id=lower(hex(randomblob(16))) WHERE connection=?1",
+            "UPDATE channel_routes SET id=lower(hex(randomblob(16))),granted_at=unixepoch()
+             WHERE connection=?1",
             [cid],
         )
         .map_err(sql)?;

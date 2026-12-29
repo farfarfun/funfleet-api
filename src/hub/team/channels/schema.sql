@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS channel_previews(
 CREATE TABLE IF NOT EXISTS channel_routes(
     id TEXT PRIMARY KEY,connection TEXT NOT NULL,room TEXT NOT NULL,generation INTEGER NOT NULL,
     mode TEXT NOT NULL CHECK(mode IN ('notice','full')),thread TEXT,
+    granted_at INTEGER NOT NULL DEFAULT 0,
     UNIQUE(connection,room),UNIQUE(connection,thread)
 );
 CREATE INDEX IF NOT EXISTS channel_room ON channel_routes(room);

@@ -67,6 +67,18 @@ pub(super) fn device_route(method: &axum::http::Method, route: &str) -> bool {
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("channels/schema.sql"))?;
+    // Existing topic grants have no trustworthy start time. Preserve each
+    // preference and require confirmation for events from before migration.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_routes') WHERE name='granted_at')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "ALTER TABLE channel_routes ADD COLUMN granted_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE channel_routes SET granted_at=unixepoch();",
+        )?;
+    }
     // The first development schema had no template identity. Never reuse a
     // grant whose approved template cannot be established after an upgrade.
     if !db.query_row(

@@ -124,11 +124,16 @@ fn target(
         None
     };
     let rid = resolved.as_ref().map(|(route, _)| route);
+    // Telegram dates are whole seconds. A delayed thread-only message from
+    // an old binding (including the second it was replaced) must not go to
+    // the new room. A current outbound receipt identifies a specific route,
+    // but any supplied thread still has to agree with that receipt.
     let Some((route, room, generation)) = db
         .query_row(
             "SELECT id,room,generation FROM channel_routes WHERE connection=?1 AND mode='full'
-          AND (?2 IS NULL OR id=?2) AND (?3 IS NULL OR thread=?3) AND (?4 OR thread IS NULL)",
-            params![link.id, rid, event.thread, cfg.topics],
+          AND (?2 IS NULL OR id=?2) AND (?3 IS NULL OR thread=?3) AND (?4 OR thread IS NULL)
+          AND (?2 IS NOT NULL OR (granted_at>0 AND granted_at<?5))",
+            params![link.id, rid, event.thread, cfg.topics, event.date],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,

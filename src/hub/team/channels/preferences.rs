@@ -190,8 +190,8 @@ fn subscribe(db: &Connection, a: &Actor, choice: &Choice, r: &Review) -> Res<Opt
     let route = (choice.mode != "off").then(id);
     if let Some(key) = &route {
         db.execute(
-            "INSERT INTO channel_routes(id,connection,room,generation,mode,thread)
-                VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO channel_routes(id,connection,room,generation,mode,thread,granted_at)
+                VALUES(?1,?2,?3,?4,?5,?6,unixepoch())",
             params![
                 key,
                 choice.connection_id,
