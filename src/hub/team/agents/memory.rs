@@ -111,7 +111,9 @@ fn authorize(db: &Connection, a: &Actor, fact: &Fact) -> Res<bool> {
         }
         "group" | "session" => {
             let acc = im::access(db, a, &fact.target)?;
-            if fact.scope == "session" && fact.author != a.user {
+            if (acc.project.is_some() && !acc.internal)
+                || (fact.scope == "session" && fact.author != a.user)
+            {
                 return Err(HIDDEN);
             }
             snapshot(db, a, &fact.target, &fact.agent)?;
@@ -144,7 +146,9 @@ fn authorize(db: &Connection, a: &Actor, fact: &Fact) -> Res<bool> {
     }
     if let Some(r) = &fact.room {
         let acc = im::access(db, a, r)?;
-        if fact.seq.is_none_or(|seq| seq < acc.visible_from) {
+        if (acc.project.is_some() && !acc.internal)
+            || fact.seq.is_none_or(|seq| seq < acc.visible_from)
+        {
             return Err(HIDDEN);
         }
         if let Some(mid) = &fact.source {
