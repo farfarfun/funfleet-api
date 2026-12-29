@@ -281,11 +281,19 @@ pub(super) async fn webhook(
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 128)
                 .ok_or(StatusCode::BAD_REQUEST)?;
-            let answer = if let Some(hub) = target {
+            let (answer, changed) = if let Some(hub) = target {
                 review_callback(hub, chat, query["data"].as_str().unwrap_or(""))?
             } else {
-                "请先绑定当前空间"
+                ("请先绑定当前空间", false)
             };
+            if changed
+                && let Some(bot) = bot
+                && env::var("FUNFLEET_TELEGRAM_EDIT_REVIEWS").as_deref() == Ok("1")
+                && let Some(message_id) = message["message_id"].as_i64().filter(|v| *v > 0)
+                && message["from"]["id"].as_u64() == Some(bot.id)
+            {
+                bot.finish_review(chat, message_id, answer);
+            }
             return Ok(Json(
                 json!({"method":"answerCallbackQuery","callback_query_id":id,"text":answer,"show_alert":true}),
             ));
@@ -352,10 +360,10 @@ fn review(hub: &Hub, chat: i64) -> Reply {
     Ok(Json(result))
 }
 
-fn review_callback(hub: &Hub, chat: i64, data: &str) -> Result<&'static str, StatusCode> {
+fn review_callback(hub: &Hub, chat: i64, data: &str) -> Result<(&'static str, bool), StatusCode> {
     let stale = "请求已失效或已处理";
     let Some((action @ ("ap" | "dn"), nonce)) = data.split_once(':') else {
-        return Ok(stale);
+        return Ok((stale, false));
     };
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
@@ -364,10 +372,10 @@ fn review_callback(hub: &Hub, chat: i64, data: &str) -> Result<&'static str, Sta
         WHERE r.chat=?1 AND r.nonce=?2 AND r.expires>unixepoch() AND s.state='running' AND a.question=0 AND a.allow IS NULL",
         params![chat,nonce],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|INTERNAL)?;
     let Some((task, key, thread)) = request else {
-        return Ok(stale);
+        return Ok((stale, false));
     };
     if control::check(&tx, &thread, None).is_err() {
-        return Ok("会话控制权不可用");
+        return Ok(("会话控制权不可用", false));
     }
     let allow = action == "ap";
     if !resolve_approval(
@@ -379,19 +387,23 @@ fn review_callback(hub: &Hub, chat: i64, data: &str) -> Result<&'static str, Sta
             answer: None,
         },
     )? {
-        return Ok(stale);
+        return Ok((stale, false));
     }
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
-    Ok(if allow {
-        "已允许一次"
-    } else {
-        "已拒绝"
-    })
+    Ok((
+        if allow {
+            "已允许一次"
+        } else {
+            "已拒绝"
+        },
+        true,
+    ))
 }
 
 #[derive(Clone)]
 pub(super) struct Sender {
+    id: u64,
     owner: Arc<Hub>,
     client: reqwest::Client,
     endpoint: reqwest::Url,
@@ -426,12 +438,26 @@ impl Sender {
             .timeout(std::time::Duration::from_secs(6))
             .build()?;
         Ok(Some(Self {
+            id: id.parse()?,
             owner,
             client,
             endpoint: reqwest::Url::parse(&format!("{base}/bot{token}/sendMessage"))?,
             identity: format!("{base}/{id}"),
             slots: Arc::new(tokio::sync::Semaphore::new(8)),
         }))
+    }
+
+    fn finish_review(self, chat: i64, message_id: i64, answer: &'static str) {
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let Ok(url) = self.endpoint.join("editMessageText") else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _=self.client.post(url).json(&json!({"chat_id":chat,"message_id":message_id,"text":answer,"reply_markup":{"inline_keyboard":[]}})).send().await;
+        });
     }
 
     pub(super) fn notify(self, hub: &Hub, request: Option<&Ask>) {
