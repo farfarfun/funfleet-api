@@ -509,10 +509,11 @@ pub(super) struct Page {
 }
 type Position = (i64, i64);
 fn pair(at: Option<i64>, seq: Option<i64>) -> Result<Option<Position>, StatusCode> {
-    if at.is_some() != seq.is_some() {
-        return Err(StatusCode::BAD_REQUEST);
+    match (at, seq) {
+        (None, None) => Ok(None),
+        (Some(at), Some(seq)) if at >= 0 && seq > 0 => Ok(Some((at, seq))),
+        _ => Err(StatusCode::BAD_REQUEST),
     }
-    Ok(at.zip(seq))
 }
 
 pub(super) async fn history(
@@ -539,13 +540,10 @@ pub(super) async fn history(
     if reset {
         after = None;
     }
-    let snapshot = head.map(|p| {
-        if after.is_some() {
-            p.min(until.unwrap_or(p))
-        } else {
-            p
-        }
-    });
+    let snapshot = match (after, until) {
+        (Some(_), Some(end)) => Some(head.map_or(end, |p| p.min(end))),
+        _ => head,
+    };
     let direction = if after.is_some() {
         "after"
     } else if before.is_some() {
@@ -554,7 +552,7 @@ pub(super) async fn history(
         "latest"
     };
     let from = after.or(before).unwrap_or((i64::MAX, i64::MAX));
-    let (positions, more) = positions(
+    let (positions, older) = positions(
         &db,
         &thread,
         from,
@@ -562,16 +560,31 @@ pub(super) async fn history(
         after.is_some(),
         limit,
     )?;
-    let oldest = positions.first().copied();
-    let newest = positions.last().copied().or(after);
+    let (oldest, newest, more) = if let Some(start) = after {
+        let end = snapshot.unwrap_or(start);
+        let last = positions.last().copied();
+        (
+            None,
+            Some(last.unwrap_or(start.max(end))),
+            last.is_some_and(|p| p < end),
+        )
+    } else {
+        (positions.first().copied(), None, older)
+    };
     let rows = envelopes(&db, &thread, &positions, direction == "latest")?;
-    let mut page = json!({"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,
+    let total: i64 = db
+        .query_row(
+            "SELECT count(*) FROM timeline WHERE thread=?1",
+            [&thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
+    let mut page = json!({"direction":direction,"epoch":epoch,"reset":reset,"limit":limit,"hasMore":more,"totalCount":total,
         "nextBeforeSeq":oldest.map(|p|p.1),"nextBeforeAt":oldest.map(|p|p.0),
         "nextAfterSeq":newest.map(|p|p.1),"nextAfterAt":newest.map(|p|p.0),
         "snapshotHeadSeq":snapshot.map(|p|p.1),"snapshotHeadAt":snapshot.map(|p|p.0)});
-    let has_revision = revision == 0 || rows.iter().any(|m| m["contentRevision"] == revision);
-    if (direction == "latest" && has_revision)
-        || (direction == "after" && !more && snapshot == head && newest == head)
+    if direction == "latest"
+        || (direction == "after" && !more && (head.is_none() || snapshot == head))
     {
         page["readThroughRevision"] = json!(revision);
     }
