@@ -178,10 +178,10 @@ pub(super) fn revoke_grants(db: &Connection, user: &str) -> Res<()> {
     .map_err(sql)?;
     db.execute("UPDATE invitations SET revoked=1 WHERE issuer=?1", [user])
         .map_err(sql)?;
-    // Room owners are the sole issuers. Keep used invites and published files
-    // so that suspending an account cannot alter existing members' history.
+    // Revoke both invitations issued by this user and invitations addressed
+    // to them. Preserve prior acceptances and all published attachments.
     db.execute(
-        "DELETE FROM im_invites WHERE used_by IS NULL AND room IN(SELECT id FROM im_rooms WHERE owner=?1)",
+        "DELETE FROM im_invites WHERE used_by IS NULL AND (issuer=?1 OR recipient=?1)",
         [user],
     )
     .map_err(sql)?;
@@ -375,6 +375,12 @@ fn require_handover(db: &Connection, project: &str, user: &str) -> Res<()> {
 
 fn remove_member(db: &Connection, project: &str, user: &str) -> Res<()> {
     require_handover(db, project, user)?;
+    db.execute(
+        "DELETE FROM im_invites WHERE used_by IS NULL AND recipient=?1 AND project_member=1
+         AND room IN(SELECT id FROM im_rooms WHERE project=?2)",
+        params![user, project],
+    )
+    .map_err(sql)?;
     im::revoke_project(db, project, user)?;
     if db
         .execute(
