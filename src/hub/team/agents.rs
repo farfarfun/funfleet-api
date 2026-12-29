@@ -4,6 +4,7 @@ use super::*;
 use std::collections::HashSet;
 use std::time::Duration;
 
+mod assignments;
 mod catalog;
 mod context;
 mod discussion;
@@ -42,6 +43,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
 
 pub(super) fn routes() -> Router<Arc<Team>> {
     Router::new()
+        .merge(assignments::routes())
         .merge(catalog::routes())
         .merge(context::routes())
         .merge(memory::routes())
@@ -188,6 +190,9 @@ pub(super) fn assignable(db: &Connection, a: &Actor, agent: &str, room: &str) ->
     let acc = im::access(db, a, room)?;
     if (entry["scope"] == "project" && entry["project_id"].as_str() != acc.project.as_deref())
         || (entry["scope"] == "personal" && !(acc.direct && acc.owner))
+        || assignments::load(db, acc.project.as_deref(), agent)?
+            .actions
+            .is_empty()
     {
         return Err(DENIED);
     }
@@ -217,13 +222,23 @@ pub(super) fn execution(
     agent: &str,
     instruction: &str,
     selected: &[String],
+    action: &str,
 ) -> Res<(Value, Vec<Value>)> {
     if !im::access(db, a, r)?.internal {
         return Err(DENIED);
     }
     let mut result = snapshot(db, a, r, agent)?;
     let entry = published(db, a, agent, "agent", None)?;
-    let prepared = context::prepare(db, a, r, &entry, instruction, selected, false)?;
+    let prepared = context::prepare(
+        db,
+        a,
+        r,
+        &entry,
+        instruction,
+        selected,
+        context::Purpose::Execution(action),
+    )?;
+    result["assignment_version"] = json!(prepared.assignment_version);
     result["persona"] = entry["persona"].clone();
     result["rules"] = entry["rules"].clone();
     result["skills"] = Value::Array(prepared.documents);

@@ -372,20 +372,24 @@ fn validate(
     }
     let mut seen = HashSet::new();
     for pin in pins {
-        if pin.as_object().is_none_or(|m| m.len() != 3)
-            || !matches!(pin["policy"].as_str(), Some("always" | "demand" | "manual"))
-        {
-            return Err(BAD);
-        }
-        let key = pin["id"].as_str().ok_or(BAD)?;
-        let version = pin["version"].as_i64().ok_or(BAD)?;
-        if !seen.insert(key) {
+        if !seen.insert(pin["id"].as_str().ok_or(BAD)?) {
             return Err(STALE);
         }
-        let skill = published(db, a, key, "skill", Some(version))?;
+        let skill = pinned_skill(db, a, pin)?;
         binding(scope, project, &skill)?;
     }
     Ok(())
+}
+
+pub(super) fn pinned_skill(db: &Connection, a: &Actor, pin: &Value) -> Res<Value> {
+    if pin.as_object().is_none_or(|m| m.len() != 3)
+        || !matches!(pin["policy"].as_str(), Some("always" | "demand" | "manual"))
+    {
+        return Err(BAD);
+    }
+    let key = pin["id"].as_str().ok_or(BAD)?;
+    let version = pin["version"].as_i64().ok_or(BAD)?;
+    published(db, a, key, "skill", Some(version))
 }
 
 fn store(
@@ -414,8 +418,11 @@ fn cancel(db: &Connection, key: &str) -> Res<()> {
     let mut stmt = db
         .prepare(
             "SELECT DISTINCT m.room,g.id FROM im_members m JOIN team_agents g ON g.id=m.member
+        JOIN im_rooms c ON c.id=m.room
         WHERE m.kind='agent' AND m.active AND (g.id=?1 OR g.body->>'role_id'=?1 OR
-        EXISTS(SELECT 1 FROM json_each(g.body,'$.skills') WHERE value->>'id'=?1))",
+        EXISTS(SELECT 1 FROM json_each(g.body,'$.skills') WHERE value->>'id'=?1) OR
+        EXISTS(SELECT 1 FROM team_project_agents p,json_each(p.skills) s
+            WHERE p.project=c.project AND p.agent=g.id AND s.value->>'id'=?1))",
         )
         .map_err(sql)?;
     let rooms = stmt
@@ -426,7 +433,7 @@ fn cancel(db: &Connection, key: &str) -> Res<()> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
     for (room, agent) in rooms {
-        interrupt(db, &room, "CONFIGURATION_CHANGED")?;
+        assignments::interrupt_agent(db, &room, &agent)?;
         tasks::invalidate_agent(db, &room, &agent)?;
     }
     Ok(())
@@ -550,6 +557,10 @@ async fn update(
             db.execute(
                 "UPDATE team_memories SET status='scope_closed',version=version+1,updated=unixepoch()
                  WHERE agent=?1 AND status IN ('active','pending','rejected')",
+                [&key],
+            ).map_err(sql)?;
+            db.execute(
+                "UPDATE team_project_agents SET actions='[]',skills='[]',version=version+1 WHERE agent=?1",
                 [&key],
             ).map_err(sql)?;
             audit(db, &a, "asset.scope", &key)?;
@@ -707,6 +718,30 @@ fn references(db: &Connection, a: &Actor, key: &str) -> Res<Vec<Value>> {
             Err(HIDDEN) => continue,
             Err(e) => return Err(e),
         }
+    }
+    // A local pin belongs to the project, not to the Agent's public version.
+    // In particular, never enumerate unrelated users of the built-in Agent.
+    let mut local = db
+        .prepare(
+            "SELECT g.id,g.name,g.published,p.project,p.version,s.value->>'version'
+         FROM team_project_agents p JOIN team_agents g ON g.id=p.agent
+         JOIN projects c ON c.id=p.project JOIN project_members m ON m.project=c.id
+         JOIN json_each(p.skills) s
+         WHERE c.space=?1 AND m.user=?2 AND m.role IN ('owner','admin','developer')
+         AND (g.builtin OR g.space=c.space) AND NOT g.archived AND s.value->>'id'=?3",
+        )
+        .map_err(sql)?;
+    let rows = local
+        .query_map(params![a.space, a.user, key], |row| {
+            Ok(json!({
+                "kind":"agent","id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,
+                "version":row.get::<_,i64>(2)?,"project_id":row.get::<_,String>(3)?,
+                "assignment_version":row.get::<_,i64>(4)?,"skill_version":row.get::<_,i64>(5)?
+            }))
+        })
+        .map_err(sql)?;
+    for row in rows {
+        list.push(row.map_err(sql)?);
     }
     Ok(list)
 }

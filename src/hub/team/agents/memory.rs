@@ -101,7 +101,14 @@ fn authorize(db: &Connection, a: &Actor, fact: &Fact) -> Res<bool> {
     let mut reviewer = match fact.scope.as_str() {
         "self" => owner(&entry, a),
         "user" if fact.target == a.user => true,
-        "project" => project_access(db, a, &fact.target)?,
+        "project" => {
+            if entry["scope"] != "space"
+                && !(entry["scope"] == "project" && entry["project_id"] == fact.target)
+            {
+                return Err(HIDDEN);
+            }
+            project_access(db, a, &fact.target)?
+        }
         "group" | "session" => {
             let acc = im::access(db, a, &fact.target)?;
             if fact.scope == "session" && fact.author != a.user {
@@ -338,7 +345,9 @@ async fn update(
         if f.version != change.version {
             return Err(STALE);
         }
-        if !reviewer && f.author != a.user {
+        // A previous author may still maintain a pending suggestion, but
+        // editing or deleting a shared fact requires today's review rights.
+        if !reviewer && (f.author != a.user || f.status == "active") {
             return Err(DENIED);
         }
         let (status, text) = match change.action.as_str() {

@@ -82,17 +82,15 @@ pub(super) struct Prepared {
     pub(super) memories: Vec<Value>,
     pub(super) lower: i64,
     pub(super) internal: bool,
+    pub(super) assignment_version: i64,
 }
 
-pub(super) fn load(
-    db: &Connection,
-    a: &Actor,
-    r: &str,
-    entry: &Value,
-    text: &str,
-    requested: &[String],
-) -> Res<Prepared> {
-    prepare(db, a, r, entry, text, requested, true)
+#[derive(Clone, Copy)]
+pub(super) enum Purpose<'a> {
+    Preview,
+    Discussion(&'a str),
+    Execution(&'a str),
+    HostCandidate,
 }
 
 pub(super) fn prepare(
@@ -102,10 +100,23 @@ pub(super) fn prepare(
     entry: &Value,
     text: &str,
     requested: &[String],
-    include_facts: bool,
+    purpose: Purpose<'_>,
 ) -> Res<Prepared> {
     let audience = Audience::load(db, a, r)?;
     if !audience.accepts(entry) {
+        return Err(DENIED);
+    }
+    let agent = entry["id"].as_str().ok_or(INTERNAL)?;
+    let policy = assignments::load(db, audience.project.as_deref(), agent)?;
+    let allowed = match purpose {
+        Purpose::Preview => !policy.actions.is_empty(),
+        Purpose::Discussion(mode) => {
+            matches!(mode, "mention" | "host" | "active") && policy.permits(mode)
+        }
+        Purpose::Execution(action) => matches!(action, "read" | "write") && policy.permits(action),
+        Purpose::HostCandidate => policy.permits("host"),
+    };
+    if !allowed {
         return Err(DENIED);
     }
     if let Some(role) = entry["role_id"].as_str() {
@@ -121,11 +132,20 @@ pub(super) fn prepare(
     }
     let mut skills = Vec::new();
     let mut documents = Vec::new();
-    for pin in entry["skills"].as_array().ok_or(SKILL)? {
+    let global = entry["skills"].as_array().ok_or(SKILL)?;
+    // Filter before resolving IDs, matching text or producing metadata. An
+    // off-limits pin cannot be requested manually or break a customer chat.
+    let local = if audience.internal {
+        policy.skills.as_slice()
+    } else {
+        &[]
+    };
+    assignments::check_combined(global, local)?;
+    for (index, pin) in global.iter().chain(local).enumerate() {
         let id = pin["id"].as_str().ok_or(SKILL)?;
         let version = pin["version"].as_i64().ok_or(SKILL)?;
-        let skill = published(db, a, id, "skill", Some(version)).map_err(|_| SKILL)?;
-        if !audience.accepts(&skill) {
+        let skill = catalog::pinned_skill(db, a, pin).map_err(|_| SKILL)?;
+        if !audience.accepts(&skill) || (index >= global.len() && skill["scope"] != "project") {
             return Err(SKILL);
         }
         let manual = selected.remove(id);
@@ -139,10 +159,13 @@ pub(super) fn prepare(
             Some("manual") => manual,
             _ => return Err(SKILL),
         };
-        skills.push(
-            json!({"id":id,"name":skill["name"],"version":version,"policy":pin["policy"],
-            "source":skill["source"],"digest":skill["digest"],"loaded":loaded}),
-        );
+        let mut metadata = json!({"id":id,"name":skill["name"],"version":version,"policy":pin["policy"],
+            "source":skill["source"],"digest":skill["digest"],"loaded":loaded});
+        if index >= global.len() {
+            metadata["project_id"] = skill["project_id"].clone();
+            metadata["assignment_version"] = json!(policy.version);
+        }
+        skills.push(metadata);
         if loaded {
             documents.push(json!({"id":id,"version":version,"text":skill["content"]}));
         }
@@ -150,8 +173,12 @@ pub(super) fn prepare(
     if !selected.is_empty() {
         return Err(SKILL);
     }
-    let agent = entry["id"].as_str().ok_or(INTERNAL)?;
-    let memories = if include_facts {
+    let memories = if matches!(purpose, Purpose::Discussion(_))
+        || (matches!(purpose, Purpose::Preview)
+            && ["mention", "host", "active"]
+                .iter()
+                .any(|m| policy.permits(m)))
+    {
         memory::select(
             db,
             a,
@@ -171,6 +198,7 @@ pub(super) fn prepare(
         memories,
         lower: audience.lower,
         internal: audience.internal,
+        assignment_version: policy.version,
     })
 }
 
@@ -179,6 +207,7 @@ pub(super) fn prepare(
 struct Preview {
     text: String,
     skills: Vec<String>,
+    action: Option<String>,
 }
 fn show(team: &Team, a: &Actor, r: &str, agent: &str, input: &Preview) -> Reply {
     if input.text.len() > 16_384 || input.skills.len() > 16 {
@@ -187,7 +216,16 @@ fn show(team: &Team, a: &Actor, r: &str, agent: &str, input: &Preview) -> Reply 
     team.read(a, |db| {
         snapshot(db, a, r, agent)?;
         let entry = published(db, a, agent, "agent", None)?;
-        let prep = load(db, a, r, &entry, &input.text, &input.skills)?;
+        let purpose = match input.action.as_deref() {
+            Some(action @ ("read" | "write")) if im::access(db, a, r)?.internal => {
+                Purpose::Execution(action)
+            }
+            Some("read" | "write") => return Err(DENIED),
+            Some(mode @ ("mention" | "host" | "active")) => Purpose::Discussion(mode),
+            Some(_) => return Err(BAD),
+            None => Purpose::Preview,
+        };
+        let prep = prepare(db, a, r, &entry, &input.text, &input.skills, purpose)?;
         let memory_ids = prep.memories.iter().map(|m| &m["id"]).collect::<Vec<_>>();
         Ok(Json(
             json!({"agent_id":agent,"version":entry["version"],"skills":prep.skills,

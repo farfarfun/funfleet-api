@@ -19,6 +19,15 @@ INSERT OR IGNORE INTO team_assets(id,space,owner,kind,scope,published,builtin)
 INSERT OR IGNORE INTO team_asset_versions(asset,version,body,reviewed_by)
     VALUES('codex',1,'{"name":"Codex","persona":"Discuss the current topic concisely. Answer in the user language.","rules":"No tools, no execution.","engine":"codex","model":"","skills":[],"proactive":false}','system');
 
+-- A project can narrow an Agent's existing capabilities and pin private
+-- skills without changing the shared persona or another project's grants.
+CREATE TABLE IF NOT EXISTS team_project_agents(
+    project TEXT NOT NULL REFERENCES projects(id), agent TEXT NOT NULL REFERENCES team_assets(id),
+    version INTEGER NOT NULL CHECK(version>0), actions TEXT NOT NULL CHECK(json_valid(actions)),
+    skills TEXT NOT NULL CHECK(json_valid(skills)), PRIMARY KEY(project,agent)
+);
+CREATE INDEX IF NOT EXISTS team_project_agent_id ON team_project_agents(agent,project);
+
 CREATE TABLE IF NOT EXISTS team_memories(
     id TEXT PRIMARY KEY, space TEXT NOT NULL, agent TEXT NOT NULL REFERENCES team_assets(id),
     author TEXT NOT NULL, scope TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,

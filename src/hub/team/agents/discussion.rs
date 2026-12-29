@@ -19,6 +19,7 @@ struct Step {
     agent: String,
     version: i64,
     role: String,
+    mode: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -35,12 +36,17 @@ struct Request {
     skills: Vec<String>,
 }
 
-fn step(db: &Connection, a: &Actor, r: &str, agent: &str, role: &str) -> Res<Step> {
+fn step(db: &Connection, a: &Actor, r: &str, agent: &str, role: &str, mode: &str) -> Res<Step> {
     let current = snapshot(db, a, r, agent)?;
+    let room = im::access(db, a, r)?;
+    if !assignments::load(db, room.project.as_deref(), agent)?.permits(mode) {
+        return Err(DENIED);
+    }
     Ok(Step {
         agent: agent.into(),
         version: current["version"].as_i64().ok_or(INTERNAL)?,
         role: role.into(),
+        mode: mode.into(),
     })
 }
 
@@ -75,7 +81,15 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
         {
             continue;
         }
-        let Ok(prepared) = context::load(db, a, r, &entry, text, &[]) else {
+        let Ok(prepared) = context::prepare(
+            db,
+            a,
+            r,
+            &entry,
+            text,
+            &[],
+            context::Purpose::Discussion("active"),
+        ) else {
             continue;
         };
         let terms = [&entry["name"], &entry["persona"], &entry["rules"]];
@@ -101,7 +115,7 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
     choices
         .iter()
         .take(3)
-        .map(|(_, agent)| step(db, a, r, agent, "speak"))
+        .map(|(_, agent)| step(db, a, r, agent, "speak", "active"))
         .collect()
 }
 
@@ -168,7 +182,7 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
             }
             targets
                 .iter()
-                .map(|agent| step(db, a, r, agent, "speak"))
+                .map(|agent| step(db, a, r, agent, "speak", "mention"))
                 .collect::<Res<Vec<_>>>()?
         }
         "host" => {
@@ -176,7 +190,7 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
             if p.host_id.as_deref().is_some_and(|id| id != host) {
                 return Err(DENIED);
             }
-            vec![step(db, a, r, host, "invite")?]
+            vec![step(db, a, r, host, "invite", "host")?]
         }
         "active" => choose(db, a, r, topic, trigger["text"].as_str().ok_or(INTERNAL)?)?,
         _ => return Err(BAD),
