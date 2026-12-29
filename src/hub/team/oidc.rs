@@ -131,6 +131,7 @@ async fn start(
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
         ("prompt", "login"),
+        ("max_age", "900"),
     ]);
     Ok(set_cookie(
         &team,
@@ -252,7 +253,13 @@ impl Team {
         ))
     }
     pub(super) async fn check_upstream(&self, a: &Actor, path: &str) -> Res<()> {
-        let sensitive = path.starts_with("/api/v2/projects")
+        let audit_read = path.starts_with("/api/v2/audit");
+        let sensitive = audit_read
+            || path == "/api/v2/discussions"
+            || path
+                .strip_prefix("/api/v2/conversations/")
+                .is_some_and(|p| !p.contains('/'))
+            || path.starts_with("/api/v2/projects")
             || path.starts_with("/api/v2/members")
             || path.starts_with("/api/v2/invitations")
             || path.starts_with("/api/v2/channels")
@@ -292,6 +299,8 @@ impl Team {
             return Ok(());
         }
         match self.user_info(&access, &subject).await {
+            // A read of the audit dashboard must not trigger a new SSE refresh.
+            Ok(Some(_)) if audit_read => Ok(()),
             Ok(Some(_)) => self.tx(a, |db| {
                 db.execute(
                     "UPDATE upstream_tokens SET checked=unixepoch() WHERE session=?1",
@@ -351,10 +360,11 @@ impl Team {
             .map_err(|_| INVALID)?;
         let subject = claims.subject().as_str().to_owned();
         let issued = claims.issue_time().timestamp();
-        let auth_time = claims.auth_time().map(|v| v.timestamp()).unwrap_or(issued);
+        // Issuance time is not proof of a fresh credential challenge.
+        let auth_time = claims.auth_time().ok_or(INVALID)?.timestamp();
         if !valid_name(&subject, 512)
             || !(now() - 300..=now() + 30).contains(&issued)
-            || auth_time > now() + 30
+            || !(now() - LIFE..=issued).contains(&auth_time)
             || claims
                 .authorized_party()
                 .is_some_and(|c| c.as_str() != cfg.client)
