@@ -139,15 +139,14 @@ async fn invite(
         if manage(db, &a, &r, p.version)?.direct {
             return Err(DENIED);
         }
-        issue(
-            db,
-            &a,
-            &r,
-            p.version,
-            p.user.as_deref(),
-            p.ttl.unwrap_or(3600),
-        )
-        .map(Json)
+        // The Mini App can issue a short share card. Directory lookups and
+        // invitations addressed to specific accounts belong to the browser.
+        let browser = channels::browser_session(db, &a)?;
+        let ttl = p.ttl.unwrap_or(if browser { 3600 } else { 600 });
+        if !browser && (p.user.is_some() || ttl > 600) {
+            return Err(DENIED);
+        }
+        issue(db, &a, &r, p.version, p.user.as_deref(), ttl).map(Json)
     })
 }
 

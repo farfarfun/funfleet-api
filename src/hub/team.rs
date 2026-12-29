@@ -106,6 +106,11 @@ impl FromRequestParts<Arc<Team>> for Actor {
     ) -> Res<Self> {
         let h = &parts.headers;
         let browser = !h.contains_key("authorization");
+        let route = parts
+            .extensions
+            .get::<axum::extract::MatchedPath>()
+            .ok_or(FORBIDDEN)?
+            .as_str();
         let token = if browser {
             if !matches!(
                 parts.method,
@@ -143,33 +148,20 @@ impl FromRequestParts<Arc<Team>> for Actor {
                 db.query_row("SELECT space FROM space_members WHERE user=?1 ORDER BY space='default' DESC,space LIMIT 1",
                     [&user],|r|r.get(0)).optional().map_err(sql)?.ok_or(INVALID)?
             };
-            if parts.uri.path() == "/api/v2/auth/logout" {
+            if route == "/api/v2/auth/logout" {
                 verified_session(&db, &selected, &user, &key)?.0
             } else {
                 active_device(&db, &selected, &user, &key)?
             }
         };
-        if !browser {
-            let path = parts.uri.path();
-            if !path.starts_with("/api/v2/conversations/")
-                && !path.starts_with("/api/v2/channels/")
-                && !matches!(
-                    path,
-                    "/api/v2/me"
-                        | "/api/v2/auth/logout"
-                        | "/api/v2/conversations"
-                        | "/api/v2/channels"
-                        | "/api/v2/events"
-                )
-            {
-                return Err(FORBIDDEN);
-            }
+        if !browser && !channels::device_route(&parts.method, route) {
+            return Err(FORBIDDEN);
         }
         if browser
-            && parts.method != axum::http::Method::GET
-            && parts.uri.path() != "/api/v2/auth/logout"
+            && (parts.method != axum::http::Method::GET || route.starts_with("/api/v2/audit"))
+            && route != "/api/v2/auth/logout"
         {
-            team.check_upstream(&actor, parts.uri.path()).await?;
+            team.check_upstream(&actor, route).await?;
         }
         Ok(actor)
     }

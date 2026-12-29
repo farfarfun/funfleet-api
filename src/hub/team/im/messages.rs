@@ -63,13 +63,17 @@ fn read(
                 OR (g.scope='personal' AND c.kind='direct' AND g.owner=?6)
                 OR (g.scope='project' AND ?4 AND g.project=c.project)
         ) END,m.version,m.withdrawn,m.created,m.task,
-        (SELECT json_group_array(json_object('id',f.id,'mime',f.mime,'name',f.name,'size',length(f.data)))
+        (SELECT json_group_array(CASE WHEN EXISTS(
+                SELECT 1 FROM login_sessions WHERE session=?7 AND space IS NOT NULL
+            ) THEN json_object('private',json('true'))
+            ELSE json_object('id',f.id,'mime',f.mime,'name',f.name,'size',length(f.data)) END)
             FROM im_attachments f WHERE f.message=m.id),
         (SELECT t.state FROM team_tasks t WHERE t.id=m.task),i.discussion,i.generation
         FROM im_messages m JOIN im_rooms c ON c.id=m.room
         LEFT JOIN im_discussion_inputs i ON i.message=m.id
         WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (?4 OR m.id NOT IN im_restricted)",
-        params![r,mid,start,internal,viewer.is_some_and(|a|a.role!="guest"),viewer.map(|a|&a.user)],|row|Ok(json!({
+        params![r,mid,start,internal,viewer.is_some_and(|a|a.role!="guest"),viewer.map(|a|&a.user),
+            viewer.map(|a|&a.session)],|row|Ok(json!({
             "id":mid,"seq":row.get::<_,i64>(0)?,"kind":row.get::<_,String>(1)?,
             "author_id":row.get::<_,String>(2)?,"author_kind":row.get::<_,String>(3)?,
             "author_name":row.get::<_,String>(4)?,"text":row.get::<_,String>(5)?,
@@ -431,7 +435,20 @@ async fn send(
     Path(r): Path<String>,
     Json(m): Json<Message>,
 ) -> Reply {
-    team.tx(&a, |db| post_human(db, &a, &r, "web", m).map(Json))
+    team.tx(&a, |db| {
+        // The message endpoint is shared with Web. Restrict the fields too,
+        // including references to files the same user uploaded on Web.
+        if (!m.attachments.is_empty()
+            || !m.skills.is_empty()
+            || m.limits.is_some()
+            || m.discussion_id.is_some()
+            || m.discussion_generation.is_some())
+            && !channels::browser_session(db, &a)?
+        {
+            return Err(DENIED);
+        }
+        post_human(db, &a, &r, "web", m).map(Json)
+    })
 }
 async fn one(
     State(team): State<Arc<Team>>,
@@ -463,7 +480,7 @@ fn modify(
         return Err(DENIED);
     }
     let own = original["author_kind"] == "user" && original["author_id"] == a.user;
-    if !own && !(acc.owner && text.is_none()) {
+    if !own && !(acc.owner && text.is_none() && channels::browser_session(db, a)?) {
         return Err(DENIED);
     }
     if original["version"] != version || original["withdrawn"] == true {

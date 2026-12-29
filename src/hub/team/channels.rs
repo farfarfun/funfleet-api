@@ -23,6 +23,48 @@ const LIMITED: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 pub(super) use delivery::{enqueue, leave, start};
 pub(super) use pairing::suspend_user;
 
+// Delegation to a Mini App is for chat. Match the router's selected handler,
+// not user-controlled path fragments. New routes are browser-only by default.
+pub(super) fn device_route(method: &axum::http::Method, route: &str) -> bool {
+    use axum::http::Method;
+    match *method {
+        Method::GET | Method::HEAD => matches!(
+            route,
+            "/api/v2/me"
+                | "/api/v2/events"
+                | "/api/v2/channels"
+                | "/api/v2/channels/pending"
+                | "/api/v2/conversations"
+                | "/api/v2/conversations/{room}"
+                | "/api/v2/conversations/{room}/messages"
+                | "/api/v2/conversations/{room}/messages/{message}"
+                | "/api/v2/conversations/{room}/events"
+        ),
+        Method::POST => matches!(
+            route,
+            "/api/v2/auth/logout"
+                | "/api/v2/channels/preview"
+                | "/api/v2/channels/confirm"
+                | "/api/v2/channels/consent"
+                | "/api/v2/channels/pending/preview"
+                | "/api/v2/channels/pending/confirm"
+                | "/api/v2/conversations/invites/preview"
+                | "/api/v2/conversations/invites/accept"
+                | "/api/v2/conversations/invites/respond"
+                | "/api/v2/conversations/{room}/invites"
+                | "/api/v2/conversations/{room}/messages"
+        ),
+        Method::PUT => route == "/api/v2/conversations/{room}/receipt",
+        // The shared handlers enforce self-only withdrawal and departure.
+        Method::DELETE => matches!(
+            route,
+            "/api/v2/conversations/{room}/messages/{message}"
+                | "/api/v2/conversations/{room}/members/{kind}/{member}"
+        ),
+        _ => false,
+    }
+}
+
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("channels/schema.sql"))?;
     // The first development schema had no template identity. Never reuse a
@@ -96,7 +138,7 @@ struct Link {
 
 // A channel Bearer is delegated to one external identity. It can collaborate in
 // the same rooms, but cannot inspect or enroll another platform on the user's behalf.
-fn browser_session(db: &Connection, a: &Actor) -> Res<bool> {
+pub(super) fn browser_session(db: &Connection, a: &Actor) -> Res<bool> {
     db.query_row(
         "SELECT space IS NULL FROM login_sessions WHERE session=?1 AND user=?2",
         params![a.session, a.user],

@@ -491,6 +491,9 @@ async fn remove(
             return Err(STALE);
         }
         let me = kind == "user" && member == a.user;
+        if (!me || acc.direct) && !channels::browser_session(db, &a)? {
+            return Err(DENIED);
+        }
         if acc.direct {
             if !me {
                 return Err(DENIED);
