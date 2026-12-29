@@ -442,7 +442,7 @@ fn valid(db: &Connection, job: &Job) -> Res<Actor> {
         &entry,
         trigger["text"].as_str().ok_or(INTERNAL)?,
         &job.manual,
-        context::Purpose::Discussion(&step.mode),
+        context::Purpose::Recheck(&step.mode, &job.memories),
     )?;
     if job.internal != context.internal
         || job.memories.iter().any(|old| {

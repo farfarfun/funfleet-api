@@ -455,16 +455,18 @@ async fn update(
     })
 }
 
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn visible(db: &Connection, a: &Actor, filter: &Filter) -> Res<Vec<Value>> {
     if a.role == "guest" {
         return Ok(vec![]);
     }
-    let q = filter
-        .q
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
+    let q = normalize(filter.q.as_deref().unwrap_or_default());
     if q.len() > 200 {
         return Err(BAD);
     }
@@ -486,7 +488,7 @@ fn visible(db: &Connection, a: &Actor, filter: &Filter) -> Res<Vec<Value>> {
         if q.is_empty()
             || fact["text"]
                 .as_str()
-                .is_some_and(|s| s.to_lowercase().contains(&q))
+                .is_some_and(|s| normalize(s).contains(&q))
         {
             list.push(fact)
         }
@@ -515,15 +517,20 @@ pub(super) fn select(
     lower: i64,
     private: bool,
     internal: bool,
+    frozen: Option<&[Value]>,
 ) -> Res<Vec<Value>> {
-    if a.role == "guest" {
+    if a.role == "guest" || frozen.is_some_and(|ids| ids.is_empty()) {
         return Ok(vec![]);
     }
+    // After dispatch, revalidate only the references actually uploaded. A new
+    // note cannot evict an authorized source from an already frozen turn.
+    let pinned = frozen.map(|ids| json!(ids).to_string());
     let acc = im::access(db, a, r)?;
     let mut stmt=db.prepare("SELECT id FROM team_memories WHERE space=?1 AND agent=?2 AND status='active'
         AND kind!='skill' AND (expires IS NULL OR expires>unixepoch()) AND (room IS NULL OR (room=?3 AND seq>=?4))
         AND ((scope='user' AND target=?5 AND ?6) OR (scope='group' AND target=?3) OR
             (scope='session' AND target=?3 AND ?6) OR (scope='project' AND target=?7 AND ?8) OR scope='self')
+        AND (?9 IS NULL OR id IN(SELECT value->>'id' FROM json_each(?9)))
         ORDER BY updated DESC,rowid DESC").map_err(sql)?;
     let ids = stmt
         .query_map(
@@ -535,12 +542,14 @@ pub(super) fn select(
                 a.user,
                 private,
                 acc.project,
-                internal
+                internal,
+                pinned
             ],
             |row| row.get::<_, String>(0),
         )
         .map_err(sql)?;
-    let mut values = Vec::new();
+    let mut values: Vec<(u8, Value)> = Vec::new();
+    let query = normalize(text);
     for key in ids {
         let key = key.map_err(sql)?;
         let fact = match item(db, a, &key) {
@@ -554,15 +563,59 @@ pub(super) fn select(
         {
             continue;
         }
-        let score = context::relevant(fact["text"].as_str().ok_or(INTERNAL)?, text);
-        values.push((
-            !score,
-            json!({"id":key,"version":fact["version"],"text":fact["text"]}),
-        ));
-        if values.len() >= 64 {
+        let content = fact["text"].as_str().ok_or(INTERNAL)?;
+        let rank = if frozen.is_some() || query.is_empty() || normalize(content).contains(&query) {
+            0
+        } else if context::relevant(content, &query) {
+            1
+        } else {
+            2
+        };
+        // Rows are already in newest-first order. Keep only the best eight
+        // authorized matches, including exact hits older than recent notes.
+        let pos = values.partition_point(|(existing, _)| *existing <= rank);
+        if pos < 8 {
+            values.insert(
+                pos,
+                (
+                    rank,
+                    json!({"id":key,"version":fact["version"],"text":content}),
+                ),
+            );
+            values.truncate(8);
+        }
+        if values.len() == 8 && values[7].0 == 0 {
             break;
         }
     }
-    values.sort_by_key(|(rank, _)| *rank);
-    Ok(values.into_iter().take(8).map(|(_, value)| value).collect())
+    Ok(values.into_iter().map(|(_, value)| value).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_fts5_trigram_misses_short_chinese_terms() {
+        // This probe contains synthetic data only. We do not build a shared
+        // persistent index of memory text before applying its access checks.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE sample USING fts5(body,tokenize='trigram');
+             INSERT INTO sample(body) VALUES('请核对积分兑换与退款规则');",
+        )
+        .unwrap();
+        for term in ["积", "积分", "积分兑", "积分兑换"] {
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sample WHERE sample MATCH ?1",
+                    [format!("\"{term}\"")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count == 1, term.chars().count() >= 3);
+            assert!(normalize("请核对积分兑换与退款规则").contains(term));
+        }
+        assert_eq!(normalize(" API   Review\n审核 "), "api review 审核");
+    }
 }

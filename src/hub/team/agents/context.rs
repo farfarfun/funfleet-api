@@ -92,6 +92,7 @@ pub(super) struct Prepared {
 pub(super) enum Purpose<'a> {
     Preview,
     Discussion(&'a str),
+    Recheck(&'a str, &'a [Value]),
     Execution(&'a str),
     HostCandidate,
 }
@@ -113,7 +114,7 @@ pub(super) fn prepare(
     let policy = assignments::load(db, audience.project.as_deref(), agent)?;
     let allowed = match purpose {
         Purpose::Preview => !policy.actions.is_empty(),
-        Purpose::Discussion(mode) => {
+        Purpose::Discussion(mode) | Purpose::Recheck(mode, _) => {
             matches!(mode, "mention" | "host" | "active") && policy.permits(mode)
         }
         Purpose::Execution(action) => matches!(action, "read" | "write") && policy.permits(action),
@@ -179,7 +180,7 @@ pub(super) fn prepare(
     // A member's authority to read a note is not permission to repeat it to
     // a guest, a project viewer, or an external notification recipient.
     let memories = if audience.shared_context
-        && (matches!(purpose, Purpose::Discussion(_))
+        && (matches!(purpose, Purpose::Discussion(_) | Purpose::Recheck(_, _))
             || (matches!(purpose, Purpose::Preview)
                 && ["mention", "host", "active"]
                     .iter()
@@ -194,6 +195,10 @@ pub(super) fn prepare(
             audience.lower,
             audience.private,
             audience.internal,
+            match purpose {
+                Purpose::Recheck(_, ids) => Some(ids),
+                _ => None,
+            },
         )?
     } else {
         Vec::new()
