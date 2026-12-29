@@ -11,6 +11,7 @@ pub(super) fn routes() -> Router<Arc<Team>> {
             get(one).patch(edit).delete(withdraw),
         )
         .route("/api/v2/conversations/{room}/events", get(events))
+        .route("/api/v2/conversations/{room}/export", post(export))
         .route(
             "/api/v2/conversations/{room}/receipt",
             axum::routing::put(receipt),
@@ -503,6 +504,65 @@ fn limit(n: Option<i64>) -> Res<i64> {
         return Err(BAD);
     }
     Ok(size)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    id: String,
+    version: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    generation: i64,
+    messages: Vec<Selection>,
+}
+
+async fn export(
+    State(team): State<Arc<Team>>,
+    a: Actor,
+    Path(r): Path<String>,
+    Json(request): Json<Export>,
+) -> Reply {
+    team.tx(&a, |db| {
+        require_recent(db, &a)?;
+        let acc = access(db, &a, &r)?;
+        if a.role == "guest" || (acc.project.is_some() && !acc.internal) {
+            return Err(DENIED);
+        }
+        if acc.generation != request.generation {
+            return Err(STALE);
+        }
+        if !(1..=32).contains(&request.messages.len()) {
+            return Err(BAD);
+        }
+        let mut seen = HashSet::new();
+        let mut messages = Vec::with_capacity(request.messages.len());
+        for selected in &request.messages {
+            if !seen.insert(&selected.id) {
+                return Err(BAD);
+            }
+            let m = read(db, &r, &selected.id, acc.visible_from, acc.internal)?.ok_or(HIDDEN)?;
+            if m["withdrawn"] == true || m["version"] != selected.version {
+                return Err(STALE);
+            }
+            if m["kind"] == "task" || m["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err(DENIED);
+            }
+            // Only the approved text and attribution leave the room. Never follow a reply or file.
+            messages.push(json!({
+                "id":m["id"], "seq":m["seq"], "version":m["version"], "created":m["created"],
+                "author_name":m["author_name"], "author_kind":m["author_kind"], "text":m["text"]
+            }));
+        }
+        messages.sort_by_key(|m| m["seq"].as_i64());
+        audit(db, &a, "conversation.export", &r)?;
+        Ok(Json(
+            json!({"schemaVersion":1,"room":r,"exportedAt":now(),"messages":messages}),
+        ))
+    })
 }
 
 async fn history(

@@ -247,6 +247,7 @@ impl Team {
             || path.starts_with("/api/v2/memories")
             || path.starts_with("/api/v2/proposals")
             || path.starts_with("/api/v2/spaces")
+            || path.ends_with("/export")
             || path.starts_with("/api/v2/legacy");
         let data = self.read(a, |db| {
             db.query_row(
