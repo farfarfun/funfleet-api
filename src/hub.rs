@@ -26,6 +26,7 @@ mod telegram;
 mod translation;
 mod uploads;
 mod voice;
+mod web_push;
 use super::*;
 use axum::{
     Json, Router,
@@ -1720,6 +1721,7 @@ async fn request_inspection(
 
 async fn poll(
     axum::Extension(relay): axum::Extension<Option<devices::Relay>>,
+    axum::Extension(web): axum::Extension<Option<Arc<web_push::Push>>>,
     axum::Extension(bot): axum::Extension<Option<telegram::Sender>>,
     Tenant(hub): Tenant,
     axum::extract::State(registry): axum::extract::State<Registry>,
@@ -1777,7 +1779,7 @@ async fn poll(
     } else {
         None
     };
-    let Json(mut response) = dispatch(&hub, name, request, relay, bot)?;
+    let Json(mut response) = dispatch(&hub, name, request, relay, bot, web)?;
     if (contract.0 && response["agent"] == "claude") || (contract.1 && response["agent"] == "pi") {
         response["summary_contract"] = json!(true);
     }
@@ -1793,6 +1795,7 @@ fn dispatch(
     request: Poll,
     relay: Option<devices::Relay>,
     bot: Option<telegram::Sender>,
+    web: Option<Arc<web_push::Push>>,
 ) -> Reply {
     if let Some(id) = &request.supervised_instance
         && (request.parallel != Some(1) || uuid::Uuid::parse_str(id).is_err())
@@ -1994,6 +1997,9 @@ fn dispatch(
             if let Some(relay) = relay {
                 relay.notify(hub, &db, &report.id, None);
             }
+            if let Some(web) = web {
+                web.notify(hub, &db);
+            }
             if let Some(bot) = bot {
                 bot.notify(hub, None);
             }
@@ -2050,6 +2056,9 @@ fn dispatch(
             if changed == 1 {
                 if let Some(relay) = relay {
                     relay.notify(hub, &db, &progress.id, Some(&ask));
+                }
+                if let Some(web) = web {
+                    web.notify(hub, &db);
                 }
                 if let Some(bot) = bot {
                     bot.notify(hub, Some(&ask));
@@ -2350,6 +2359,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN plan INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=24; COMMIT;")?;
     }
     devices::init(&db)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS web_push(endpoint TEXT PRIMARY KEY,binding TEXT NOT NULL, revision TEXT UNIQUE NOT NULL)")?;
     graph::init(&db)?;
     receipts::init(&db)?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 25 {
@@ -2600,6 +2610,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/api/devices/register",
             post(devices::register).delete(devices::unregister),
         )
+        .route("/api/push/vapid-public-key",get(web_push::public_key).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/push/subscribe",post(web_push::subscribe).delete(web_push::unsubscribe).layer(axum::extract::DefaultBodyLimit::max(8192)))
         .route("/api/telegram/webhook",post(telegram::webhook).layer(axum::extract::DefaultBodyLimit::max(65536)))
         .route("/api/sessions/{id}/uploads",post(uploads::start))
         .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)))
@@ -2709,6 +2721,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
         .route("/api/v1/poll", post(poll))
+        .layer(axum::Extension(web_push::Push::configured(&owner_hub)?))
         .layer(axum::Extension(telegram::Sender::configured(owner_hub.clone())?))
         .layer(axum::Extension(devices::Relay::configured(hub_id)?))
         .layer(axum::Extension(hub_id))
