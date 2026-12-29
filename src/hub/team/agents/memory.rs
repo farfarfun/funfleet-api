@@ -323,20 +323,6 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input
     })
 }
 
-fn cancel(db: &Connection, key: &str) -> Res<()> {
-    let mut stmt=db.prepare("SELECT DISTINCT d.room FROM im_turns t JOIN im_discussions d ON d.id=t.discussion
-        WHERE d.status IN ('running','queued') AND EXISTS(SELECT 1 FROM json_each(t.memories) WHERE value->>'id'=?1)").map_err(sql)?;
-    let rooms = stmt
-        .query_map([key], |row| row.get::<_, String>(0))
-        .map_err(sql)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql)?;
-    for room in rooms {
-        interrupt(db, &room, "MEMORY_CHANGED")?
-    }
-    Ok(())
-}
-
 // Run under the Team's existing connection lock, before its transaction or
 // read. The partial index makes the usual case a read-only empty lookup.
 // Commit expiry separately so a rejected request cannot undo withdrawals.
@@ -381,7 +367,6 @@ pub(in crate::hub::team) fn expire(team: &Team, db: &Connection) -> Res<()> {
             session: String::new(),
         };
         if previous == "active" {
-            cancel(&tx, &key)?;
             sources::invalidate(&tx, &system, "memory", &key)?;
         }
         audit(&tx, &system, "memory.expire", &key)?;
@@ -434,7 +419,6 @@ async fn update(
             }
             _ => return Err(DENIED),
         };
-        cancel(db, &key)?;
         sources::invalidate(db, &a, "memory", &key)?;
         db.execute(
             "UPDATE team_memories SET status=?2,text=coalesce(?3,text),version=version+1,

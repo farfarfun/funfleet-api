@@ -499,7 +499,7 @@ fn modify(
     } else {
         "edit"
     };
-    agents::invalidate_source(db, a, r, mid)?;
+    agents::invalidate_source(db, a, mid)?;
     event(db, r, kind, Some(mid))?;
     enqueue(db, r, mid)?;
     audit(db, a, kind, mid)?;

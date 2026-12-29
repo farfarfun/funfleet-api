@@ -26,6 +26,47 @@ pub(super) fn backfill(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+// Run before withdrawing any dependent replies. This keeps the original
+// quoting and speaker information available and invalidates all affected
+// generations atomically with the source edit, withdrawal or expiry.
+fn stop_affected(
+    db: &Connection,
+    actor: &Actor,
+    changes: &[(String, String)],
+    memory: Option<&str>,
+) -> Res<()> {
+    let active: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM im_discussions WHERE status IN ('running','queued'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if !active {
+        return Ok(());
+    }
+    let reason = if memory.is_some() {
+        "MEMORY_CHANGED"
+    } else {
+        "SOURCE_CHANGED"
+    };
+    let mut stmt = db
+        .prepare_cached(include_str!("affected_turns.sql"))
+        .map_err(sql)?;
+    let rooms = stmt
+        .query_map(
+            params![json!(changes).to_string(), actor.space, memory, reason],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(sql)?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(sql)?;
+    for room in rooms {
+        im::event(db, &room, "discussion", None)?;
+    }
+    Ok(())
+}
+
 /// Follow both a prompt's direct sources and memories derived from those
 /// sources. UNION visits each pair once, even when multiple turns share it.
 /// Materialize the IDs before changing any row in the caller's transaction.
@@ -39,7 +80,7 @@ pub(super) fn invalidate(db: &Connection, actor: &Actor, kind: &str, id: &str) -
             UNION SELECT 'message',i.reply FROM affected a JOIN im_reply_inputs i
                 ON i.kind=a.kind AND i.source=a.id
         )
-        SELECT kind,id FROM affected WHERE kind!=?1 OR id!=?2 ORDER BY kind,id",
+        SELECT kind,id FROM affected ORDER BY kind,id",
         )
         .map_err(sql)?;
     let affected = stmt
@@ -49,9 +90,12 @@ pub(super) fn invalidate(db: &Connection, actor: &Actor, kind: &str, id: &str) -
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    let mut rooms = HashSet::new();
-    for (kind, key) in affected {
-        if kind == "memory" {
+    stop_affected(db, actor, &affected, (kind == "memory").then_some(id))?;
+    for (entity, key) in affected {
+        if entity == kind && key == id {
+            continue;
+        }
+        if entity == "memory" {
             let count = db
                 .execute(
                     "UPDATE team_memories SET status='forgotten',text='',version=version+1,
@@ -83,14 +127,10 @@ pub(super) fn invalidate(db: &Connection, actor: &Actor, kind: &str, id: &str) -
                 .map_err(sql)?;
             if !closed {
                 im::event(db, &room, "withdraw", Some(&key))?;
-                rooms.insert(room.clone());
             }
             channels::enqueue(db, &room, seq)?;
             audit(db, actor, "reply.invalidate", &key)?;
         }
-    }
-    for room in rooms {
-        interrupt(db, &room, "SOURCE_CHANGED")?;
     }
     Ok(())
 }

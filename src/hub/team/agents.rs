@@ -107,9 +107,8 @@ pub(super) fn interrupt_user(db: &Connection, user: &str) -> Res<()> {
     Ok(())
 }
 
-pub(super) fn invalidate_source(db: &Connection, a: &Actor, r: &str, mid: &str) -> Res<()> {
-    sources::invalidate(db, a, "message", mid)?;
-    interrupt(db, r, "SOURCE_CHANGED")
+pub(super) fn invalidate_source(db: &Connection, a: &Actor, mid: &str) -> Res<()> {
+    sources::invalidate(db, a, "message", mid)
 }
 
 fn decode(raw: &str) -> Res<Value> {
