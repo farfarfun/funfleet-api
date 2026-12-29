@@ -1698,6 +1698,11 @@ async fn request_inspection(
     name: String,
     view: project::View,
 ) -> Result<Json<project::ResultData>, StatusCode> {
+    if codex_only()
+        && matches!(&view, project::View::LocalHistory { agent, .. } | project::View::Suggestions { agent, .. } if *agent != Agent::Codex)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let (reply, rx) = tokio::sync::oneshot::channel();
     {
         let mut queue = hub.inspections.lock().map_err(|_| INTERNAL)?;
@@ -1737,6 +1742,9 @@ async fn poll(
         .runners
         .get(credential(&h)?)
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    if codex_only() {
+        request.restrict_to_codex();
+    }
     let contract = if !request.busy && request.progress.is_none() {
         let owner = registry.values().find(|item| item.owner).ok_or(INTERNAL)?;
         let db = owner.db.lock().map_err(|_| INTERNAL)?;

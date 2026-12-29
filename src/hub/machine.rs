@@ -154,7 +154,9 @@ pub(super) async fn availability(
         } else {
             agent.name()
         };
-        if installed.iter().any(|value| value == agent.name()) {
+        if codex_only() && agent != Agent::Codex {
+            json!({"agent":name,"available":false,"reason":"disabled_by_policy"})
+        } else if installed.iter().any(|value| value == agent.name()) {
             json!({"agent":name,"available":true})
         } else {
             json!({"agent":name,"available":false,"reason":"not_found"})

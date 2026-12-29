@@ -470,7 +470,7 @@ pub async fn runner_with_roots(
     let token = env::var("FUNFLEET_RUNNER_TOKEN")?;
     let (client, base) = connection()?;
     let endpoint = base.join("/api/v1/poll")?;
-    let agents = discover().await?;
+    let agents = discover(codex_only()).await?;
     if agents.is_empty() {
         return Err("no supported agents found on PATH".into());
     }
@@ -592,6 +592,9 @@ async fn run_slot(
         report: None,
         progress: None,
     };
+    if codex_only() {
+        pending.restrict_to_codex();
+    }
     let mut worker: Option<tokio::task::JoinHandle<Report>> = None;
     let mut updates = watch::channel(String::new()).1;
     let mut efforts = watch::channel(None::<acp::EffortOptions>).1;
@@ -690,7 +693,10 @@ async fn run_slot(
                         tools.send_replace(vec![]);
                         steer.send_replace(None);
                         ack.send_replace(None);
-                        let Some(root) = roots.get(&task.workspace) else {
+                        let Some(root) = roots
+                            .get(&task.workspace)
+                            .filter(|_| pending.agents.contains(&task.agent))
+                        else {
                             pending.report = Some(Report {
                                 codex_turn: None,
                                 resolved_questions: vec![],
@@ -698,7 +704,7 @@ async fn run_slot(
                                 usage: None,
                                 id: task.id,
                                 success: false,
-                                output: "workspace unavailable".into(),
+                                output: "workspace or agent unavailable".into(),
                                 resume: None,
                             });
                             continue;
@@ -846,11 +852,11 @@ pub async fn doctor() -> Result<String, Error> {
         None
     };
     Ok(serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":env::consts::OS,"arch":env::consts::ARCH,
-        "agents":discover().await?,"hubHealthy":healthy,"runnerTokenConfigured":configured,
+        "agents":discover(false).await?,"hubHealthy":healthy,"runnerTokenConfigured":configured,
         "runnerAuthenticated":status.is_some(),"runner":status.map(|r|r["status"].clone())}).to_string())
 }
 
-async fn discover() -> Result<Vec<Agent>, Error> {
+async fn discover(only_codex: bool) -> Result<Vec<Agent>, Error> {
     let mut agents = vec![];
     let mut enabled = vec![Agent::Codex, Agent::Claude, Agent::Pi];
     if let Ok(config) = env::var("FUNFLEET_ACP") {
@@ -862,6 +868,9 @@ async fn discover() -> Result<Vec<Agent>, Error> {
         }
     }
     for agent in enabled {
+        if only_codex && agent != Agent::Codex {
+            continue;
+        }
         let mut check = agent_command(agent);
         check.arg("--version");
         if matches!(

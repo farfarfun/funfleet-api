@@ -46,6 +46,10 @@ enum Agent {
     Antigravity,
 }
 
+fn codex_only() -> bool {
+    std::env::var("FUNFLEET_CODEX_ONLY").as_deref() == Ok("1")
+}
+
 impl Agent {
     fn supports_quotas(&self) -> bool {
         matches!(
@@ -213,6 +217,26 @@ struct Poll {
     agents: Vec<Agent>,
     busy: bool,
     report: Option<Report>,
+}
+
+impl Poll {
+    fn restrict_to_codex(&mut self) {
+        // A mixed legacy Runner queries all providers in a single quota request.
+        self.quotas &= self.agents == [Agent::Codex];
+        self.agents.retain(|agent| *agent == Agent::Codex);
+        self.kimi_quota = false;
+        self.opencode_modes = false;
+        self.claude_modes = false;
+        self.copilot_modes = false;
+        self.pi_models = false;
+        self.claude_models = false;
+        self.opencode_models = false;
+        self.kimi_models = false;
+        self.agy_models = false;
+        self.dsh_models = false;
+        self.grok_models = false;
+        self.copilot_models = false;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
