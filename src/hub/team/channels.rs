@@ -70,6 +70,17 @@ struct Link {
     account: String,
 }
 
+// A channel Bearer is delegated to one external identity. It can collaborate in
+// the same rooms, but cannot inspect or enroll another platform on the user's behalf.
+fn browser_session(db: &Connection, a: &Actor) -> Res<bool> {
+    db.query_row(
+        "SELECT space IS NULL FROM login_sessions WHERE session=?1 AND user=?2",
+        params![a.session, a.user],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
 impl Link {
     fn load(db: &Connection, id: &str) -> Res<Self> {
         db.query_row(
@@ -81,7 +92,10 @@ impl Link {
 
     fn owned(db: &Connection, a: &Actor, id: &str) -> Res<Self> {
         let link = Self::load(db, id)?;
-        if link.space != a.space || link.user != a.user {
+        if link.space != a.space
+            || link.user != a.user
+            || (link.session != a.session && !browser_session(db, a)?)
+        {
             return Err(MISSING);
         }
         Ok(link)

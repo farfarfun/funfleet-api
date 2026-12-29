@@ -15,8 +15,11 @@ pub(super) async fn index(State(team): State<Arc<Team>>, a: Actor) -> Reply {
                     "topics":cfg.topics,"mini_app":true,"login":ready,"files":false,"edit":false,
                     "recall":cfg.provider=="telegram","format":"text","max_bytes":3500,"per_second":1}}));
         }
-        let ids=rows(db,"SELECT id FROM channel_connections WHERE space=?1 AND user=?2 AND active=1 ORDER BY rowid",
-            params![a.space,a.user],|r|r.get::<_,String>(0))?;
+        let browser = browser_session(db, &a)?;
+        let manage = browser && manager(&a);
+        let ids=rows(db,"SELECT id FROM channel_connections WHERE space=?1 AND user=?2 AND active=1
+            AND (?3 OR session=?4) ORDER BY rowid",
+            params![a.space,a.user,browser,a.session],|r|r.get::<_,String>(0))?;
         let mut connections=Vec::new();
         for cid in ids {
             let link=Link::owned(db,&a,&cid)?;
@@ -34,12 +37,13 @@ pub(super) async fn index(State(team): State<Arc<Team>>, a: Actor) -> Reply {
         let deliveries=rows(db,
             "SELECT d.id,d.state,d.reason,c.app,d.room,d.attempts FROM channel_deliveries d
              JOIN channel_connections c ON c.id=d.connection
-             WHERE c.space=?1 AND (c.user=?2 OR ?3) AND d.state IN ('unknown','failed','copied','retry')
-             ORDER BY d.rowid DESC LIMIT 100",params![a.space,a.user,manager(&a)],|r|Ok(json!({
+             WHERE c.space=?1 AND ((c.user=?2 AND (?4 OR c.session=?5)) OR ?3)
+             AND d.state IN ('unknown','failed','copied','retry')
+             ORDER BY d.rowid DESC LIMIT 100",params![a.space,a.user,manage,browser,a.session],|r|Ok(json!({
                 "id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"reason":r.get::<_,String>(2)?,
                 "app":r.get::<_,String>(3)?,"room_id":r.get::<_,String>(4)?,"attempts":r.get::<_,i64>(5)?
             })))?;
-        Ok(Json(json!({"apps":apps,"connections":connections,"deliveries":deliveries,"manage":manager(&a)})))
+        Ok(Json(json!({"apps":apps,"connections":connections,"deliveries":deliveries,"manage":manage})))
     })
 }
 

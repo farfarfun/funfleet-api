@@ -345,7 +345,8 @@ pub(super) async fn pending(State(team): State<Arc<Team>>, a: Actor) -> Reply {
     team.read(&a,|db|{
         let drafts=rows(db,"SELECT d.id,d.connection,d.body,d.choices,d.expires FROM channel_drafts d
             JOIN channel_connections c ON c.id=d.connection WHERE c.space=?1 AND c.user=?2 AND c.active=1
-            AND d.expires>unixepoch() ORDER BY d.rowid LIMIT 20",params![a.space,a.user],
+            AND (?3 OR c.session=?4) AND d.expires>unixepoch() ORDER BY d.rowid LIMIT 20",
+            params![a.space,a.user,browser_session(db,&a)?,a.session],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?)))?;
         let mut pending=Vec::new();
         for (id,cid,text,choices,expires) in drafts {
