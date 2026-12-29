@@ -114,7 +114,8 @@ fn read(db: &Connection, id: &str) -> Result<Value, StatusCode> {
     query(
         db,
         "SELECT json_object('id',id,'generation',generation,'scope',json(scope),
-        'expires',expires,'state',state,'dirty',(SELECT dirty FROM write_runs r WHERE r.id=write_tasks.id)) FROM write_tasks WHERE id=?1",
+        'expires',expires,'state',state,'dirty',dirty,'decision',action)
+        FROM write_tasks LEFT JOIN write_runs USING(id) LEFT JOIN write_decisions USING(id) WHERE id=?1",
         [id],
     )?
     .pop()
@@ -451,8 +452,12 @@ pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Query(thread): Query
     db.execute("UPDATE write_tasks SET state='expired' WHERE expires<=unixepoch() AND state IN ('requested','approved')",[]).map_err(|_|INTERNAL)?;
     let tasks=query(&db,
         "SELECT json_object('id',id,'generation',generation,'scope',json(scope),
-        'expires',expires,'state',state,'dirty',dirty) FROM write_tasks LEFT JOIN write_runs USING(id)
-        WHERE scope->>'thread'=?1 ORDER BY generation DESC LIMIT 100",[thread.thread])?;
+        'expires',expires,'state',state,'dirty',dirty,'decision',action)
+        FROM write_tasks LEFT JOIN write_runs USING(id) LEFT JOIN write_decisions USING(id)
+        WHERE scope->>'thread'=?1 AND (
+            state NOT IN ('cancelled','expired','failed','kept','discarded') OR
+            generation IN (SELECT generation FROM write_tasks WHERE scope->>'thread'=?1 ORDER BY generation DESC LIMIT 100)
+        ) ORDER BY generation DESC",[thread.thread])?;
     Ok(Json(json!({"tasks":tasks})))
 }
 

@@ -392,10 +392,23 @@ pub(super) async fn review(
     }
     match action.as_str() {
         "discard" => {
+            // A failed cleanup must leave the ownership marker and any unexpected data intact.
+            for entry in fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                if !matches!(
+                    entry.file_name().to_str()?,
+                    "candidate" | "base" | "model.sock" | "run"
+                ) || entry.file_type().ok()?.is_dir()
+                {
+                    return None;
+                }
+            }
             for file in ["candidate", "base", "model.sock"] {
                 let target = dir.join(file);
-                if target.try_exists().ok()? {
-                    fs::remove_file(target).ok()?;
+                match fs::remove_file(target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
                 }
             }
             fs::remove_file(dir.join("run")).ok()?;
