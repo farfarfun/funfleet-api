@@ -498,12 +498,12 @@ fn enroll(db: &Connection, issuer: &str, identity: &Identity, flow: &Flow, token
     )
 }
 async fn finish(team: &Team, h: &HeaderMap, q: Callback) -> Res<(String, i64)> {
-    let cookie = cookie(h, &format!("{}_flow", team.cookie_name())).ok_or(INVALID)?;
+    let flow_cookie = cookie(h, &format!("{}_flow", team.cookie_name())).ok_or(INVALID)?;
     let flow = team.system(|db| {
         db.query_row(
             "DELETE FROM oidc_flows WHERE state=?1 AND browser=?2 AND expires>unixepoch()
             RETURNING verifier,nonce,invitation,bootstrap,device",
-            params![digest(&q.state), digest(cookie)],
+            params![digest(&q.state), digest(flow_cookie)],
             |r| {
                 Ok(Flow {
                     verifier: r.get(0)?,
