@@ -42,7 +42,8 @@ fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<
         (SELECT p.id FROM im_messages p WHERE p.id=m.reply_to AND p.room=m.room
             AND p.seq>=?3 AND (?4 OR p.id NOT IN im_restricted)),m.mentions,m.version,m.withdrawn,m.created,m.task,
         (SELECT json_group_array(json_object('id',f.id,'mime',f.mime,'name',f.name,'size',length(f.data)))
-            FROM im_attachments f WHERE f.message=m.id)
+            FROM im_attachments f WHERE f.message=m.id),
+        (SELECT t.state FROM team_tasks t WHERE t.id=m.task)
         FROM im_messages m WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (?4 OR m.id NOT IN im_restricted)",
         params![r,mid,start,internal],|row|Ok(json!({
             "id":mid,"seq":row.get::<_,i64>(0)?,"kind":row.get::<_,String>(1)?,
@@ -52,6 +53,7 @@ fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<
             "mentions":serde_json::from_str::<Value>(&row.get::<_,String>(8)?).unwrap_or_default(),
             "version":row.get::<_,i64>(9)?,"withdrawn":row.get::<_,bool>(10)?,
             "created":row.get::<_,i64>(11)?,"task_id":row.get::<_,Option<String>>(12)?,
+            "task_state":row.get::<_,Option<String>>(14)?,
             "attachments":serde_json::from_str::<Value>(&row.get::<_,String>(13)?).unwrap_or_default()
         }))).optional().map_err(sql)
 }

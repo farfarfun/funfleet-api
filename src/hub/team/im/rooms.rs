@@ -62,7 +62,7 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
             "pinned":row.get::<_,bool>(4)?,"updated":row.get::<_,i64>(5)?,"unread":row.get::<_,i64>(6)?,
             "project_id":acc.project,"seq":acc.seq,"version":acc.version,
             "generation":acc.generation,"visible_from":acc.visible_from,"last_read_seq":acc.last_read,
-            "mode":acc.mode,"host_id":acc.host,"allow_model":acc.allow_model
+            "mode":acc.mode,"host_id":acc.host,"allow_model":acc.allow_model,"internal":acc.internal
         }))).map_err(sql)?;
     let mut stmt = db
         .prepare(

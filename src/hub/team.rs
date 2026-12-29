@@ -13,6 +13,7 @@ mod im;
 mod legacy;
 mod oidc;
 mod projects;
+mod tasks;
 
 type Res<T> = Result<T, StatusCode>;
 const INVALID: StatusCode = StatusCode::UNAUTHORIZED;
@@ -370,6 +371,7 @@ fn database() -> Result<Connection, Error> {
     im::init(&tx)?;
     agents::init(&tx)?;
     channels::init(&tx)?;
+    tasks::init(&tx)?;
     tx.execute_batch("PRAGMA user_version=1;")?;
     tx.commit()?;
     Ok(db)
@@ -404,6 +406,7 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
     });
     agents::start(team.clone());
     channels::start(team.clone());
+    tasks::start(team.clone());
     Ok(Router::new()
         .route("/api/v2/capabilities", get(capabilities))
         .route("/api/v2/events", get(events))
@@ -413,6 +416,7 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
         .merge(im::routes())
         .merge(agents::routes())
         .merge(channels::routes())
+        .merge(tasks::routes())
         .layer(axum::middleware::map_response(private))
         .with_state(team))
 }
