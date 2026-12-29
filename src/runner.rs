@@ -259,7 +259,7 @@ async fn execute(
             cmd.arg("--model").arg(model);
         }
         cmd.args(args);
-        if task.agent == Agent::Copilot && task.copilot_plan {
+        if task.agent == Agent::Copilot && task.copilot_plan == Some(true) {
             cmd.args(["--mode", "plan"]);
         }
         return acp::execute(cmd, root, task, progress, approval).await;

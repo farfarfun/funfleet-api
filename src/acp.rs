@@ -452,6 +452,26 @@ impl Session {
                 .to_owned();
             (id, created)
         };
+        // A restored Copilot session can override the CLI startup mode.
+        let copilot_mode = if task.copilot_plan == Some(true) {
+            "plan"
+        } else {
+            "interactive"
+        };
+        if task.agent == Agent::Copilot
+            && task.copilot_plan.is_some()
+            && config["modes"]["availableModes"]
+                .as_array()
+                .is_some_and(|modes| modes.iter().any(|m| m["id"] == copilot_mode))
+            && config["modes"]["currentModeId"] != copilot_mode
+        {
+            self.call(
+                8,
+                "session/set_mode",
+                json!({"sessionId":session,"modeId":copilot_mode}),
+            )
+            .await?;
+        }
         if let Some(mode) = task.opencode_mode.as_deref() {
             let target = match (task.agent, mode) {
                 (Agent::Opencode, "plan") => "plan",
@@ -489,7 +509,12 @@ impl Session {
                 .await?;
         }
         self.clock = tools::GenerationClock::start();
-        let mut prompt = vec![json!({"type":"text","text":task.prompt})];
+        let mut prompt = Vec::new();
+        if task.agent == Agent::Copilot && task.copilot_plan == Some(true) {
+            // Some ACP versions accept --mode without passing the policy to the model.
+            prompt.push(json!({"type":"text","text":"Plan mode for this turn only. Inspect the request and propose a plan. Do not edit files, execute changes or delegate work. Wait for the user to switch to interactive mode before implementing."}));
+        }
+        prompt.push(json!({"type":"text","text":task.prompt}));
         prompt.extend(task.files.iter().map(attachments::File::image));
         let result = self
             .call(
