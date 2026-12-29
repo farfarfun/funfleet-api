@@ -463,6 +463,12 @@ async fn member(
                 params![p, m.user, m.role],
             )
             .map_err(sql)?;
+            if existing
+                .as_deref()
+                .is_some_and(|previous| (previous == "viewer") != (m.role == "viewer"))
+            {
+                im::project_audience_changed(db, &p, &m.user)?;
+            }
         }
         let version = revise(db, &p, m.version)?;
         audit(
@@ -492,7 +498,7 @@ async fn transfer(
             return Err(FORBIDDEN);
         }
         let target = current(db, &a.space, &t.user).map_err(|_| MISSING)?;
-        project_role(db, &target, &p)?;
+        let previous = project_role(db, &target, &p)?;
         let version = revise(db, &p, Some(t.version))?;
         db.execute(
             "UPDATE project_members SET role='admin' WHERE project=?1 AND user=?2",
@@ -504,6 +510,9 @@ async fn transfer(
             params![p, t.user],
         )
         .map_err(sql)?;
+        if previous == "viewer" {
+            im::project_audience_changed(db, &p, &t.user)?;
+        }
         db.execute(
             "UPDATE invitations SET revoked=1 WHERE project=?1 AND role='admin'",
             [&p],

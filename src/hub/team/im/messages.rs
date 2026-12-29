@@ -42,16 +42,34 @@ struct Message {
     discussion_generation: Option<i64>,
 }
 
-fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<Option<Value>> {
+fn read(
+    db: &Connection,
+    r: &str,
+    mid: &str,
+    start: i64,
+    internal: bool,
+    viewer: Option<&Actor>,
+) -> Res<Option<Value>> {
+    // The human text can remain visible after a downgrade. Apply the room's
+    // Agent visibility rules to each mention independently of its message.
     db.query_row("SELECT m.seq,m.kind,m.author,m.author_kind,m.author_name,m.text,m.topic,
         (SELECT p.id FROM im_messages p WHERE p.id=m.reply_to AND p.room=m.room
-            AND p.seq>=?3 AND (?4 OR p.id NOT IN im_restricted)),m.mentions,m.version,m.withdrawn,m.created,m.task,
+            AND p.seq>=?3 AND (?4 OR p.id NOT IN im_restricted)),
+        CASE WHEN m.mentions='[]' THEN m.mentions ELSE (
+            SELECT json_group_array(j.value ORDER BY j.key) FROM json_each(m.mentions) j
+            JOIN im_members t ON t.room=m.room AND t.member=j.value
+            LEFT JOIN team_assets g ON t.kind='agent' AND g.id=t.member
+            WHERE t.kind='user' OR g.builtin OR (g.scope='space' AND ?5)
+                OR (g.scope='personal' AND c.kind='direct' AND g.owner=?6)
+                OR (g.scope='project' AND ?4 AND g.project=c.project)
+        ) END,m.version,m.withdrawn,m.created,m.task,
         (SELECT json_group_array(json_object('id',f.id,'mime',f.mime,'name',f.name,'size',length(f.data)))
             FROM im_attachments f WHERE f.message=m.id),
         (SELECT t.state FROM team_tasks t WHERE t.id=m.task),i.discussion,i.generation
-        FROM im_messages m LEFT JOIN im_discussion_inputs i ON i.message=m.id
+        FROM im_messages m JOIN im_rooms c ON c.id=m.room
+        LEFT JOIN im_discussion_inputs i ON i.message=m.id
         WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (?4 OR m.id NOT IN im_restricted)",
-        params![r,mid,start,internal],|row|Ok(json!({
+        params![r,mid,start,internal,viewer.is_some_and(|a|a.role!="guest"),viewer.map(|a|&a.user)],|row|Ok(json!({
             "id":mid,"seq":row.get::<_,i64>(0)?,"kind":row.get::<_,String>(1)?,
             "author_id":row.get::<_,String>(2)?,"author_kind":row.get::<_,String>(3)?,
             "author_name":row.get::<_,String>(4)?,"text":row.get::<_,String>(5)?,
@@ -68,7 +86,7 @@ fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<
 
 pub(in crate::hub::team) fn message(db: &Connection, a: &Actor, r: &str, mid: &str) -> Res<Value> {
     let acc = access(db, a, r)?;
-    read(db, r, mid, acc.visible_from, acc.internal)?.ok_or(HIDDEN)
+    read(db, r, mid, acc.visible_from, acc.internal, Some(a))?.ok_or(HIDDEN)
 }
 
 pub(in crate::hub::team) fn project_sources(
@@ -87,7 +105,7 @@ pub(in crate::hub::team) fn project_sources(
     }
     ids.iter()
         .map(|mid| {
-            let m = read(db, r, mid, acc.visible_from, true)?.ok_or(HIDDEN)?;
+            let m = read(db, r, mid, acc.visible_from, true, Some(a))?.ok_or(HIDDEN)?;
             if m["withdrawn"] == true || m["kind"] == "task" {
                 return Err(STALE);
             }
@@ -220,7 +238,8 @@ fn post_human(db: &Connection, a: &Actor, r: &str, origin: &str, mut m: Message)
     // Validate the mutable references only for newly inserted messages.
     // A failed validation rolls back the sequence number as well.
     if let Some(parent) = &m.reply_to {
-        let referenced = read(db, r, parent, acc.visible_from, acc.internal)?.ok_or(HIDDEN)?;
+        let referenced =
+            read(db, r, parent, acc.visible_from, acc.internal, Some(a))?.ok_or(HIDDEN)?;
         if referenced["kind"] == "task" {
             return Err(HIDDEN);
         }
@@ -403,7 +422,7 @@ pub(super) fn reply(
     } else if new {
         enqueue(db, r, &mid)?
     }
-    read(db, r, &mid, 1, internal)?.ok_or(INTERNAL)
+    read(db, r, &mid, 1, internal, None)?.ok_or(INTERNAL)
 }
 
 async fn send(
@@ -544,7 +563,15 @@ async fn export(
             if !seen.insert(&selected.id) {
                 return Err(BAD);
             }
-            let m = read(db, &r, &selected.id, acc.visible_from, acc.internal)?.ok_or(HIDDEN)?;
+            let m = read(
+                db,
+                &r,
+                &selected.id,
+                acc.visible_from,
+                acc.internal,
+                Some(&a),
+            )?
+            .ok_or(HIDDEN)?;
             if m["withdrawn"] == true || m["version"] != selected.version {
                 return Err(STALE);
             }
@@ -606,7 +633,7 @@ async fn history(
         let messages = ids
             .into_iter()
             .rev()
-            .map(|mid| read(db, &r, &mid, acc.visible_from, acc.internal)?.ok_or(INTERNAL))
+            .map(|mid| read(db, &r, &mid, acc.visible_from, acc.internal, Some(&a))?.ok_or(INTERNAL))
             .collect::<Res<Vec<_>>>()?;
         Ok(Json(
             json!({"messages":messages,"more":more,"seq":acc.seq,"generation":acc.generation}),
@@ -646,7 +673,7 @@ async fn events(
             next=seq;
             let mut evt=json!({"seq":seq,"kind":kind});
             if let Some(mid)=mid{
-                let Some(m)=read(db,&r,&mid,acc.visible_from,acc.internal)? else {continue};
+                let Some(m)=read(db,&r,&mid,acc.visible_from,acc.internal,Some(&a))? else {continue};
                 evt["message"]=m;
             }
             records.push(evt);

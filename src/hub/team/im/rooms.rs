@@ -523,17 +523,34 @@ async fn close(
     })
 }
 
-pub(in crate::hub::team) fn revoke_project(db: &Connection, project: &str, user: &str) -> Res<()> {
+fn project_rooms(db: &Connection, project: &str, user: &str) -> Res<Vec<(String, bool)>> {
     let mut stmt=db.prepare("SELECT c.id,c.owner=?2 FROM im_rooms c JOIN im_members m ON m.room=c.id
         WHERE NOT c.closed AND c.project=?1 AND m.kind='user' AND m.member=?2 AND m.active AND NOT m.guest").map_err(sql)?;
-    let rooms = stmt
-        .query_map(params![project, user], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-        })
-        .map_err(sql)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql)?;
-    for (r, owner) in rooms {
+    stmt.query_map(params![project, user], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })
+    .map_err(sql)?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(sql)
+}
+
+// A viewer transition changes the authorized audience even when a different
+// member started the turn. Invalidate that turn in the role transaction. Keep
+// the room settings, pending invitations and membership generations intact.
+pub(in crate::hub::team) fn project_audience_changed(
+    db: &Connection,
+    project: &str,
+    user: &str,
+) -> Res<()> {
+    for (room, _) in project_rooms(db, project, user)? {
+        agents::interrupt(db, &room, "AUDIENCE_CHANGED")?;
+        event(db, &room, "member", None)?;
+    }
+    Ok(())
+}
+
+pub(in crate::hub::team) fn revoke_project(db: &Connection, project: &str, user: &str) -> Res<()> {
+    for (r, owner) in project_rooms(db, project, user)? {
         if owner {
             return Err(STALE);
         } else {
