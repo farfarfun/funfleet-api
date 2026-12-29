@@ -46,8 +46,42 @@ fn parse_endpoint(variable: &str, suffix: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
+pub(super) fn key() -> Option<String> {
+    env::var("FUNFLEET_TEAM_MODEL_KEY")
+        .ok()
+        .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()))
+}
+
+pub(super) fn validate_key(registry: &HashMap<String, Arc<Hub>>) -> Result<(), Error> {
+    let Some(key) = key() else {
+        return Ok(());
+    };
+    if registry.contains_key(&key)
+        || env::vars_os().any(|(name, value)| {
+            value == key.as_str()
+                && name.to_str().is_some_and(|name| {
+                    name.starts_with("FUNFLEET_CHANNEL_")
+                        || matches!(
+                            name,
+                            "FUNFLEET_OIDC_CLIENT_SECRET"
+                                | "FUNFLEET_TEAM_BOOTSTRAP"
+                                | "FUNFLEET_TEAM_RUNNER_TOKEN"
+                                | "FUNFLEET_WRITE_MODEL_KEY"
+                        )
+                })
+        })
+    {
+        return Err("reused team model credential".into());
+    }
+    Ok(())
+}
+
 pub(super) fn endpoint() -> Option<reqwest::Url> {
-    parse_endpoint("FUNFLEET_TEAM_MODEL_URL", "/responses")
+    let url = parse_endpoint("FUNFLEET_TEAM_MODEL_URL", "/responses")?;
+    if url.scheme() == "https" {
+        key()?;
+    }
+    Some(url)
 }
 
 // A second protocol must not add an implicit recipient for project data.
@@ -193,13 +227,13 @@ pub(super) fn room_permissions(db: &Connection, access: &im::Access) -> Res<(boo
 
 pub(super) fn check_discussion(db: &Connection, a: &Actor, room: &str, model: &str) -> Res<()> {
     let access = im::access(db, a, room)?;
-    if !access.allow_model {
+    let available = models();
+    if !access.allow_model || available.is_empty() || endpoint().is_none() {
         return Err(FORBIDDEN);
     }
     if let Some(project) = &access.project
         && let Some(p) = load(db, project)?
     {
-        let available = models();
         if !p.permits_discussion(&access)
             || !p
                 .models

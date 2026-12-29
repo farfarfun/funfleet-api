@@ -361,7 +361,7 @@ async fn private(mut response: Response) -> Response {
 async fn capabilities(State(team): State<Arc<Team>>) -> Json<Value> {
     Json(
         json!({"team":true,"origin":team.origin,"channels":env::var_os("FUNFLEET_CHANNELS").is_some(),
-        "discussion":model_policy::endpoint().is_some(),
+        "discussion":model_policy::endpoint().is_some() && !model_policy::models().is_empty(),
         "engines":if model_policy::chat_endpoint().is_some() {vec!["codex","chat"]} else {vec!["codex"]}}),
     )
 }
@@ -441,6 +441,7 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
         return Err("FUNFLEET_TEAM_ORIGIN must be an exact HTTPS origin".into());
     }
     let oidc = oidc::Config::load(testing, registry)?;
+    model_policy::validate_key(registry)?;
     let legacy = legacy::load(registry, &oidc.issuer)?;
     let (db, file) = database()?;
     let team = Arc::new(Team {

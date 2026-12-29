@@ -110,10 +110,7 @@ pub(super) async fn request(
         .map_err(|_| "MODEL_DISABLED")?;
     let mut request = client.post(url).json(payload);
     if !testing {
-        let key = std::env::var("FUNFLEET_TEAM_MODEL_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or("MODEL_DISABLED")?;
+        let key = model_policy::key().ok_or("MODEL_DISABLED")?;
         request = request.bearer_auth(key);
     }
     let mut response = request.send().await.map_err(|_| "MODEL_UNAVAILABLE")?;

@@ -251,6 +251,7 @@ pub async fn team_runner(root: &Path) -> Result<(), Error> {
             "FUNFLEET_RUNNERS",
             "FUNFLEET_OIDC_CLIENT_SECRET",
             "FUNFLEET_TEAM_BOOTSTRAP",
+            "FUNFLEET_TEAM_MODEL_KEY",
         ]
         .iter()
         .any(|k| env::var_os(k).is_some())
