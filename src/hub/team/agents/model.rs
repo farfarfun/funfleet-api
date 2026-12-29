@@ -116,8 +116,25 @@ pub(super) async fn request(
             };
             let obj: Value = serde_json::from_str(data).map_err(|_| "INCOMPLETE")?;
             match obj["type"].as_str() {
+                Some("response.output_item.added" | "response.output_item.done") => {
+                    let item = &obj["item"];
+                    if item["type"] != "reasoning"
+                        && !(item["type"] == "message" && item["role"] == "assistant")
+                    {
+                        return Err("UNSAFE_OUTPUT");
+                    }
+                }
+                Some(
+                    "response.function_call_arguments.delta"
+                    | "response.function_call_arguments.done",
+                ) => {
+                    return Err("UNSAFE_OUTPUT");
+                }
                 Some("response.output_text.delta") => {
                     text.push_str(obj["delta"].as_str().ok_or("INCOMPLETE")?);
+                    if text.contains('\0') {
+                        return Err("UNSAFE_OUTPUT");
+                    }
                     if text.len() > 16_384 {
                         return Err("OUTPUT_TOO_LARGE");
                     }

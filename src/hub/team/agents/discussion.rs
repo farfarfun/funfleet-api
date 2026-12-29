@@ -132,16 +132,32 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
     if !acc.allow_model || !(p.mode == "mention" || p.mode == acc.mode) {
         return Err(DENIED);
     }
+    let budget = p.budget.unwrap_or(12000);
+    let calls = p.max_calls.unwrap_or(6);
+    let timeout = p.timeout.unwrap_or(120);
+    let skills = json!(p.skills).to_string();
+    // The trigger is the idempotency key for this whole discussion, not
+    // permission to silently reuse different limits or a different host.
     if let Some(existing) = db
         .query_row(
-            "SELECT id,mode FROM im_discussions WHERE trigger_id=?1",
-            [&p.trigger_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            "SELECT id,mode=?2 AND budget=?3 AND max_calls=?4 AND deadline-created=?5
+                AND skills=?6 AND (?7 IS NULL OR (mode='host' AND host IS ?7))
+            FROM im_discussions WHERE trigger_id=?1",
+            params![
+                p.trigger_id,
+                p.mode,
+                budget,
+                calls,
+                timeout,
+                skills,
+                p.host_id
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()
         .map_err(sql)?
     {
-        return if existing.1 == p.mode {
+        return if existing.1 {
             Ok(existing.0)
         } else {
             Err(STALE)
@@ -153,13 +169,11 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
     if active {
         return Err(STALE);
     }
-    let budget = p.budget.unwrap_or(12000);
-    let calls = p.max_calls.unwrap_or(6);
-    let timeout = p.timeout.unwrap_or(120);
     if !(1..=12000).contains(&budget)
         || !(1..=6).contains(&calls)
         || !(1..=120).contains(&timeout)
         || p.skills.len() > 16
+        || (p.host_id.is_some() && p.mode != "host")
     {
         return Err(BAD);
     }
@@ -212,9 +226,9 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
         ("queued", None)
     };
     db.execute("INSERT INTO im_discussions(id,room,topic,trigger_id,initiator,session,room_version,mode,host,status,reason,
-        budget,max_calls,deadline,plan,skills) VALUES(?1,?2,?3,?4,?5,nullif(?6,''),?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        budget,max_calls,deadline,plan,skills) VALUES(?1,?2,?3,?4,?5,nullif(?6,''),?7,?8,?9,?10,?11,?12,?13,unixepoch()+?14,?15,?16)",
         params![did,r,topic,p.trigger_id,a.user,a.session,acc.version,p.mode,acc.host,status,reason,
-            budget,calls,now()+timeout,json!(plan).to_string(),json!(p.skills).to_string()]).map_err(sql)?;
+            budget,calls,timeout,json!(plan).to_string(),skills]).map_err(sql)?;
     im::event(db, r, "discussion", None)?;
     audit(db, a, "discussion.start", &did)?;
     Ok(did)
