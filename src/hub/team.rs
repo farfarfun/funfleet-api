@@ -10,6 +10,7 @@ use std::time::Duration;
 mod agents;
 mod channels;
 mod im;
+mod legacy;
 mod oidc;
 mod projects;
 
@@ -62,6 +63,7 @@ struct Team {
     testing: bool,
     client: reqwest::Client,
     oidc: oidc::Config,
+    legacy: Vec<legacy::Grant>,
     changes: tokio::sync::watch::Sender<u64>,
     generation: String,
 }
@@ -372,7 +374,7 @@ fn database() -> Result<Connection, Error> {
     tx.commit()?;
     Ok(db)
 }
-pub(super) fn routes(owner: &Hub, port: u16) -> Result<Router, Error> {
+pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<Router, Error> {
     let Some(origin) = env::var_os("FUNFLEET_TEAM_ORIGIN") else {
         return Ok(Router::new());
     };
@@ -384,13 +386,15 @@ pub(super) fn routes(owner: &Hub, port: u16) -> Result<Router, Error> {
     if url.origin().ascii_serialization() != origin || (!testing && url.scheme() != "https") {
         return Err("FUNFLEET_TEAM_ORIGIN must be an exact HTTPS origin".into());
     }
-    let oidc = oidc::Config::load(testing, owner)?;
+    let oidc = oidc::Config::load(testing, registry)?;
+    let legacy = legacy::load(registry, &oidc.issuer)?;
     let db = database()?;
     let team = Arc::new(Team {
         db: Mutex::new(db),
         origin,
         testing,
         oidc,
+        legacy,
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
@@ -404,6 +408,7 @@ pub(super) fn routes(owner: &Hub, port: u16) -> Result<Router, Error> {
         .route("/api/v2/capabilities", get(capabilities))
         .route("/api/v2/events", get(events))
         .merge(oidc::routes())
+        .merge(legacy::routes())
         .merge(projects::routes())
         .merge(im::routes())
         .merge(agents::routes())

@@ -17,6 +17,7 @@ struct Input {
     text: String,
     kind: Option<String>,
     source_id: Option<String>,
+    source_version: Option<i64>,
     expires: Option<i64>,
 }
 #[derive(Deserialize)]
@@ -203,7 +204,7 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input
         if let Some(mid) = &input.source_id {
             let r: String = db
                 .query_row(
-                    "SELECT room FROM im_messages WHERE id=?1 AND NOT withdrawn AND task IS NULL",
+                    "SELECT room FROM im_messages WHERE id=?1 AND NOT withdrawn AND id NOT IN im_restricted",
                     [mid],
                     |row| row.get(0),
                 )
@@ -223,7 +224,10 @@ async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input
             }
             seq = original["seq"].as_i64();
             source_version = original["version"].as_i64();
+            if input.source_version.is_some() && input.source_version!=source_version{return Err(STALE)}
             room = Some(r);
+        } else if input.source_version.is_some(){
+            return Err(BAD)
         } else if matches!(input.scope.as_str(), "group" | "session") {
             im::access(db, &a, &target)?;
             seq = Some(im::event(db, &target, "memory", None)?);

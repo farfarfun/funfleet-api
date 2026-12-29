@@ -41,3 +41,15 @@ CREATE TABLE IF NOT EXISTS im_attachments(
 );
 CREATE INDEX IF NOT EXISTS im_files_owner ON im_attachments(uploader,created);
 CREATE INDEX IF NOT EXISTS im_files_message ON im_attachments(message);
+
+-- A broader policy does not authorize retroactive model uploads. Replies
+-- generated in an internal-only audience retain that boundary after role changes.
+CREATE TABLE IF NOT EXISTS im_model_floor(
+    room TEXT PRIMARY KEY REFERENCES im_rooms(id), seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS im_private_replies(
+    id TEXT PRIMARY KEY REFERENCES im_messages(id)
+);
+CREATE VIEW IF NOT EXISTS im_restricted AS
+    SELECT id FROM im_private_replies UNION ALL SELECT id FROM im_messages WHERE task IS NOT NULL;
+CREATE INDEX IF NOT EXISTS im_task_cards ON im_messages(id) WHERE task IS NOT NULL;

@@ -14,6 +14,7 @@ struct Job {
     generation: i64,
     memories: Vec<Value>,
     manual: Vec<String>,
+    internal: bool,
 }
 
 pub(super) fn start(team: Arc<Team>) {
@@ -191,11 +192,12 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
     let mut stmt = db
         .prepare(
             "SELECT id,author_kind,text FROM im_messages WHERE room=?1 AND topic=?2 AND seq>=?3
-        AND task IS NULL AND NOT withdrawn AND id!=?4 ORDER BY seq DESC LIMIT 24",
+        AND task IS NULL AND NOT withdrawn AND id!=?4 AND (?5 OR id NOT IN im_private_replies)
+        ORDER BY seq DESC LIMIT 24",
         )
         .map_err(sql)?;
     let rows = stmt
-        .query_map(params![r, topic, lower, trigger], |row| {
+        .query_map(params![r, topic, lower, trigger, context.internal], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -243,6 +245,7 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
         generation,
         memories,
         manual,
+        internal: context.internal,
     })
 }
 
@@ -265,12 +268,14 @@ fn valid(db: &Connection, job: &Job) -> Res<Actor> {
         trigger["text"].as_str().ok_or(INTERNAL)?,
         &job.manual,
     )?;
-    if job.memories.iter().any(|old| {
-        !context
-            .memories
-            .iter()
-            .any(|m| old["id"] == m["id"] && old["version"] == m["version"])
-    }) {
+    if job.internal != context.internal
+        || job.memories.iter().any(|old| {
+            !context
+                .memories
+                .iter()
+                .any(|m| old["id"] == m["id"] && old["version"] == m["version"])
+        })
+    {
         return Err(STALE);
     }
     let active: bool = db
@@ -288,6 +293,20 @@ fn valid(db: &Connection, job: &Job) -> Res<Actor> {
 }
 
 async fn run(team: &Team, job: Job) {
+    if team.system(|db| valid(db, &job).map(|_| ())).is_err() {
+        let _ = team.system(|db| {
+            terminate(
+                db,
+                &job.did,
+                if job.deadline <= now() {
+                    "TIMEOUT"
+                } else {
+                    "AUTHORIZATION_CHANGED"
+                },
+            )
+        });
+        return;
+    }
     let mut last = std::time::Instant::now();
     let mut first = true;
     let call = model::request(team.testing, &job.payload, |text| {
@@ -363,6 +382,7 @@ fn finish(db: &Connection, job: &Job, answer: &model::Answer) -> Res<()> {
             &answer.text,
             &job.topic,
             &job.trigger,
+            job.internal,
         )?;
     }
     let status = if job.index + 1 < plan.len() {

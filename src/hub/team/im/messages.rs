@@ -40,10 +40,10 @@ struct Message {
 fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<Option<Value>> {
     db.query_row("SELECT m.seq,m.kind,m.author,m.author_kind,m.author_name,m.text,m.topic,
         (SELECT p.id FROM im_messages p WHERE p.id=m.reply_to AND p.room=m.room
-            AND p.seq>=?3 AND (p.task IS NULL OR ?4)),m.mentions,m.version,m.withdrawn,m.created,m.task,
+            AND p.seq>=?3 AND (?4 OR p.id NOT IN im_restricted)),m.mentions,m.version,m.withdrawn,m.created,m.task,
         (SELECT json_group_array(json_object('id',f.id,'mime',f.mime,'name',f.name,'size',length(f.data)))
             FROM im_attachments f WHERE f.message=m.id)
-        FROM im_messages m WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (m.task IS NULL OR ?4)",
+        FROM im_messages m WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (?4 OR m.id NOT IN im_restricted)",
         params![r,mid,start,internal],|row|Ok(json!({
             "id":mid,"seq":row.get::<_,i64>(0)?,"kind":row.get::<_,String>(1)?,
             "author_id":row.get::<_,String>(2)?,"author_kind":row.get::<_,String>(3)?,
@@ -210,8 +210,10 @@ fn post_human(db: &Connection, a: &Actor, r: &str, origin: &str, mut m: Message)
     // Validate the mutable references only for newly inserted messages.
     // A failed validation rolls back the sequence number as well.
     if let Some(parent) = &m.reply_to {
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM im_messages WHERE id=?1 AND room=?2 AND seq>=?3 AND task IS NULL)",
-            params![parent,r,acc.visible_from],|row|row.get::<_,bool>(0)).map_err(sql)?{return Err(HIDDEN)}
+        let referenced = read(db, r, parent, acc.visible_from, acc.internal)?.ok_or(HIDDEN)?;
+        if referenced["kind"] == "task" {
+            return Err(HIDDEN);
+        }
     }
     let (mid, new) = insert(db, r, sender, &m, "text", None)?;
     if new {
@@ -346,6 +348,7 @@ pub(super) fn reply(
     text: &str,
     topic: &str,
     trigger: &str,
+    internal: bool,
 ) -> Res<Value> {
     let (name,generation):(String,i64)=db.query_row("SELECT g.name,m.generation FROM im_members m JOIN team_agents g
         ON m.member=g.id AND g.enabled AND NOT g.archived WHERE m.active AND m.kind='agent' AND m.room=?1 AND g.id=?2",
@@ -365,10 +368,13 @@ pub(super) fn reply(
         ..Message::default()
     };
     let (mid, new) = insert(db, r, sender, &m, "text", None)?;
-    if new {
+    if new && internal {
+        db.execute("INSERT INTO im_private_replies(id) VALUES(?1)", [&mid])
+            .map_err(sql)?;
+    } else if new {
         enqueue(db, r, &mid)?
     }
-    read(db, r, &mid, 1, false)?.ok_or(INTERNAL)
+    read(db, r, &mid, 1, internal)?.ok_or(INTERNAL)
 }
 
 async fn send(
@@ -485,7 +491,7 @@ async fn history(
         let mut statement = db
             .prepare(
                 "SELECT id FROM im_messages WHERE room=?1 AND seq>=?2 AND seq<?3
-            AND (task IS NULL OR ?4) AND (?5='' OR NOT withdrawn AND instr(lower(text),lower(?5))>0)
+            AND (?4 OR id NOT IN im_restricted) AND (?5='' OR NOT withdrawn AND instr(lower(text),lower(?5))>0)
             AND (?6 IS NULL OR topic=?6) ORDER BY seq DESC LIMIT ?7",
             )
             .map_err(sql)?;

@@ -55,7 +55,7 @@ pub(in crate::hub::team) fn room(db: &Connection, a: &Actor, r: &str) -> Res<Val
     let mut result=db.query_row("SELECT c.name,c.kind,c.owner,c.external,m.pinned,c.updated,
         (SELECT count(*) FROM im_messages t WHERE t.room=c.id AND t.seq>m.last_read AND t.seq>=m.visible_from
         AND NOT t.withdrawn AND NOT (t.author_kind='user' AND t.author=m.member)
-        AND (t.task IS NULL OR ?3)) FROM im_rooms c JOIN im_members m ON m.room=c.id AND m.member=?2 WHERE c.id=?1",
+        AND (?3 OR t.id NOT IN im_restricted)) FROM im_rooms c JOIN im_members m ON m.room=c.id AND m.member=?2 WHERE c.id=?1",
         params![r,a.user,acc.internal],|row|Ok(json!({
             "id":r,"name":row.get::<_,String>(0)?,"kind":row.get::<_,String>(1)?,
             "owner_id":row.get::<_,String>(2)?,"external":row.get::<_,String>(3)?,
@@ -272,7 +272,8 @@ async fn update(
     Json(p): Json<Settings>,
 ) -> Reply {
     team.tx(&a, |db| {
-        manage(db, &a, &r, p.version)?;
+        let previous_access = manage(db, &a, &r, p.version)?;
+        let mut widen = p.allow_model == Some(true) && !previous_access.allow_model;
         if let Some(name) = &p.name {
             if !label(name, 200) {
                 return Err(BAD);
@@ -291,7 +292,17 @@ async fn update(
                 ("full", "notice" | "off") | ("notice", "off")
             ) {
                 channels::leave(db, &r, None)?;
+            } else if next != previous {
+                widen = true;
             }
+        }
+        if widen {
+            db.execute(
+                "INSERT INTO im_model_floor(room,seq) VALUES(?1,?2)
+                ON CONFLICT(room) DO UPDATE SET seq=excluded.seq",
+                params![r, previous_access.seq + 1],
+            )
+            .map_err(sql)?;
         }
         policy(
             db,

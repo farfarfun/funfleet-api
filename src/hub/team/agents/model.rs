@@ -43,10 +43,21 @@ pub(super) async fn request(
     payload: &Value,
     mut preview: impl FnMut(&str) -> Outcome<()>,
 ) -> Outcome<Answer> {
+    let allowed = std::env::var("FUNFLEET_TEAM_MODELS")
+        .or_else(|_| std::env::var("FUNFLEET_TEAM_MODEL"))
+        .unwrap_or_else(|_| "gpt-5.4".into());
+    if !allowed
+        .split(',')
+        .map(str::trim)
+        .any(|name| !name.is_empty() && payload["model"] == name)
+    {
+        return Err("MODEL_NOT_ALLOWED");
+    }
     let url = std::env::var("FUNFLEET_TEAM_MODEL_URL").map_err(|_| "MODEL_DISABLED")?;
     let url = reqwest::Url::parse(&url).map_err(|_| "MODEL_DISABLED")?;
     let local = testing && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
-    if (!local && url.scheme() != "https")
+    if (testing && !local)
+        || (!local && url.scheme() != "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()

@@ -14,23 +14,26 @@ struct Audience {
     lower: i64,
     private: bool,
     internal: bool,
+    members_only: bool,
     project: Option<String>,
 }
 
 impl Audience {
     fn load(db: &Connection, a: &Actor, r: &str) -> Res<Self> {
         let acc = im::access(db, a, r)?;
-        let (lower,people,outsiders,external):(i64,i64,i64,String)=db.query_row(
-            "SELECT max(m.visible_from),sum(m.kind='user'),sum(m.kind='user' AND (m.guest OR p.role IS NULL
-            OR p.role NOT IN('owner','admin','developer') OR s.role IS NULL OR s.role='guest' OR u.enabled=0)),c.external
+        let (lower,people,outsiders,external,guests):(i64,i64,i64,String,i64)=db.query_row(
+            "SELECT max(max(m.visible_from),coalesce((SELECT seq FROM im_model_floor WHERE room=?1),1)),sum(m.kind='user'),sum(m.kind='user' AND (m.guest OR p.role IS NULL
+            OR p.role NOT IN('owner','admin','developer') OR s.role IS NULL OR s.role='guest' OR u.enabled=0)),c.external,
+            sum(m.kind='user' AND (m.guest OR s.role IS NULL OR s.role='guest' OR u.enabled=0))
             FROM im_members m JOIN im_rooms c ON m.room=c.id LEFT JOIN project_members p ON p.user=m.member AND p.project=c.project
             LEFT JOIN space_members s ON s.user=m.member AND s.space=c.space LEFT JOIN users u ON u.id=m.member
             WHERE m.room=?1 AND m.active GROUP BY c.external",[r],
-            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(sql)?;
+            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).map_err(sql)?;
         Ok(Self {
             lower,
             private: acc.direct && people == 1 && external == "off",
             internal: acc.internal && outsiders == 0 && external == "off",
+            members_only: guests == 0,
             project: acc.project,
         })
     }
@@ -41,7 +44,7 @@ impl Audience {
             Some("project") => {
                 self.internal && item["project_id"].as_str() == self.project.as_deref()
             }
-            Some("space") => true,
+            Some("space") => self.members_only || item["builtin"] == true,
             _ => false,
         }
     }
@@ -78,6 +81,7 @@ pub(super) struct Prepared {
     pub(super) documents: Vec<Value>,
     pub(super) memories: Vec<Value>,
     pub(super) lower: i64,
+    pub(super) internal: bool,
 }
 
 pub(super) fn load(
@@ -87,6 +91,27 @@ pub(super) fn load(
     entry: &Value,
     text: &str,
     requested: &[String],
+) -> Res<Prepared> {
+    prepare(db, a, r, entry, text, requested, true)
+}
+
+pub(super) fn execution_documents(
+    db: &Connection,
+    a: &Actor,
+    r: &str,
+    entry: &Value,
+) -> Res<Vec<Value>> {
+    Ok(prepare(db, a, r, entry, "", &[], false)?.documents)
+}
+
+fn prepare(
+    db: &Connection,
+    a: &Actor,
+    r: &str,
+    entry: &Value,
+    text: &str,
+    requested: &[String],
+    include_facts: bool,
 ) -> Res<Prepared> {
     let audience = Audience::load(db, a, r)?;
     if !audience.accepts(entry) {
@@ -135,21 +160,26 @@ pub(super) fn load(
         return Err(SKILL);
     }
     let agent = entry["id"].as_str().ok_or(INTERNAL)?;
-    let memories = memory::select(
-        db,
-        a,
-        r,
-        agent,
-        text,
-        audience.lower,
-        audience.private,
-        audience.internal,
-    )?;
+    let memories = if include_facts {
+        memory::select(
+            db,
+            a,
+            r,
+            agent,
+            text,
+            audience.lower,
+            audience.private,
+            audience.internal,
+        )?
+    } else {
+        Vec::new()
+    };
     Ok(Prepared {
         skills,
         documents,
         memories,
         lower: audience.lower,
+        internal: audience.internal,
     })
 }
 

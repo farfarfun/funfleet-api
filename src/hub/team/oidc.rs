@@ -12,13 +12,13 @@ const CALLBACK: &str = "/api/v2/auth/oidc/callback";
 const LIFE: i64 = 900;
 
 pub(super) struct Config {
-    issuer: String,
+    pub(super) issuer: String,
     client: String,
     secret: String,
     bootstrap: Option<String>,
 }
 impl Config {
-    pub(super) fn load(testing: bool, owner: &Hub) -> Result<Self, Error> {
+    pub(super) fn load(testing: bool, registry: &HashMap<String, Arc<Hub>>) -> Result<Self, Error> {
         let issuer = env::var("FUNFLEET_OIDC_ISSUER").unwrap_or_else(|_| CASDOOR.into());
         let u = reqwest::Url::parse(&issuer)?;
         if if testing {
@@ -35,9 +35,9 @@ impl Config {
         let bootstrap = env::var("FUNFLEET_TEAM_BOOTSTRAP").ok();
         if !valid_name(&client, 256)
             || secret.len() < 16
-            || bootstrap.as_ref().is_some_and(|s| {
-                s.len() < 32 || s == &secret || s == &owner.token || owner.runners.contains_key(s)
-            })
+            || bootstrap
+                .as_ref()
+                .is_some_and(|s| s.len() < 32 || s == &secret || registry.contains_key(s))
         {
             return Err("invalid client or reused team bootstrap".into());
         }
@@ -239,6 +239,10 @@ impl Team {
             || path.starts_with("/api/v2/invitations")
             || path.starts_with("/api/v2/channels")
             || path.starts_with("/api/v2/tasks")
+            || path.starts_with("/api/v2/skills")
+            || path.starts_with("/api/v2/agents")
+            || path.starts_with("/api/v2/roles")
+            || path.starts_with("/api/v2/memories")
             || path.starts_with("/api/v2/proposals")
             || path.starts_with("/api/v2/spaces")
             || path.starts_with("/api/v2/legacy");

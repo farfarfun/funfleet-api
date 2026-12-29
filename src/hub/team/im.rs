@@ -85,6 +85,7 @@ pub(super) fn agent_reply(
     text: &str,
     topic: &str,
     trigger: &str,
+    internal: bool,
 ) -> Res<Value> {
-    messages::reply(db, r, agent, key, text, topic, trigger)
+    messages::reply(db, r, agent, key, text, topic, trigger, internal)
 }

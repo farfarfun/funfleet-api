@@ -164,3 +164,21 @@ pub(super) fn snapshot(db: &Connection, a: &Actor, r: &str, agent: &str) -> Res<
         "model":entry["model"],"generation":generation}),
     )
 }
+
+/// Runtime-only payload for an explicitly approved project task. Never persist
+/// it in a task card, channel queue, activity log or public preview.
+pub(super) fn execution(db: &Connection, a: &Actor, r: &str, agent: &str) -> Res<Value> {
+    if !im::access(db, a, r)?.internal {
+        return Err(DENIED);
+    }
+    let mut result = snapshot(db, a, r, agent)?;
+    let entry = published(db, a, agent, "agent", None)?;
+    let documents = context::execution_documents(db, a, r, &entry)?;
+    result["persona"] = entry["persona"].clone();
+    result["rules"] = entry["rules"].clone();
+    result["skills"] = json!(documents);
+    if result.to_string().len() > 32 * 1024 {
+        return Err(BUSY);
+    }
+    Ok(result)
+}
