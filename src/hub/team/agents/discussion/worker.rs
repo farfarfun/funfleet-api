@@ -64,6 +64,38 @@ struct Job {
     manual: Vec<String>,
     internal: bool,
     supplements: Vec<Contribution>,
+    candidates: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invitation {
+    agents: Vec<String>,
+}
+
+// A project owner can see more catalog entries than a mixed audience may use.
+// Filter before sending candidate IDs to the host, and bind the permitted
+// IDs and versions to this proposal rather than trusting the model's list.
+fn eligible(
+    db: &Connection,
+    a: &Actor,
+    room: &str,
+    host: &str,
+    manual: &[String],
+) -> Res<Vec<Step>> {
+    let mut candidates = Vec::new();
+    for id in participants(db, a, room)? {
+        if id == host {
+            continue;
+        }
+        let entry = published(db, a, &id, "agent", None)?;
+        match context::prepare(db, a, room, &entry, "", manual, false) {
+            Ok(_) => candidates.push(step(db, a, room, &id, "speak")?),
+            Err(error) if error.is_server_error() => return Err(error),
+            Err(_) => continue,
+        }
+    }
+    Ok(candidates)
 }
 
 pub(super) fn start(team: Arc<Team>) {
@@ -195,12 +227,17 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
         .unwrap_or_else(|| {
             std::env::var("FUNFLEET_TEAM_MODEL").unwrap_or_else(|_| "gpt-5.4".into())
         });
+    let candidates = if step.role == "invite" {
+        eligible(db, &a, &r, &step.agent, &manual)?
+    } else {
+        Vec::new()
+    };
     let instruction = match step.role.as_str() {
         "invite" => format!(
             "Propose at most two participants from {:?}. Reply only JSON {{\"agents\":[\"id\"]}}.",
-            participants(db, &a, &r)?
-                .into_iter()
-                .filter(|id| id != &step.agent)
+            candidates
+                .iter()
+                .map(|item| &item.agent)
                 .collect::<Vec<_>>()
         ),
         "summary" => "Summarize this discussion, noting unresolved points.".into(),
@@ -316,6 +353,7 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
         manual,
         internal: context.internal,
         supplements,
+        candidates,
     })
 }
 
@@ -429,18 +467,26 @@ fn finish(db: &Connection, job: &Job, answer: &model::Answer) -> Res<()> {
     let speaker = &job.plan[job.index];
     let mut plan = job.plan.clone();
     if speaker.role == "invite" {
-        let proposal: Value = serde_json::from_str(&answer.text).map_err(|_| BAD)?;
-        let proposed = proposal["agents"].as_array().ok_or(BAD)?;
-        if proposed.len() > 2 {
+        let proposal: Invitation = serde_json::from_str(&answer.text).map_err(|_| BAD)?;
+        if proposal.agents.len() > 2 {
             return Err(BAD);
         }
+        let available = eligible(db, &a, &job.r, &speaker.agent, &job.manual)?;
         let mut seen = HashSet::new();
-        for id in proposed {
-            let id = id.as_str().ok_or(BAD)?;
-            if id == speaker.agent || !seen.insert(id) {
+        for id in proposal.agents {
+            let invited = job
+                .candidates
+                .iter()
+                .find(|item| item.agent == id)
+                .ok_or(BAD)?;
+            if !available
+                .iter()
+                .any(|item| item.agent == id && item.version == invited.version)
+                || !seen.insert(id)
+            {
                 return Err(BAD);
             }
-            plan.push(step(db, &a, &job.r, id, "speak").map_err(|_| BAD)?);
+            plan.push(invited.clone());
         }
         plan.push(Step {
             role: "summary".into(),

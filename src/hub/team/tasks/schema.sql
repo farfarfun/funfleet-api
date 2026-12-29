@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS team_proposals(
     id TEXT PRIMARY KEY,space TEXT NOT NULL,user TEXT NOT NULL,
     request TEXT NOT NULL CHECK(json_valid(request)),fingerprint TEXT NOT NULL,source_digest TEXT,
-    version INTEGER NOT NULL DEFAULT 1, expires INTEGER NOT NULL
+    agent_snapshot TEXT,version INTEGER NOT NULL DEFAULT 1, expires INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS team_tasks(
     generation INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,

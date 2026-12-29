@@ -16,6 +16,12 @@ fn completed(response: &Value) -> Outcome<Answer> {
         match item["type"].as_str() {
             Some("reasoning") => continue,
             Some("message") if item["role"] == "assistant" => {
+                if item
+                    .get("status")
+                    .is_some_and(|status| status != "completed")
+                {
+                    return Err("INCOMPLETE");
+                }
                 for part in item["content"].as_array().ok_or("INCOMPLETE")? {
                     if part["type"] != "output_text" {
                         return Err("UNSAFE_OUTPUT");
@@ -168,6 +174,9 @@ mod tests {
             .unwrap()
             .push(json!({"type":"function_call"}));
         assert!(matches!(completed(&value), Err("UNSAFE_OUTPUT")));
+        let mut value = response();
+        value["output"][1]["status"] = json!("in_progress");
+        assert!(matches!(completed(&value), Err("INCOMPLETE")));
         let mut value = response();
         value["status"] = json!("incomplete");
         assert!(matches!(completed(&value), Err("INCOMPLETE")));

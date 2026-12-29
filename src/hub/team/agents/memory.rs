@@ -181,6 +181,49 @@ fn valid_fact(text: &str, expires: Option<i64>) -> bool {
         && expires.is_none_or(|time| time > now())
 }
 
+// Reviewers still need to inspect the proposed summary. Reject common pasted
+// credential assignments even if quoting or whitespace obscures the field.
+fn sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(*c, '"' | '\''))
+        .collect();
+    if ["https://", "http://", "-----begin"]
+        .iter()
+        .any(|pattern| compact.contains(pattern))
+        || lower.split_whitespace().any(|word| word == "bearer")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|word| word.starts_with("sk-"))
+    {
+        return true;
+    }
+    [
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "apikey",
+        "client_secret",
+        "clientsecret",
+        "token",
+        "authorization",
+        "private_key",
+        "secret",
+        "口令",
+        "密码",
+        "密钥",
+        "令牌",
+    ]
+    .iter()
+    .any(|field| {
+        compact
+            .match_indices(*field)
+            .any(|(start, _)| compact[start + field.len()..].starts_with(['=', ':', '：']))
+    })
+}
+
 async fn create(State(team): State<Arc<Team>>, a: Actor, Json(input): Json<Input>) -> Reply {
     team.tx(&a, |db| {
         if a.role == "guest" {
@@ -317,18 +360,7 @@ async fn update(
             "reject" if reviewer && f.status == "pending" => ("rejected", None),
             "approve" if reviewer && f.status == "pending" => {
                 let checked = change.text.as_deref().ok_or(BAD)?;
-                if !valid_fact(checked, change.expires)
-                    || [
-                        "bearer ",
-                        "sk-",
-                        "password=",
-                        "https://",
-                        "http://",
-                        "-----begin ",
-                    ]
-                    .iter()
-                    .any(|pattern| checked.to_ascii_lowercase().contains(pattern))
-                {
+                if !valid_fact(checked, change.expires) || sensitive(checked) {
                     return Err(BAD);
                 }
                 ("active", Some(checked))

@@ -95,16 +95,7 @@ pub(super) fn load(
     prepare(db, a, r, entry, text, requested, true)
 }
 
-pub(super) fn execution_documents(
-    db: &Connection,
-    a: &Actor,
-    r: &str,
-    entry: &Value,
-) -> Res<Vec<Value>> {
-    Ok(prepare(db, a, r, entry, "", &[], false)?.documents)
-}
-
-fn prepare(
+pub(super) fn prepare(
     db: &Connection,
     a: &Actor,
     r: &str,

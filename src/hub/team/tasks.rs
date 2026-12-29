@@ -15,6 +15,13 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         db.execute_batch("ALTER TABLE team_proposals ADD COLUMN source_digest TEXT;
             UPDATE team_proposals SET expires=0")?;
     }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_proposals') WHERE name='agent_snapshot')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE team_proposals ADD COLUMN agent_snapshot TEXT")?;
+    }
     Ok(())
 }
 pub(super) fn routes() -> Router<Arc<Team>> {
@@ -49,6 +56,8 @@ struct Plan {
     project: String,
     resource: String,
     agent: String,
+    #[serde(default)]
+    skills: Vec<String>,
     path: String,
     action: String,
     instruction: String,
@@ -100,7 +109,8 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
         .optional()
         .map_err(sql)?
         .ok_or(MISSING)?;
-    let mut agent = agents::execution(db, a, &p.room, &p.agent)?;
+    let (mut agent, bindings) =
+        agents::execution(db, a, &p.room, &p.agent, &p.instruction, &p.skills)?;
     if agent["engine"] != "codex" {
         return Err(FORBIDDEN);
     }
@@ -127,13 +137,7 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
     let map = public.as_object_mut().ok_or(INTERNAL)?;
     map.remove("persona");
     map.remove("rules");
-    for doc in map
-        .get_mut("skills")
-        .and_then(Value::as_array_mut)
-        .ok_or(INTERNAL)?
-    {
-        doc.as_object_mut().ok_or(INTERNAL)?.remove("text");
-    }
+    public["skills"] = Value::Array(bindings);
     let preview = json!({"room":p.room,"project":p.project,"sources":sources,"agent":public,
         "resource":{"id":p.resource,"machine":machine,"root":root},"action":p.action,"path":p.path,
         "instruction":p.instruction,"budget":p.budget,"recipient":p.recipient,"user":a.user});
@@ -172,6 +176,7 @@ async fn propose(State(team): State<Arc<Team>>, a: Actor, Json(plan): Json<Plan>
         || plan.instruction.len() > 8192
         || plan.instruction.contains('\0')
         || plan.messages.len() > 32
+        || plan.skills.len() > 16
     {
         return Err(BAD);
     }
@@ -182,8 +187,10 @@ async fn propose(State(team): State<Arc<Team>>, a: Actor, Json(plan): Json<Plan>
             SELECT 1 FROM team_tasks WHERE proposal=team_proposals.id)",[]).map_err(sql)?;
         let count:i64=db.query_row("SELECT count(*) FROM team_proposals WHERE user=?1 AND expires>unixepoch()",[&a.user],|r|r.get(0)).map_err(sql)?;
         if count>=60{return Err(StatusCode::TOO_MANY_REQUESTS);}
-        db.execute("INSERT INTO team_proposals(id,space,user,request,fingerprint,expires,source_digest) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![key,a.space,a.user,json!(plan).to_string(),scope.fingerprint,expires,digest(&scope.preview["sources"].to_string())]).map_err(sql)?;
+        db.execute("INSERT INTO team_proposals(id,space,user,request,fingerprint,expires,source_digest,agent_snapshot)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![key,a.space,a.user,json!(plan).to_string(),scope.fingerprint,expires,
+                digest(&scope.preview["sources"].to_string()),scope.preview["agent"].to_string()]).map_err(sql)?;
         audit(db,&a,"proposal.preview",&key)?;
         scope.preview["id"]=json!(key);
         scope.preview["version"]=json!(1);
@@ -401,14 +408,18 @@ impl Task {
                     out["sources"] = json!(rows);
                     out["resource"]=db.query_row("SELECT id,machine,root FROM project_resources WHERE id=?1",[&p.resource],
                         |r|Ok(json!({"id":r.get::<_,String>(0)?,"machine":r.get::<_,String>(1)?,"root":r.get::<_,String>(2)?}))).map_err(sql)?;
-                    let result: Option<String> = db
+                    let (result, snapshot): (Option<String>, Option<String>) = db
                         .query_row(
-                            "SELECT result FROM team_tasks WHERE id=?1",
+                            "SELECT t.result,p.agent_snapshot FROM team_tasks t
+                             JOIN team_proposals p ON t.proposal=p.id WHERE t.id=?1",
                             [&self.id],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .map_err(sql)?;
                     out["result"] = json!(result);
+                    if let Some(raw) = snapshot {
+                        out["agent_snapshot"] = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
+                    }
                     if self.user == a.user && self.state == "waiting" {
                         let pending=query(db,"SELECT json_object('id',id,'digest',digest,'operation',json(operation),'expires',expires)
                             FROM task_approvals WHERE task=?1 AND status='pending' AND expires>unixepoch()",[&self.id])?;
