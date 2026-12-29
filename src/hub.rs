@@ -2432,6 +2432,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 29 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN launch_plan INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=30; COMMIT;")?;
     }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS codex_starts(machine TEXT NOT NULL,request TEXT NOT NULL,thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,options TEXT NOT NULL,PRIMARY KEY(machine,request));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_continuations(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS optional_questions(task TEXT REFERENCES sessions(id) ON DELETE CASCADE,key TEXT,details TEXT NOT NULL,PRIMARY KEY(task,key));")?;
@@ -2786,6 +2787,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/runner/import-images",post(import::ingest))
         .route("/api/v1/runner/import-workspace", post(import::ingest))
         .route("/api/v1/runner", get(machine::status))
+        .route("/api/v1/codex", post(machine::codex_start))
+        .route("/api/v1/codex/resume", get(control::codex_resume))
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
         .route("/api/v1/poll", post(poll))

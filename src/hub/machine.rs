@@ -221,6 +221,32 @@ struct Spawn {
     parent_session_id: Option<String>,
 }
 
+pub(super) async fn codex_start(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let machine = control::machine(&hub, &h)?;
+    let key = h
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|id| history::local_id(Agent::Codex, id))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let signature = body.to_string();
+    let input: Spawn = serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if input.agent.as_deref() != Some("codex") || input.parent_session_id.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    reserve(
+        &hub,
+        machine.clone(),
+        input,
+        Value::Null,
+        Some((key, &signature)),
+    )
+}
+
 pub(super) async fn spawn(
     Tenant(hub): Tenant,
     h: HeaderMap,
@@ -248,7 +274,7 @@ pub(super) async fn spawn(
     } else {
         Value::Null
     };
-    match reserve(&hub, machine, input, defaults) {
+    match reserve(&hub, machine, input, defaults, None) {
         Ok(result) => Ok((StatusCode::OK, result)),
         Err(StatusCode::CONFLICT) => Ok((
             StatusCode::OK,
@@ -260,7 +286,13 @@ pub(super) async fn spawn(
     }
 }
 
-fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
+fn reserve(
+    hub: &Hub,
+    machine: String,
+    input: Spawn,
+    defaults: Value,
+    retry: Option<(&str, &str)>,
+) -> Reply {
     let bad = StatusCode::BAD_REQUEST;
     let agent: Agent = match input
         .agent
@@ -315,6 +347,14 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     request.launch_plan = launch_plan;
     let mut guard = hub.lock()?;
     let tx = guard.transaction().map_err(|_| INTERNAL)?;
+    if let Some((key, signature)) = retry
+        && let Some((thread, same)) = tx.query_row(
+            "SELECT c.thread,c.options=?3 AND s.archived=0 FROM codex_starts c JOIN sessions s ON s.id=c.thread WHERE c.machine=?1 AND c.request=?2",
+            params![machine,key,signature], |r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))
+        ).optional().map_err(|_|INTERNAL)? {
+        if !same { return Err(StatusCode::CONFLICT); }
+        return Ok(Json(json!({"type":"success","sessionId":thread})));
+    }
     let (online,allowed,available):(bool,bool,bool)=tx.query_row(
         "SELECT seen>=unixepoch()-15,?2 IN (SELECT value FROM json_each(workspaces)),?3 IN (SELECT value FROM json_each(agents))
          FROM machines WHERE name=?1",params![machine,input.directory,agent.name()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
@@ -351,6 +391,13 @@ fn reserve(hub: &Hub, machine: String, input: Spawn, defaults: Value) -> Reply {
     // Validate against the same live machine and options as a normal task.
     // The empty root never enters the dispatch queue outside this transaction.
     let _ = enqueue(hub, &tx, request)?;
+    if let Some((key, signature)) = retry {
+        tx.execute(
+            "INSERT INTO codex_starts(machine,request,thread,options) VALUES(?1,?2,?3,?4)",
+            params![machine, key, id, signature],
+        )
+        .map_err(|_| INTERNAL)?;
+    }
     tx.execute("UPDATE sessions SET state='waiting',leader=(SELECT coalesce(leader,id) FROM sessions WHERE id=?2 AND thread=id AND archived=0 AND id!=?1) WHERE id=?1",params![id,input.parent_session_id]).map_err(|_|INTERNAL)?;
     tx.execute("INSERT INTO session_config SELECT id,model,effort FROM sessions WHERE id=?1 AND (model IS NOT NULL OR effort IS NOT NULL)",[&id]).map_err(|_|INTERNAL)?;
     if plan {

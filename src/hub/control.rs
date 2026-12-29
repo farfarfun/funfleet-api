@@ -21,6 +21,53 @@ pub(super) fn check(db: &Connection, id: &str, presented: Option<&str>) -> Resul
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CodexResume {
+    native: Option<String>,
+    #[serde(default)]
+    last: bool,
+    #[serde(default)]
+    all: bool,
+}
+
+pub(super) async fn codex_resume(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Query(q): Query<CodexResume>,
+) -> Reply {
+    hub.authorize(&h)?;
+    let runner = machine(&hub, &h)?;
+    if q.last == q.native.is_some()
+        || q.all && !q.last
+        || q.native
+            .as_deref()
+            .is_some_and(|id| !history::local_id(Agent::Codex, id))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = hub.lock()?;
+    let mut rows = query(&db, "SELECT json_object('sessionId',r.id,
+        'busy',EXISTS(SELECT 1 FROM sessions WHERE thread=r.id AND state IN ('queued','running')) OR
+          EXISTS(SELECT 1 FROM terminal_control WHERE thread=r.id AND expires>unixepoch()),
+        'available',EXISTS(SELECT 1 FROM machines m WHERE m.name=r.machine AND m.seen>=unixepoch()-15
+          AND r.workspace IN (SELECT value FROM json_each(m.workspaces)) AND 'codex' IN (SELECT value FROM json_each(m.agents))))
+        FROM sessions r LEFT JOIN codex_continuations c ON c.thread=r.id
+        WHERE r.id=r.thread AND r.archived=0 AND r.machine=?1 AND r.agent='codex' AND r.native IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=r.id)
+          AND iif(?2 IS NULL, ?3 OR r.workspace='default', r.native=?2 OR c.native=?2)
+        ORDER BY (SELECT max(rowid) FROM sessions WHERE thread=r.id) DESC LIMIT ?4",
+        params![runner,q.native,q.all,if q.last {1} else {2}])?;
+    if rows.len() > 1 {
+        return Err(StatusCode::CONFLICT);
+    }
+    let row = rows.pop().ok_or(StatusCode::NOT_FOUND)?;
+    if row["busy"] != 0 || row["available"] != 1 {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(json!({"sessionId":row["sessionId"]})))
+}
+
 pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<String>) -> Reply {
     hub.authorize(&h)?;
     let runner = machine(&hub, &h)?;
@@ -31,7 +78,9 @@ pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap, Path(thread): Path<
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if db.execute("INSERT OR REPLACE INTO terminal_control(thread,ticket,expires)
-       SELECT id,?1,unixepoch()+30 FROM sessions WHERE thread=id AND id=?2 AND archived=0 AND machine=?3 AND (native IS NOT NULL OR state='running')",
+       SELECT id,?1,unixepoch()+30 FROM sessions WHERE thread=id AND id=?2 AND archived=0 AND machine=?3
+       AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=?2)
+       AND (native IS NOT NULL OR state='running' OR (agent='codex' AND state='waiting'))",
         params![id,thread,runner]).map_err(|_|INTERNAL)?==0{return Err(StatusCode::CONFLICT);}
     if existing.is_none() {
         let mut frames = hub.screens.lock().map_err(|_| INTERNAL)?;
@@ -249,7 +298,7 @@ pub(super) async fn view(
     Ok(([("cache-control", "no-store")], Json(body)))
 }
 
-fn machine<'a>(hub: &'a Hub, h: &HeaderMap) -> Result<&'a String, StatusCode> {
+pub(super) fn machine<'a>(hub: &'a Hub, h: &HeaderMap) -> Result<&'a String, StatusCode> {
     h.get("x-funfleet-runner")
         .and_then(|v| v.to_str().ok())
         .and_then(|t| hub.runners.get(t))
