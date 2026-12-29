@@ -28,6 +28,7 @@ mod translation;
 mod uploads;
 mod voice;
 mod web_push;
+mod writes;
 use super::*;
 use axum::{
     Json, Router,
@@ -2432,6 +2433,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 29 {
         db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE sessions ADD COLUMN launch_plan INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=30; COMMIT;")?;
     }
+    writes::init(&db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_starts(machine TEXT NOT NULL,request TEXT NOT NULL,thread TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,options TEXT NOT NULL,PRIMARY KEY(machine,request));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS codex_continuations(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,machine TEXT NOT NULL,native TEXT,UNIQUE(machine,native));")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS imported(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);")?;
@@ -2770,6 +2772,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/events", get(events))
         .route("/api/events",get(sync::events))
         .route("/api/visibility",post(sync::visibility))
+        .route("/api/v2/writes",post(writes::request))
+        .route("/api/v2/writes/{id}",get(writes::get_task).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/v2/writes/{id}/approve",post(writes::approve))
         .route("/api/v1/fleet", get(snapshot))
         .route("/api/v1/sessions", post(create).layer(axum::extract::DefaultBodyLimit::max((4*uploads::inline_bytes().div_ceil(3)+131072).max(2097152))))
         .route("/api/v1/machines/{name}/project", post(inspect))
