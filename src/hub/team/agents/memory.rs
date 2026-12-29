@@ -190,7 +190,7 @@ fn valid_fact(text: &str, expires: Option<i64>) -> bool {
 
 // Reviewers still need to inspect the proposed summary. Reject common pasted
 // credential assignments even if quoting or whitespace obscures the field.
-fn sensitive(text: &str) -> bool {
+pub(super) fn sensitive(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let compact: String = lower
         .chars()

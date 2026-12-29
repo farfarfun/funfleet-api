@@ -21,6 +21,7 @@ pub(super) fn routes() -> Router<Arc<Team>> {
             .route(&format!("{path}/{{id}}"), get(detail).patch(update))
             .route(&format!("{path}/{{id}}/versions"), get(versions))
             .route(&format!("{path}/{{id}}/action"), post(action))
+            .route(&format!("{path}/{{id}}/export"), post(export))
             .layer(Extension(kind));
         router = router.merge(api);
     }
@@ -746,6 +747,66 @@ fn references(db: &Connection, a: &Actor, key: &str) -> Res<Vec<Value>> {
     Ok(list)
 }
 
+// The editor exchanges text files only. Never serialize the whole version:
+// that would also export owners, related projects, engine and Skill bindings.
+fn documents(kind: Kind, body: &Value) -> Res<Vec<(&str, &str)>> {
+    if kind.0 == "skill" {
+        let mut files = vec![("SKILL.md", body["content"].as_str().ok_or(INTERNAL)?)];
+        if let Some(resources) = body["files"].as_array() {
+            for file in resources {
+                files.push((
+                    file["path"].as_str().ok_or(INTERNAL)?,
+                    file["content"].as_str().ok_or(INTERNAL)?,
+                ));
+            }
+        }
+        return Ok(files);
+    }
+    Ok(vec![
+        ("IDENTITY.md", body["name"].as_str().ok_or(INTERNAL)?),
+        ("SOUL.md", body["persona"].as_str().unwrap_or_default()),
+        ("AGENTS.md", body["rules"].as_str().unwrap_or_default()),
+    ])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    version: i64,
+}
+
+async fn export(
+    State(team): State<Arc<Team>>,
+    a: Actor,
+    Extension(kind): Extension<Kind>,
+    Path(key): Path<String>,
+    Json(input): Json<Export>,
+) -> Reply {
+    team.tx(&a, |db| {
+        require_recent(db, &a)?;
+        let asset = Asset::get(db, &a, &key, kind)?;
+        if asset.builtin || asset.owner != a.user {
+            return Err(DENIED);
+        }
+        let mut body = asset.body(db, &a, input.version)?;
+        if kind.0 == "skill" {
+            // Check the current resource and path restrictions even for old versions.
+            import::validate(&mut body)?;
+        }
+        let mut files = Vec::new();
+        for (path, text) in documents(kind, &body)? {
+            if memory::sensitive(text) || memory::sensitive(path) {
+                return Err(DENIED);
+            }
+            files.push(json!({"path":path,"content":text}));
+        }
+        audit(db, &a, "asset.export", &format!("{key}/{}", input.version))?;
+        Ok(Json(
+            json!({"id":key,"version":input.version,"files":files}),
+        ))
+    })
+}
+
 async fn versions(
     State(team): State<Arc<Team>>,
     a: Actor,
@@ -761,6 +822,13 @@ async fn versions(
         let mut items=Vec::new();
         for version in rows{
             let mut body=asset.body(db,&a,version.map_err(sql)?)?;
+            let mut manifest = Vec::new();
+            for (path,text) in documents(kind,&body)? {
+                let hash=ring::digest::digest(&ring::digest::SHA256,text.as_bytes()).as_ref().iter()
+                    .map(|byte| format!("{byte:02x}")).collect::<String>();
+                manifest.push(json!({"path":path,"bytes":text.len(),"sha256":hash}));
+            }
+            body["file_manifest"]=json!(manifest);
             if let Some(map)=body.as_object_mut(){map.remove("files");}
             items.push(body);
         }
