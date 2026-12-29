@@ -36,9 +36,9 @@ pub(super) fn start(team: Arc<Team>) {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Limits {
-    budget:Option<i64>,
-    max_calls:Option<i64>,
-    timeout:Option<i64>,
+    budget: Option<i64>,
+    max_calls: Option<i64>,
+    timeout: Option<i64>,
 }
 
 pub(super) fn mentioned(
@@ -48,9 +48,9 @@ pub(super) fn mentioned(
     mid: &str,
     agents: &[String],
     skills: &[String],
-    limits:&Limits,
+    limits: &Limits,
 ) -> Res<()> {
-    discussion::mentioned(db, a, r, mid, agents, skills,limits)
+    discussion::mentioned(db, a, r, mid, agents, skills, limits)
 }
 
 pub(super) fn interrupt(db: &Connection, r: &str, reason: &str) -> Res<()> {

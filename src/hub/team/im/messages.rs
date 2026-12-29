@@ -33,6 +33,8 @@ struct Message {
     #[serde(default)]
     skills: Vec<String>,
     generation: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<agents::Limits>,
 }
 
 fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<Option<Value>> {
@@ -243,8 +245,16 @@ fn post_human(db: &Connection, a: &Actor, r: &str, origin: &str, mut m: Message)
         attachments::bind(db, r, a, acc.generation, &mid, &m.attachments)?;
         enqueue(db, r, &mid)?;
         if !agents.is_empty() {
-            agents::mentioned(db, a, r, &mid, &agents, &m.skills)?;
-        } else if !m.skills.is_empty() {
+            agents::mentioned(
+                db,
+                a,
+                r,
+                &mid,
+                &agents,
+                &m.skills,
+                &m.limits.unwrap_or_default(),
+            )?;
+        } else if !m.skills.is_empty() || m.limits.is_some() {
             return Err(BAD);
         }
     }
@@ -571,7 +581,7 @@ async fn receipt(
         }
         let last = acc.last_read.max(p.seq);
         db.execute(
-            "UPDATE im_members SET last_read=?3 WHERE room=?1 AND member=?2",
+            "UPDATE im_members SET last_read=?3 WHERE room=?1 AND member=?2 AND last_read<?3",
             params![r, a.user, last],
         )
         .map_err(sql)?;

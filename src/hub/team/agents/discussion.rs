@@ -213,16 +213,16 @@ pub(super) fn mentioned(
     mid: &str,
     agents: &[String],
     skills: &[String],
-    limits:&Limits,
+    limits: &Limits,
 ) -> Res<()> {
     let p = Request {
         conversation_id: r.into(),
         trigger_id: mid.into(),
         mode: "mention".into(),
         skills: skills.to_vec(),
-        budget:limits.budget,
-        max_calls:limits.max_calls,
-        timeout:limits.timeout,
+        budget: limits.budget,
+        max_calls: limits.max_calls,
+        timeout: limits.timeout,
         ..Default::default()
     };
     schedule(db, a, &p, Some(agents)).map(|_| ())
