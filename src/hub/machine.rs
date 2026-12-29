@@ -377,6 +377,12 @@ pub(super) async fn agent_models(
     uri: axum::http::Uri,
 ) -> Reply {
     hub.authorize(&h)?;
+    let variants = uri.path().ends_with("/opencode-model-variants");
+    let field = if variants {
+        "variants"
+    } else {
+        "availableModels"
+    };
     let kind = match uri.path().rsplit('/').next() {
         Some("claude-models") => "claude",
         Some("pi-models") => "pi",
@@ -385,7 +391,7 @@ pub(super) async fn agent_models(
         Some("agy-models") => "antigravity",
         Some("dsh-models") => "dsh",
         Some("kimi-models") => "kimi",
-        Some("opencode-models") => "opencode",
+        Some("opencode-models" | "opencode-model-variants") => "opencode",
         _ => return Err(StatusCode::NOT_FOUND),
     };
     let (name, workspace) = {
@@ -413,7 +419,9 @@ pub(super) async fn agent_models(
         }
         (name, cwd.unwrap_or_default())
     };
-    let cache_key = if matches!(kind, "opencode" | "grok" | "copilot") {
+    let cache_key = if variants {
+        format!("opencode-variants:{workspace}")
+    } else if matches!(kind, "opencode" | "grok" | "copilot") {
         format!("{kind}:{workspace}")
     } else {
         kind.to_owned()
@@ -431,7 +439,7 @@ pub(super) async fn agent_models(
         && !(kind == "antigravity" && query.refresh == Some(true))
     {
         return Ok(Json(
-            json!({"success":true,"availableModels":serde_json::from_str::<Value>(&data).map_err(|_|INTERNAL)?}),
+            json!({"success":true,(field):serde_json::from_str::<Value>(&data).map_err(|_|INTERNAL)?}),
         ));
     }
     let Json(data) = request_inspection(
@@ -443,7 +451,10 @@ pub(super) async fn agent_models(
             "antigravity" => project::View::AgyModels,
             "dsh" => project::View::DshModels,
             "kimi" => project::View::KimiModels,
-            "opencode" => project::View::OpencodeModels { workspace },
+            "opencode" => project::View::OpencodeModels {
+                workspace,
+                variants,
+            },
             "claude" => project::View::ClaudeModels,
             _ => project::View::PiModels,
         },
@@ -452,46 +463,53 @@ pub(super) async fn agent_models(
     if !data.success {
         return Err(StatusCode::BAD_GATEWAY);
     }
-    let models: Vec<Value> = if kind == "opencode" {
-        project::opencode_ids(&data.output)
-            .into_iter()
-            .map(|id| json!({"modelId":id}))
-            .collect()
+    let models = if variants {
+        project::filter_variants(
+            &serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?,
+        )
     } else {
-        let models: Vec<Value> =
-            serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if kind == "copilot" {
-            project::model_aliases(Agent::Copilot, &models)
-        } else if kind == "antigravity" {
-            project::model_aliases(Agent::Antigravity, &models)
-        } else if kind == "dsh" {
-            project::model_aliases(Agent::Dsh, &models)
-        } else if matches!(kind, "kimi" | "grok") {
-            project::model_aliases(
-                if kind == "kimi" {
-                    Agent::Kimi
-                } else {
-                    Agent::Grok
-                },
-                &models,
-            )
-        } else if kind == "claude" {
-            runner::claude_catalog(&models)
+        let models: Vec<Value> = if kind == "opencode" {
+            project::opencode_ids(&data.output)
+                .into_iter()
+                .map(|id| json!({"modelId":id}))
+                .collect()
         } else {
-            let mut models = pi::catalog(&models);
-            for model in &mut models {
-                model["supportedReasoningEfforts"] = json!(pi::levels(model));
+            let models: Vec<Value> =
+                serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if kind == "copilot" {
+                project::model_aliases(Agent::Copilot, &models)
+            } else if kind == "antigravity" {
+                project::model_aliases(Agent::Antigravity, &models)
+            } else if kind == "dsh" {
+                project::model_aliases(Agent::Dsh, &models)
+            } else if matches!(kind, "kimi" | "grok") {
+                project::model_aliases(
+                    if kind == "kimi" {
+                        Agent::Kimi
+                    } else {
+                        Agent::Grok
+                    },
+                    &models,
+                )
+            } else if kind == "claude" {
+                runner::claude_catalog(&models)
+            } else {
+                let mut models = pi::catalog(&models);
+                for model in &mut models {
+                    model["supportedReasoningEfforts"] = json!(pi::levels(model));
+                }
+                models
             }
-            models
-        }
+        };
+        json!(models)
     };
-    if !models.is_empty() {
+    if variants || models.as_array().is_some_and(|m| !m.is_empty()) {
         hub.lock()?
             .execute(
                 "INSERT OR REPLACE INTO agent_catalog VALUES(?1,?2,?3,unixepoch())",
-                params![name, cache_key, json!(models).to_string()],
+                params![name, cache_key, models.to_string()],
             )
             .map_err(|_| INTERNAL)?;
     }
-    Ok(Json(json!({"success":true,"availableModels":models})))
+    Ok(Json(json!({"success":true,(field):models})))
 }

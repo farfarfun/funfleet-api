@@ -2695,6 +2695,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/dsh-models",get(machine::agent_models))
         .route("/api/machines/{id}/kimi-models",get(machine::agent_models))
         .route("/api/sessions/{id}/kimi-models",get(machine::agent_models))
+        .route("/api/machines/{id}/opencode-model-variants",get(machine::agent_models))
         .route("/api/machines/{id}/opencode-models",get(machine::agent_models))
         .route("/api/sessions/{id}/opencode-models",get(machine::agent_models))
         .route("/api/machines/{id}/claude-models",get(machine::agent_models))

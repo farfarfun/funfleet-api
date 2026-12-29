@@ -20,6 +20,8 @@ pub(super) enum View {
     },
     OpencodeModels {
         workspace: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        variants: bool,
     },
     Paths {
         paths: Vec<String>,
@@ -203,7 +205,7 @@ pub(super) async fn read(
     let alias = match &request.view {
         View::CopilotModels { workspace }
         | View::GrokModels { workspace }
-        | View::OpencodeModels { workspace }
+        | View::OpencodeModels { workspace, .. }
         | View::ForkSnapshot { workspace, .. }
         | View::LocalHistory { workspace, .. }
         | View::File { workspace, .. }
@@ -231,7 +233,7 @@ pub(super) async fn read(
         }
         return result;
     }
-    if matches!(request.view, View::OpencodeModels { .. }) {
+    if let View::OpencodeModels { variants, .. } = request.view {
         if agents.contains(&Agent::Opencode)
             && std::env::var("FUNFLEET_PROJECT").as_deref() == Ok("1")
             && std::env::var("FUNFLEET_OPENCODE_MODELS").as_deref() == Ok("1")
@@ -242,11 +244,22 @@ pub(super) async fn read(
                 .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
                 .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
                 .env("NO_COLOR", "1");
+            if variants {
+                cmd.arg("--verbose");
+            }
+            let limit = if variants { 8388608 } else { 196608 };
             if let Ok((true, output)) =
-                funfleet_core::capture(cmd, "", 196608, Duration::from_secs(8)).await
+                funfleet_core::capture(cmd, "", limit, Duration::from_secs(8)).await
             {
-                result.output = opencode_ids(&output).join("\n");
-                result.success = true;
+                result.output = if variants {
+                    json!(opencode_variants(&output)).to_string()
+                } else {
+                    opencode_ids(&output).join("\n")
+                };
+                result.success = result.output.len() <= 196608;
+                if !result.success {
+                    result.output.clear();
+                }
             }
         }
         return result;
@@ -1287,5 +1300,82 @@ fn copilot_config_only_returns_qualified_ids() {
     assert_eq!(
         configured_copilot_models(&config),
         vec![json!({"modelId":"custom/demo"})]
+    );
+}
+
+pub(super) fn filter_variants(map: &Value) -> Value {
+    let mut result = json!({});
+    if let Some(models) = map.as_object() {
+        for (model, variants) in models.iter().take(512) {
+            if !model.contains('/') || !hub::valid_agent_model(Agent::Opencode, model) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            for variant in variants
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if hub::valid_model(variant) && !ids.contains(&variant) {
+                    ids.push(variant);
+                }
+                if ids.len() == 32 {
+                    break;
+                }
+            }
+            if !ids.is_empty() {
+                result[model] = json!(ids);
+            }
+        }
+    }
+    result
+}
+
+// OpenCode prints each provider/model on its own line followed by a pretty-printed object.
+fn opencode_variants(raw: &str) -> Value {
+    let mut map = json!({});
+    let mut lines = raw.lines();
+    while let Some(id) = lines.next() {
+        if !id.contains('/') || !hub::valid_agent_model(Agent::Opencode, id) {
+            continue;
+        }
+        let mut object = String::new();
+        for line in lines.by_ref() {
+            object.push_str(line);
+            object.push('\n');
+            if line == "}" {
+                break;
+            }
+        }
+        if let Ok(model) = serde_json::from_str::<Value>(&object) {
+            map[id] = match &model["variants"] {
+                Value::Object(entries) => json!(entries.keys().collect::<Vec<_>>()),
+                Value::Array(entries) => json!(
+                    entries
+                        .iter()
+                        .filter_map(|v| v["id"].as_str())
+                        .collect::<Vec<_>>()
+                ),
+                _ => continue,
+            };
+        }
+    }
+    filter_variants(&map)
+}
+
+#[test]
+fn opencode_variants_only_returns_valid_ids() {
+    let raw = r#"demo/model
+{
+  "variants": {"high":{"token":"secret"},"bad id":{}}
+}
+demo/next
+{
+  "variants": [{"id":"medium"},{"id":"medium"}]
+}"#;
+    assert_eq!(
+        opencode_variants(raw),
+        json!({"demo/model":["high"],"demo/next":["medium"]})
     );
 }
