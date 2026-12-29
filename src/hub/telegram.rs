@@ -132,8 +132,9 @@ pub(super) fn login(registry: &Registry, raw: &str, bind: Option<&Hub>) -> auth:
     auth::issue(hub, user)
 }
 
-// Telegram executes the method in the webhook response. No outbound bot client is needed.
+// Commands are answered through the webhook response.
 pub(super) async fn webhook(
+    axum::Extension(bot): axum::Extension<Option<Sender>>,
     State(registry): State<Registry>,
     h: HeaderMap,
     Json(update): Json<Value>,
@@ -205,6 +206,17 @@ pub(super) async fn webhook(
         }
         Some("/app") => Some("打开 FunFleet 小程序"),
         Some("/pending") => None,
+        Some("/notify_on")
+            if bot.is_some()
+                && message["text"] == "/notify_on"
+                && message.get("forward_origin").is_none()
+                && message["date"].as_u64().is_some_and(|issued| {
+                    auth::now().is_some_and(|now| issued <= now && now - issued <= 120)
+                }) =>
+        {
+            None
+        }
+        Some("/notify_off") => None,
         Some("/review") if reviews => None,
         _ => return Ok(ignore),
     };
@@ -233,6 +245,25 @@ pub(super) async fn webhook(
         text.to_owned()
     } else {
         let target = bound(&registry, &db, chat)?;
+        if command == Some("/notify_off") {
+            db.execute("DELETE FROM telegram_notices WHERE chat=?1", [chat])
+                .map_err(|_| INTERNAL)?;
+            return Ok(Json(
+                json!({"method":"sendMessage","chat_id":chat,"text":"已关闭任务提醒。"}),
+            ));
+        }
+        if command == Some("/notify_on")
+            && let (Some(hub), Some(bot)) = (target, bot)
+        {
+            db.execute(
+                "INSERT OR REPLACE INTO telegram_notices VALUES(?1,?2,?3)",
+                params![chat, scope(hub), bot.identity],
+            )
+            .map_err(|_| INTERNAL)?;
+            return Ok(Json(
+                json!({"method":"sendMessage","chat_id":chat,"text":"已开启当前空间的完成、审批和问答提醒。发送 /notify_off 关闭。"}),
+            ));
+        }
         drop(db);
         if let Some(query) = callback {
             let id = query["id"]
@@ -346,4 +377,85 @@ fn review_callback(hub: &Hub, chat: i64, data: &str) -> Result<&'static str, Sta
     } else {
         "已拒绝"
     })
+}
+
+#[derive(Clone)]
+pub(super) struct Sender {
+    owner: Arc<Hub>,
+    client: reqwest::Client,
+    endpoint: reqwest::Url,
+    identity: String,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Sender {
+    pub(super) fn configured(owner: Arc<Hub>) -> Result<Option<Self>, Error> {
+        if env::var("FUNFLEET_TELEGRAM_NOTIFICATIONS").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let token = env::var("TELEGRAM_BOT_TOKEN")?;
+        let (id, secret) = token.split_once(':').ok_or("invalid bot token")?;
+        if id.is_empty()
+            || !id.bytes().all(|b| b.is_ascii_digit())
+            || secret.is_empty()
+            || !secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid bot token".into());
+        }
+        let base = match env::var("FUNFLEET_TELEGRAM_LOCAL_PORT") {
+            Ok(port) => format!("http://127.0.0.1:{}", port.parse::<u16>()?),
+            Err(env::VarError::NotPresent) => "https://api.telegram.org".to_string(),
+            Err(e) => return Err(e.into()),
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(6))
+            .build()?;
+        Ok(Some(Self {
+            owner,
+            client,
+            endpoint: reqwest::Url::parse(&format!("{base}/bot{token}/sendMessage"))?,
+            identity: format!("{base}/{id}"),
+            slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        }))
+    }
+
+    pub(super) fn notify(self, hub: &Hub, request: Option<&Ask>) {
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let stamp = scope(hub);
+        let text = match request {
+            Some(a) if a.question => "有新的待回答问题，请打开小程序。",
+            Some(_) => "有新的工具审批，请打开小程序。",
+            None => "任务已完成，请打开小程序查看。",
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let chats = {
+                let Ok(db) = self.owner.db.lock() else { return };
+                let Ok(mut stmt)=db.prepare("SELECT chat FROM telegram_notices n JOIN telegram_bindings b ON b.telegram_id=n.chat AND b.scope=n.scope WHERE n.scope=?1 AND n.bot=?2 LIMIT 32") else{return};
+                let Ok(rows) =
+                    stmt.query_map(params![stamp, self.identity], |r| r.get::<_, i64>(0))
+                else {
+                    return;
+                };
+                rows.flatten().collect::<Vec<_>>()
+            };
+            for chat in chats {
+                let subscribed=self.owner.db.lock().ok().is_some_and(|db|db.query_row("SELECT EXISTS(SELECT 1 FROM telegram_notices WHERE chat=?1 AND scope=?2 AND bot=?3)",params![chat,stamp,self.identity],|r|r.get::<_,bool>(0)).unwrap_or(false));
+                if subscribed {
+                    let _ = self
+                        .client
+                        .post(self.endpoint.clone())
+                        .json(&json!({"chat_id":chat,"text":text,"protect_content":true}))
+                        .send()
+                        .await;
+                }
+            }
+        });
+    }
 }

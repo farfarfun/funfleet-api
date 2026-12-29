@@ -1719,6 +1719,7 @@ async fn request_inspection(
 
 async fn poll(
     axum::Extension(relay): axum::Extension<Option<devices::Relay>>,
+    axum::Extension(bot): axum::Extension<Option<telegram::Sender>>,
     Tenant(hub): Tenant,
     axum::extract::State(registry): axum::extract::State<Registry>,
     h: HeaderMap,
@@ -1775,7 +1776,7 @@ async fn poll(
     } else {
         None
     };
-    let Json(mut response) = dispatch(&hub, name, request, relay)?;
+    let Json(mut response) = dispatch(&hub, name, request, relay, bot)?;
     if (contract.0 && response["agent"] == "claude") || (contract.1 && response["agent"] == "pi") {
         response["summary_contract"] = json!(true);
     }
@@ -1785,7 +1786,13 @@ async fn poll(
     Ok(Json(response))
 }
 
-fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Relay>) -> Reply {
+fn dispatch(
+    hub: &Arc<Hub>,
+    name: &str,
+    request: Poll,
+    relay: Option<devices::Relay>,
+    bot: Option<telegram::Sender>,
+) -> Reply {
     if let Some(id) = &request.supervised_instance
         && (request.parallel != Some(1) || uuid::Uuid::parse_str(id).is_err())
     {
@@ -1982,11 +1989,13 @@ fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Re
         }
         tx.commit().map_err(|_| INTERNAL)?;
         hub.notify();
-        if updated == 1
-            && report.success
-            && let Some(relay) = relay
-        {
-            relay.notify(hub, &db, &report.id, None);
+        if updated == 1 && report.success {
+            if let Some(relay) = relay {
+                relay.notify(hub, &db, &report.id, None);
+            }
+            if let Some(bot) = bot {
+                bot.notify(hub, None);
+            }
         }
         return Ok(Json(Value::Null));
     }
@@ -2037,10 +2046,13 @@ fn dispatch(hub: &Arc<Hub>, name: &str, request: Poll, relay: Option<devices::Re
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 )
                 .map_err(|_| StatusCode::CONFLICT)?;
-            if changed == 1
-                && let Some(relay) = relay
-            {
-                relay.notify(hub, &db, &progress.id, Some(&ask));
+            if changed == 1 {
+                if let Some(relay) = relay {
+                    relay.notify(hub, &db, &progress.id, Some(&ask));
+                }
+                if let Some(bot) = bot {
+                    bot.notify(hub, Some(&ask));
+                }
             }
             return Ok(Json(json!({"key":ask.key,"allow":allow,"answer":answer})));
         }
@@ -2365,7 +2377,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         db.execute_batch("CREATE TABLE IF NOT EXISTS follow_up(id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT OR IGNORE INTO follow_up VALUES(1,'queue');")?;
         github::init(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS pr_awareness(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL); INSERT OR IGNORE INTO pr_awareness VALUES(1,0);")?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_updates(id INTEGER PRIMARY KEY,received INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_notices(chat INTEGER PRIMARY KEY,scope TEXT NOT NULL,bot TEXT NOT NULL); CREATE TABLE IF NOT EXISTS telegram_updates(id INTEGER PRIMARY KEY,received INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS telegram_bindings(telegram_id INTEGER PRIMARY KEY,namespace TEXT NOT NULL);")?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('telegram_bindings') WHERE name='scope')",[],|r|r.get::<_,bool>(0))? {
             db.execute_batch("ALTER TABLE telegram_bindings ADD COLUMN scope TEXT;")?;
         }
@@ -2682,6 +2694,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
         .route("/api/v1/poll", post(poll))
+        .layer(axum::Extension(telegram::Sender::configured(owner_hub.clone())?))
         .layer(axum::Extension(devices::Relay::configured(hub_id)?))
         .layer(axum::Extension(hub_id))
         .with_state(Arc::new(registry))
