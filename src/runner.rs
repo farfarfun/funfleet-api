@@ -816,6 +816,7 @@ pub(super) fn clear_hub_credentials(cmd: &mut Command) {
     for key in [
         "FUNFLEET_PEER_TOKEN",
         "FUNFLEET_GITHUB_KEY",
+        "FUNFLEET_KIMI_QUOTA_KEY",
         "FUNFLEET_TRANSCRIPTION_KEY",
         "FUNFLEET_OPENAI_TRANSCRIPTION_KEY",
         "FUNFLEET_GROQ_TRANSCRIPTION_KEY",
