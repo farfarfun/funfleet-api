@@ -14,7 +14,7 @@ impl Contribution {
     fn check(&self, db: &Connection, space: &str, room: &str) -> Res<()> {
         let author = active_device(db, space, &self.user, &self.session)?;
         let acc = im::access(db, &author, room)?;
-        if self.member_generation != acc.generation || !can_contribute(&author, &acc) {
+        if self.member_generation != acc.generation || !can_contribute(db, &author, room, &acc)? {
             return Err(DENIED);
         }
         Ok(())
@@ -104,6 +104,9 @@ fn eligible(
             continue;
         }
         let entry = published(db, a, &id, "agent", None)?;
+        if !candidate_model(db, a, room, &entry)? {
+            continue;
+        }
         match context::prepare(
             db,
             a,
@@ -167,6 +170,7 @@ pub(super) fn start(team: Arc<Team>) {
                         BUSY => "BUDGET_EXHAUSTED",
                         StatusCode::REQUEST_TIMEOUT => "TIMEOUT",
                         StatusCode::UNPROCESSABLE_ENTITY => "SKILL_UNAVAILABLE",
+                        StatusCode::NOT_ACCEPTABLE => "MODEL_NOT_ALLOWED",
                         _ => "AUTHORIZATION_CHANGED",
                     };
                     let _ = team.system(|db| terminate(db, &did, reason));
@@ -227,6 +231,11 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
         return Err(STALE);
     }
     let entry = published(db, &a, &step.agent, "agent", Some(step.version))?;
+    let model = selected_model(&entry);
+    model_policy::check_discussion(db, &a, &r, &model)?;
+    if !model_policy::models().contains(&model) {
+        return Err(StatusCode::NOT_ACCEPTABLE);
+    }
     let trigger_message = im::message(db, &a, &r, &trigger)?;
     let manual: Vec<String> = serde_json::from_str(&skills).map_err(|_| INTERNAL)?;
     let context = context::prepare(
@@ -244,13 +253,6 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
     {
         return Err(DENIED);
     }
-    let model = entry["model"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            std::env::var("FUNFLEET_TEAM_MODEL").unwrap_or_else(|_| "gpt-5.4".into())
-        });
     let candidates = if step.role == "invite" {
         eligible(db, &a, &r, &step.agent, &manual)?
     } else {
@@ -423,6 +425,7 @@ fn claim(db: &Connection, did: &str) -> Res<Job> {
 
 fn valid(db: &Connection, job: &Job) -> Res<Actor> {
     let (a, r) = caller(db, &job.did, "running")?;
+    model_policy::check_discussion(db, &a, &r, job.payload["model"].as_str().ok_or(INTERNAL)?)?;
     for input in &job.supplements {
         input.check(db, &a.space, &r)?;
     }

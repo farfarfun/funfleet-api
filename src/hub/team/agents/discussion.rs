@@ -36,8 +36,31 @@ struct Request {
     skills: Vec<String>,
 }
 
+fn selected_model(entry: &Value) -> String {
+    entry["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(model_policy::default_model)
+}
+
+// Do not expose a candidate or its profile to a host if it could never
+// participate. Database errors must abort selection, not become NO_MATCH.
+fn candidate_model(db: &Connection, a: &Actor, room: &str, entry: &Value) -> Res<bool> {
+    let model = selected_model(entry);
+    if !model_policy::models().contains(&model) {
+        return Ok(false);
+    }
+    match model_policy::check_discussion(db, a, room, &model) {
+        Ok(()) => Ok(true),
+        Err(DENIED) => Ok(false),
+        Err(code) => Err(code),
+    }
+}
+
 fn step(db: &Connection, a: &Actor, r: &str, agent: &str, role: &str, mode: &str) -> Res<Step> {
     let current = snapshot(db, a, r, agent)?;
+    model_policy::check_discussion(db, a, r, &selected_model(&current))?;
     let room = im::access(db, a, r)?;
     if !assignments::load(db, room.project.as_deref(), agent)?.permits(mode) {
         return Err(DENIED);
@@ -57,17 +80,22 @@ fn participants(db: &Connection, a: &Actor, r: &str) -> Res<Vec<String>> {
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    Ok(ids
-        .into_iter()
-        .filter(|agent| snapshot(db, a, r, agent).is_ok())
-        .collect())
+    let mut visible = Vec::new();
+    for agent in ids {
+        match snapshot(db, a, r, &agent) {
+            Ok(_) => visible.push(agent),
+            Err(HIDDEN | DENIED) => continue,
+            Err(code) => return Err(code),
+        }
+    }
+    Ok(visible)
 }
 
 fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<Vec<Step>> {
     let mut choices = Vec::new();
     for agent in participants(db, a, r)? {
         let entry = published(db, a, &agent, "agent", None)?;
-        if entry["proactive"] != true {
+        if entry["proactive"] != true || !candidate_model(db, a, r, &entry)? {
             continue;
         }
         if db
@@ -81,7 +109,7 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
         {
             continue;
         }
-        let Ok(prepared) = context::prepare(
+        let prepared = match context::prepare(
             db,
             a,
             r,
@@ -89,8 +117,10 @@ fn choose(db: &Connection, a: &Actor, r: &str, topic: &str, text: &str) -> Res<V
             text,
             &[],
             context::Purpose::Discussion("active"),
-        ) else {
-            continue;
+        ) {
+            Ok(value) => value,
+            Err(code) if code.is_server_error() => return Err(code),
+            Err(_) => continue,
         };
         let terms = [&entry["name"], &entry["persona"], &entry["rules"]];
         let relevant = terms
@@ -129,7 +159,8 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
     {
         return Err(DENIED);
     }
-    if !acc.allow_model || !(p.mode == "mention" || p.mode == acc.mode) {
+    model_policy::check_discussion(db, a, r, "")?;
+    if !(p.mode == "mention" || p.mode == acc.mode) {
         return Err(DENIED);
     }
     let budget = p.budget.unwrap_or(12000);
@@ -234,11 +265,15 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
     Ok(did)
 }
 
-fn can_contribute(a: &Actor, acc: &im::Access) -> bool {
-    acc.allow_model
-        && !a.session.is_empty()
-        && a.role != "guest"
-        && (acc.project.is_none() || acc.internal)
+fn can_contribute(db: &Connection, a: &Actor, room: &str, acc: &im::Access) -> Res<bool> {
+    if a.session.is_empty() || a.role == "guest" || (acc.project.is_some() && !acc.internal) {
+        return Ok(false);
+    }
+    match model_policy::check_discussion(db, a, room, "") {
+        Ok(()) => Ok(true),
+        Err(DENIED) => Ok(false),
+        Err(code) => Err(code),
+    }
 }
 
 // Supplements are ordinary public messages plus an explicit request to use
@@ -252,7 +287,7 @@ pub(in crate::hub::team) fn supplement(
     generation: i64,
 ) -> Res<()> {
     let acc = im::access(db, a, room)?;
-    if !can_contribute(a, &acc) {
+    if !can_contribute(db, a, room, &acc)? {
         return Err(DENIED);
     }
     let changed = db
@@ -307,7 +342,7 @@ fn show(db: &Connection, a: &Actor, did: &str) -> Res<Value> {
     let mut result=db.query_row("SELECT topic,mode,status,reason,generation,calls,tokens,budget,deadline,
         CASE WHEN room_version=?2 AND status='running' THEN preview END,initiator,max_calls,
         ?3 AND EXISTS(SELECT 1 FROM im_accepting_inputs WHERE id=?1)
-        FROM im_discussions WHERE id=?1",params![did,acc.version,can_contribute(a,&acc)],|row|Ok(json!({
+        FROM im_discussions WHERE id=?1",params![did,acc.version,can_contribute(db,a,&r,&acc)?],|row|Ok(json!({
             "id":did,"conversation_id":r,"trigger_id":trigger,"topic":row.get::<_,String>(0)?,
             "mode":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"reason":row.get::<_,Option<String>>(3)?,
             "generation":row.get::<_,i64>(4)?,"calls":row.get::<_,i64>(5)?,"tokens":row.get::<_,i64>(6)?,
