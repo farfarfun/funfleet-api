@@ -2524,6 +2524,15 @@ pub async fn hub() -> Result<(), Error> {
     hub_with_relay(false).await
 }
 pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
+    let port = match env::var("FUNFLEET_PORT") {
+        Err(env::VarError::NotPresent) => 7310,
+        Ok(value) if value.bytes().all(|c| c.is_ascii_digit()) => value
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| "FUNFLEET_PORT must be 1..65535")?
+            .get(),
+        _ => return Err("FUNFLEET_PORT must be 1..65535".into()),
+    };
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let default = Namespace {
         token: env::var("FUNFLEET_TOKEN")?,
         runners: serde_json::from_str(&env::var("FUNFLEET_RUNNERS")?)?,
@@ -2816,13 +2825,12 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .layer(axum::Extension(hub_id))
         .with_state(Arc::new(registry))
         .fallback_service(ServeDir::new("web"));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:7310").await?;
     if env::var("FUNFLEET_GITHUB_RECHECK").as_deref() == Ok("1")
         && env::var_os("FUNFLEET_GITHUB_KEY").is_some()
     {
         tokio::spawn(github::periodic(owner_hub));
     }
-    println!("FunFleet http://127.0.0.1:7310");
+    println!("FunFleet http://127.0.0.1:{port}");
     if relay {
         tokio::select! {
             result=crate::relay::run()=>return result,
