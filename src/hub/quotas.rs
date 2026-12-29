@@ -91,7 +91,7 @@ async fn fetch(
     let time = now();
     let mut accounts = Vec::new();
     let mut ttl = 60;
-    for agent in ["codex", "claude", "agy"] {
+    for agent in ["codex", "claude", "agy", "kimi"] {
         let raw = if raw[agent].is_object() {
             &raw[agent]
         } else if agent == "codex" && raw.get("codex").is_none() {
@@ -305,4 +305,41 @@ mod tests {
             None
         );
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UsageQuery {
+    agent: Agent,
+    #[serde(default)]
+    force: bool,
+}
+
+pub(super) async fn usage_query(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(query): Json<UsageQuery>,
+) -> Result<Response, StatusCode> {
+    hub.authorize(&h)?;
+    if !hub.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if query.agent != Agent::Kimi {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let data = fetch(hub, h, name, query.force).await?;
+    let account = data["accounts"]
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["agent"] == "kimi"))
+        .ok_or(StatusCode::CONFLICT)?;
+    let window = |id: &str| {
+        account["buckets"]
+            .as_array()?
+            .iter()
+            .find(|v| v["id"] == id)
+            .map(|v| json!({"usedPercent":v["usedPercent"],"resetsAt":v["resetsAt"]}))
+    };
+    let result = json!({"agent":"kimi","templateId":"kimi-coding-plan","status":if account["status"]=="ok"{"success"}else{"error"},"fiveHour":window("kimi-primary"),"sevenDay":window("kimi-secondary"),"queriedAt":data["fetchedAt"],"stale":false});
+    Ok(([("cache-control", "no-store")], Json(result)).into_response())
 }

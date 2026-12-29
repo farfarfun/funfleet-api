@@ -510,7 +510,9 @@ async fn run_slot(
         .then(|| uuid::Uuid::new_v4().to_string()),
         platform: Some(std::env::consts::OS.to_owned()),
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        quotas: agents.iter().any(Agent::supports_quotas)
+        quotas: agents
+            .iter()
+            .any(|a| a.supports_quotas() && (*a != Agent::Kimi || kimi_enabled()))
             && env::var("FUNFLEET_AGENT_QUOTAS").as_deref() == Ok("1"),
         opencode_modes: agents.contains(&Agent::Opencode),
         claude_modes: agents.contains(&Agent::Claude),
@@ -1049,7 +1051,7 @@ async fn claude_quotas(cmd: Command) -> std::io::Result<Value> {
 
 pub(super) async fn quotas(agents: &[Agent], root: &std::path::Path) -> Value {
     let read = |agent: Agent| async move {
-        if !agents.contains(&agent) {
+        if !agents.contains(&agent) || (agent == Agent::Kimi && !kimi_enabled()) {
             return None;
         }
         let mut cmd = agent_command(agent);
@@ -1059,6 +1061,10 @@ pub(super) async fn quotas(agents: &[Agent], root: &std::path::Path) -> Value {
                 codex::quotas(cmd).await
             } else if agent == Agent::Antigravity {
                 agy_quotas(cmd).await
+            } else if agent == Agent::Kimi {
+                kimi_quotas()
+                    .await
+                    .ok_or_else(|| std::io::Error::other("Kimi quota unavailable"))
             } else {
                 claude_quotas(cmd).await
             }
@@ -1071,12 +1077,13 @@ pub(super) async fn quotas(agents: &[Agent], root: &std::path::Path) -> Value {
                 .unwrap_or_else(|| serde_json::json!({"readFailed":true})),
         )
     };
-    let (codex, claude, agy) = tokio::join!(
+    let (codex, claude, agy, kimi) = tokio::join!(
         read(Agent::Codex),
         read(Agent::Claude),
-        read(Agent::Antigravity)
+        read(Agent::Antigravity),
+        read(Agent::Kimi)
     );
-    serde_json::json!({"codex":codex,"claude":claude,"agy":agy})
+    serde_json::json!({"codex":codex,"claude":claude,"agy":agy,"kimi":kimi})
 }
 
 async fn claude_decision(request: &Value, approval: &mut acp::Approval) -> Value {
@@ -1218,5 +1225,73 @@ fn claude_models_filter_and_roundtrip() {
     assert_eq!(
         claude_catalog(&[json!({"value":"sonnet"})]),
         vec![json!({"value":"sonnet"})]
+    );
+}
+
+fn kimi_enabled() -> bool {
+    env::var_os("FUNFLEET_KIMI_QUOTA_KEY").is_some()
+}
+
+fn kimi_window(data: &Value, minutes: u32) -> Option<Value> {
+    let number = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str()?.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+    };
+    let limit = number(&data["limit"])?;
+    let remaining = number(&data["remaining"])?;
+    if limit <= 0.0 || !(0.0..=limit).contains(&remaining) {
+        return None;
+    }
+    Some(
+        serde_json::json!({"used":(limit-remaining)/limit*100.0,"minutes":minutes,"reset":quota_reset(&data["resetTime"])}),
+    )
+}
+
+async fn kimi_quotas() -> Option<Value> {
+    let key = env::var("FUNFLEET_KIMI_QUOTA_KEY").ok()?;
+    if key.trim().is_empty() {
+        return None;
+    }
+    let origin = match env::var("FUNFLEET_KIMI_QUOTA_LOCAL_PORT") {
+        Ok(port) => format!("http://127.0.0.1:{}", port.parse::<u16>().ok()?),
+        Err(env::VarError::NotPresent) => "https://api.kimi.com".into(),
+        Err(_) => return None,
+    };
+    let mut response = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?
+        .get(format!("{origin}/coding/v1/usages"))
+        .bearer_auth(key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 65536 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        serde_json::json!({"primary":kimi_window(&body["limits"][0]["detail"],300),"secondary":kimi_window(&body["usage"],10080)}),
+    )
+}
+
+#[test]
+fn kimi_window_rejects_invalid_limits() {
+    use serde_json::json;
+    assert!(kimi_window(&json!({"limit":0,"remaining":0}), 300).is_none());
+    assert!(kimi_window(&json!({"limit":1,"remaining":2}), 300).is_none());
+    assert_eq!(
+        kimi_window(&json!({"limit":"20","remaining":5,"secret":"private"}), 300),
+        Some(json!({"used":75.0,"minutes":300,"reset":null}))
     );
 }

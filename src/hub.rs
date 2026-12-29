@@ -2706,6 +2706,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/machines/{id}",axum::routing::patch(machine::rename))
         .route("/api/machines/{id}/restart-runner",post(machine::restart))
         .route("/api/machines/{id}/agent-availability",get(machine::availability))
+        .route("/api/machines/{id}/usage-query/query",post(quotas::usage_query))
         .route("/api/machines/{id}/agent-quotas",get(quotas::one))
         .route("/api/usage/summary", get(activity::usage))
         .route("/api/storage/sqlite", get(activity::storage))
