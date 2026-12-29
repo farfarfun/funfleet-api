@@ -12,6 +12,7 @@ mod channels;
 mod im;
 mod legacy;
 mod oidc;
+mod operations;
 mod projects;
 mod tasks;
 
@@ -60,6 +61,8 @@ fn valid_name(s: &str, limit: usize) -> bool {
 
 struct Team {
     db: Mutex<Connection>,
+    file: std::fs::File,
+    monitor: operations::Monitor,
     origin: String,
     testing: bool,
     client: reqwest::Client,
@@ -279,13 +282,23 @@ impl Team {
     fn system<T>(&self, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
         let mut db = self.db.lock().map_err(|_| INTERNAL)?;
         let before = db.total_changes();
-        let tx = db.transaction().map_err(sql)?;
-        let v = f(&tx)?;
-        tx.commit().map_err(sql)?;
-        if db.total_changes() != before {
+        let start = std::time::Instant::now();
+        let result: Res<T> = (|| {
+            let tx = db.transaction().map_err(sql)?;
+            let v = f(&tx)?;
+            tx.commit().map_err(sql)?;
+            Ok(v)
+        })();
+        if result.is_ok() && db.total_changes() != before {
+            self.monitor.write(start, false);
             self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        } else if result
+            .as_ref()
+            .is_err_and(|status| status.is_server_error())
+        {
+            self.monitor.write(start, true);
         }
-        Ok(v)
+        result
     }
     fn tx<T>(&self, a: &Actor, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
         self.system(|db| {
@@ -357,21 +370,32 @@ async fn capabilities(State(team): State<Arc<Team>>) -> Json<Value> {
     )
 }
 
-fn database() -> Result<Connection, Error> {
+fn database() -> Result<(Connection, std::fs::File), Error> {
     let path = "funfleet.team.sqlite";
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        use std::os::unix::fs::OpenOptionsExt;
+        options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        if f.metadata()?.permissions().mode() & 0o077 != 0 {
-            return Err("team database must be private (0600)".into());
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err("expected a regular team database".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+            return Err("team database must be private (0600) and unlinked".into());
         }
+        // Hold flock across migration, recovery and the lifetime of all workers.
+        // SQLite's own byte-range locks still coordinate transactions.
+        file.try_lock()
+            .map_err(|_| "team database already in use")?;
     }
     let mut db = Connection::open(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;PRAGMA secure_delete=ON;")?;
@@ -402,7 +426,7 @@ fn database() -> Result<Connection, Error> {
     // Older Hubs cannot enforce project Agent policies or directed invitations.
     tx.execute_batch("PRAGMA user_version=3;")?;
     tx.commit()?;
-    Ok(db)
+    Ok((db, file))
 }
 pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<Router, Error> {
     let Some(origin) = env::var_os("FUNFLEET_TEAM_ORIGIN") else {
@@ -418,9 +442,11 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
     }
     let oidc = oidc::Config::load(testing, registry)?;
     let legacy = legacy::load(registry, &oidc.issuer)?;
-    let db = database()?;
+    let (db, file) = database()?;
     let team = Arc::new(Team {
         db: Mutex::new(db),
+        file,
+        monitor: operations::Monitor::new(),
         origin,
         testing,
         oidc,
@@ -438,6 +464,7 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
     Ok(Router::new()
         .route("/api/v2/capabilities", get(capabilities))
         .route("/api/v2/events", get(events))
+        .route("/api/v2/audit/health", get(operations::health))
         .merge(oidc::routes())
         .merge(legacy::routes())
         .merge(projects::routes())

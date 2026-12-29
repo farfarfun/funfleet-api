@@ -127,6 +127,7 @@ pub(super) async fn claim(
     team.system(|db|{
         let resource:String=db.query_row("SELECT id FROM project_resources WHERE token=?1 AND enabled AND machine=?2 AND root=?3",
             params![token,c.machine,c.root],|r|r.get(0)).optional().map_err(sql)?.ok_or(INVALID)?;
+        team.monitor.heartbeat(&resource);
         let key=db.query_row("SELECT id FROM team_tasks WHERE resource=?1 AND state='queued'
             AND NOT EXISTS(SELECT 1 FROM team_tasks WHERE resource=?1 AND state IN ('running','waiting','stopping','unknown'))
             ORDER BY generation LIMIT 1",[&resource],|r|r.get::<_,String>(0)).optional().map_err(sql)?;
@@ -197,6 +198,7 @@ pub(super) async fn report(
             WHERE t.id=?1 AND t.generation=?2 AND t.lease=?3 AND r.token=?4",
             params![key,p.generation,digest(&p.lease),token],|r|r.get(0)).optional().map_err(sql)?.ok_or(INVALID)?;
         let t=task(db,&key)?;
+        if enabled {team.monitor.heartbeat(&t.plan.resource);}
         if matches!(t.state.as_str(),"unknown"|"completed"|"cancelled"|"failed"){return Err(CONFLICT);}
         if !enforce(db,&t)? || !enabled{
             let updated=task(db,&key)?;

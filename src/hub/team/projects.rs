@@ -100,11 +100,29 @@ async fn history(State(team): State<Arc<Team>>, a: Actor) -> Reply {
         Ok(Json(json!({"events":rows})))
     })
 }
+fn may_change_status(db: &Connection, a: &Actor, user: &str, role: &str) -> Res<bool> {
+    if role == "owner" || a.user == user || (role == "admin" && a.role != "owner") {
+        return Ok(false);
+    }
+    if a.space == "default" && a.role == "owner" {
+        return Ok(true);
+    }
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM space_members WHERE user=?1 AND space!=?2)",
+        params![user, a.space],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
 async fn members(State(team): State<Arc<Team>>, a: Actor) -> Reply {
     team.read(&a,|db|{
         manager(&a.role)?;
-        let members=query(db,"SELECT json_object('id',u.id,'name',u.name,'role',m.role,'enabled',json(iif(u.enabled,'true','false')))
+        let mut members=query(db,"SELECT json_object('id',u.id,'name',u.name,'role',m.role,'enabled',json(iif(u.enabled,'true','false')))
             FROM space_members m JOIN users u ON m.user=u.id WHERE m.space=?1 ORDER BY u.name,u.id",[&a.space])?;
+        for member in &mut members{
+            let allowed=may_change_status(db,&a,member["id"].as_str().ok_or(INTERNAL)?,member["role"].as_str().ok_or(INTERNAL)?)?;
+            member["can_change_status"]=json!(allowed);
+        }
         Ok(Json(json!({"members":members})))
     })
 }
@@ -127,18 +145,7 @@ async fn status(
             .optional()
             .map_err(sql)?
             .ok_or(MISSING)?;
-        if role == "owner"
-            || a.user == user
-            || (role == "admin" && a.role != "owner")
-            || ((a.space != "default" || a.role != "owner")
-                && db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM space_members WHERE user=?1 AND space!=?2)",
-                        params![user, a.space],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .map_err(sql)?)
-        {
+        if !may_change_status(db, &a, &user, &role)? {
             return Err(FORBIDDEN);
         }
         db.execute(
