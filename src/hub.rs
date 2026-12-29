@@ -370,7 +370,7 @@ async fn snapshot(
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"titleSuggestionAvailable":model_endpoint("FUNFLEET_TITLE").is_some(),"serviceTier":service_tier,"transcriptionProviders":voice::configured(hub.owner),"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"writesEnabled":hub.owner && writes::enabled().is_ok(),"titleSuggestionAvailable":model_endpoint("FUNFLEET_TITLE").is_some(),"serviceTier":service_tier,"transcriptionProviders":voice::configured(hub.owner),"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -2773,10 +2773,12 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/events", get(events))
         .route("/api/events",get(sync::events))
         .route("/api/visibility",post(sync::visibility))
+        .route("/api/v2/writes/{id}/stop",post(writes::stop))
+        .route("/api/v2/runner/writes/reconcile",post(writes::reconcile))
         .route("/api/v2/writes/prepare",post(writes::prepare))
         .route("/api/v2/runner/writes/claim",post(writes::claim))
         .route("/api/v2/runner/writes/{id}/report",post(writes::report))
-        .route("/api/v2/writes",post(writes::request))
+        .route("/api/v2/writes",post(writes::request).get(writes::list).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/v2/writes/{id}",get(writes::get_task).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/v2/writes/{id}/approve",post(writes::approve))
         .route("/api/v1/fleet", get(snapshot))

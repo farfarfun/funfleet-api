@@ -10,6 +10,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             state TEXT NOT NULL DEFAULT 'requested'
         );
         CREATE TABLE IF NOT EXISTS write_runs(id TEXT PRIMARY KEY REFERENCES write_tasks(id),lease TEXT NOT NULL,dirty INTEGER);
+        CREATE TABLE IF NOT EXISTS write_watch(id TEXT PRIMARY KEY REFERENCES write_tasks(id),seen INTEGER NOT NULL);
         CREATE TRIGGER IF NOT EXISTS write_scope_fixed
         BEFORE UPDATE OF id,scope,generation,expires ON write_tasks
         BEGIN SELECT raise(ABORT,'immutable write scope'); END;
@@ -94,7 +95,7 @@ fn owner(hub: &Hub, h: &HeaderMap) -> Result<(), StatusCode> {
     Ok(())
 }
 
-fn enabled() -> Result<(), StatusCode> {
+pub(super) fn enabled() -> Result<(), StatusCode> {
     if env::var("FUNFLEET_WRITES").as_deref() != Ok("1") {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -102,6 +103,7 @@ fn enabled() -> Result<(), StatusCode> {
 }
 
 fn read(db: &Connection, id: &str) -> Result<Value, StatusCode> {
+    expire_runs(db)?;
     db.execute(
         "UPDATE write_tasks SET state='expired' WHERE id=?1 AND expires<=unixepoch()
         AND state IN ('requested','approved')",
@@ -306,6 +308,8 @@ pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
         params![id, lease],
     )
     .map_err(|_| INTERNAL)?;
+    tx.execute("INSERT INTO write_watch VALUES(?1,unixepoch())", [&id])
+        .map_err(|_| INTERNAL)?;
     tx.commit().map_err(|_| INTERNAL)?;
     task["lease"] = json!(lease);
     task["state"] = json!("claimed");
@@ -331,6 +335,7 @@ pub(super) async fn report(
     let machine = runner(&hub, &h)?;
     let mut db = hub.lock()?;
     let tx = db.transaction().map_err(|_| INTERNAL)?;
+    expire_runs(&tx)?;
     let current: String = tx
         .query_row(
             "SELECT t.state FROM write_tasks t JOIN write_runs r USING(id)
@@ -341,10 +346,19 @@ pub(super) async fn report(
         .optional()
         .map_err(|_| INTERNAL)?
         .ok_or(StatusCode::CONFLICT)?;
+    if input.state == "heartbeat" {
+        if current != "running" || enabled().is_err() {
+            return Ok(Json(json!({"stop":true})));
+        }
+        tx.execute("UPDATE write_watch SET seen=unixepoch() WHERE id=?1", [&id])
+            .map_err(|_| INTERNAL)?;
+        tx.commit().map_err(|_| INTERNAL)?;
+        return Ok(Json(json!({"stop":false})));
+    }
     if current == input.state {
         return Ok(Json(json!({"ok":true})));
     }
-    match (current.as_str(), input.state.as_str()) {
+    let state = match (current.as_str(), input.state.as_str()) {
         ("claimed", "running") if input.dirty.is_some() => {
             enabled()?;
             tx.execute(
@@ -352,16 +366,91 @@ pub(super) async fn report(
                 params![id, input.dirty],
             )
             .map_err(|_| INTERNAL)?;
+            "running"
         }
-        ("claimed" | "running", "failed" | "unknown") | ("running", "review") => {}
+        ("claimed" | "running" | "stopping", "failed" | "unknown") | ("running", "review") => {
+            input.state.as_str()
+        }
+        ("stopping" | "unknown", "recovered") => "review",
+        ("unknown", "absent") => "failed",
         _ => return Err(StatusCode::CONFLICT),
-    }
+    };
     tx.execute(
         "UPDATE write_tasks SET state=?2 WHERE id=?1",
-        params![id, input.state],
+        params![id, state],
     )
     .map_err(|_| INTERNAL)?;
     tx.commit().map_err(|_| INTERNAL)?;
     hub.notify();
     Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Generation {
+    generation: i64,
+}
+
+fn expire_runs(db: &Connection) -> Result<(), StatusCode> {
+    db.execute(
+        "UPDATE write_tasks SET state='unknown'
+        WHERE state IN ('claimed','running','stopping') AND NOT EXISTS(
+            SELECT 1 FROM write_watch WHERE write_watch.id=write_tasks.id AND seen>unixepoch()-20)",
+        [],
+    )
+    .map_err(|_| INTERNAL)?;
+    Ok(())
+}
+
+pub(super) async fn stop(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Generation>,
+) -> Reply {
+    owner(&hub, &h)?;
+    let db = hub.lock()?;
+    let task = read(&db, &id)?;
+    if task["generation"] != input.generation {
+        return Err(StatusCode::CONFLICT);
+    }
+    let next = match task["state"].as_str() {
+        Some("requested" | "approved") => "cancelled",
+        Some("claimed" | "running") => "stopping",
+        Some("stopping" | "unknown" | "cancelled") => return Ok(Json(task)),
+        _ => return Err(StatusCode::CONFLICT),
+    };
+    db.execute(
+        "UPDATE write_tasks SET state=?2 WHERE id=?1",
+        params![id, next],
+    )
+    .map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(read(&db, &id)?))
+}
+
+pub(super) async fn reconcile(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
+    let machine = runner(&hub, &h)?;
+    let db = hub.lock()?;
+    expire_runs(&db)?;
+    let pending=query(&db,"SELECT json_object('id',id,'generation',generation,'scope',json(scope),'lease',lease)
+        FROM write_tasks JOIN write_runs USING(id) WHERE state='unknown' AND scope->>'machine'=?1 LIMIT 1",[machine])?;
+    Ok(Json(pending.into_iter().next().unwrap_or(Value::Null)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Thread {
+    thread: String,
+}
+
+pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Query(thread): Query<Thread>) -> Reply {
+    owner(&hub, &h)?;
+    let db = hub.lock()?;
+    expire_runs(&db)?;
+    db.execute("UPDATE write_tasks SET state='expired' WHERE expires<=unixepoch() AND state IN ('requested','approved')",[]).map_err(|_|INTERNAL)?;
+    let tasks=query(&db,
+        "SELECT json_object('id',id,'generation',generation,'scope',json(scope),
+        'expires',expires,'state',state,'dirty',dirty) FROM write_tasks LEFT JOIN write_runs USING(id)
+        WHERE scope->>'thread'=?1 ORDER BY generation DESC LIMIT 100",[thread.thread])?;
+    Ok(Json(json!({"tasks":tasks})))
 }

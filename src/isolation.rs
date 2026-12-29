@@ -13,7 +13,7 @@ pub(super) async fn probe(agents: &[Agent], parallel: u8) -> bool {
         return false;
     };
     let name = format!("funfleet-probe-{}", uuid::Uuid::new_v4());
-    let Ok(mut cmd) = funfleet_core::offline_container(&image, &name) else {
+    let Ok(mut cmd) = funfleet_core::offline_container(&image, &name, true) else {
         return false;
     };
     cmd.args([

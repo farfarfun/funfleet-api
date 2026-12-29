@@ -103,6 +103,64 @@ async fn forward(
 }
 
 impl Assignment {
+    fn name(&self) -> String {
+        let hash = ring::digest::digest(&ring::digest::SHA256, self.lease.as_bytes());
+        let id: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        format!("funfleet-{id}")
+    }
+
+    async fn cleanup(&self) -> bool {
+        let name = self.name();
+        let label = format!("label=funfleet.run={name}");
+        for attempt in 0..2 {
+            let mut cmd = tokio::process::Command::new("/usr/bin/docker");
+            cmd.env_clear()
+                .args(["ps", "--all", "--no-trunc", "--quiet", "--filter", &label]);
+            let Ok((true, ids)) =
+                funfleet_core::capture(cmd, "", 4096, Duration::from_secs(10)).await
+            else {
+                return false;
+            };
+            let id = ids.trim();
+            if id.is_empty() {
+                return true;
+            }
+            if attempt != 0 || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            let mut remove = tokio::process::Command::new("/usr/bin/docker");
+            remove.env_clear().args(["rm", "-f", id]);
+            if !matches!(
+                funfleet_core::capture(remove, "", 4096, Duration::from_secs(15)).await,
+                Ok((true, _))
+            ) {
+                return false;
+            }
+        }
+        false
+    }
+
+    async fn recover(&self, config: &Config) -> &'static str {
+        if !history::local_id(Agent::Codex, &self.id) || !self.cleanup().await {
+            return "unknown";
+        }
+        let dir = config.home.join(&self.id);
+        if !dir.exists() {
+            return "absent";
+        }
+        if dir.is_symlink()
+            || fs::read_to_string(dir.join("run")).ok().as_deref() != Some(&self.name())
+        {
+            return "unknown";
+        }
+        let _ = fs::remove_file(dir.join("model.sock"));
+        if dir.join("base").is_file() {
+            "recovered"
+        } else {
+            "absent"
+        }
+    }
+
     async fn report(
         &self,
         client: &Client,
@@ -110,9 +168,9 @@ impl Assignment {
         token: &str,
         state: &str,
         dirty: Option<bool>,
-    ) -> Result<(), Error> {
+    ) -> Result<Value, Error> {
         let url = endpoint.join(&format!("/api/v2/runner/writes/{}/report", self.id))?;
-        client
+        let reply = client
             .post(url)
             .bearer_auth(token)
             .json(&json!({"generation":self.generation,
@@ -120,7 +178,7 @@ impl Assignment {
             .send()
             .await?
             .error_for_status()?;
-        Ok(())
+        Ok(reply.json().await?)
     }
 
     async fn execute(
@@ -145,6 +203,7 @@ impl Assignment {
         }
         let dir = config.home.join(&self.id);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::write(dir.join("run"), self.name())?;
         fs::write(dir.join("base"), &content)?;
         let socket = dir.join("model.sock");
         let listener = tokio::net::UnixListener::bind(&socket)?;
@@ -160,9 +219,11 @@ impl Assignment {
                 post(move |Json(body): Json<Value>| forward(auth, model, used, body)),
             )
             .layer(axum::extract::DefaultBodyLimit::max(524288));
-        let name = format!("funfleet-edit-{}", self.id);
-        let mut cmd = funfleet_core::offline_container(&config.image, &name)?;
+        let name = self.name();
+        let mut cmd = funfleet_core::offline_container(&config.image, &name, false)?;
         cmd.args([
+            "--label",
+            &format!("funfleet.run={name}"),
             "--mount",
             &format!(
                 "type=bind,src={},dst=/model.sock,readonly",
@@ -173,21 +234,55 @@ impl Assignment {
             "-e",
             include_str!("write_worker.cjs"),
         ]);
-        self.report(client, endpoint, token, "running", meta["dirty"].as_bool())
-            .await?;
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let result =
-            funfleet_core::capture(cmd, &body.to_string(), 262144, Duration::from_secs(150)).await;
-        server.abort();
-        let _ = fs::remove_file(socket);
-        let mut remove = tokio::process::Command::new("/usr/bin/docker");
-        remove.env_clear().args(["rm", "-f", &name]);
-        if !matches!(
-            funfleet_core::capture(remove, "", 4096, Duration::from_secs(15)).await,
-            Ok((true, _))
-        ) {
+        let created = funfleet_core::capture(cmd, "", 4096, Duration::from_secs(20)).await;
+        let Ok((true, id)) = created else {
+            return Ok(if self.cleanup().await {
+                "failed"
+            } else {
+                "unknown"
+            });
+        };
+        let id = id.trim();
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok("unknown");
         }
+        if self
+            .report(client, endpoint, token, "running", meta["dirty"].as_bool())
+            .await
+            .is_err()
+        {
+            return Ok(if self.cleanup().await {
+                "failed"
+            } else {
+                "unknown"
+            });
+        }
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut start = tokio::process::Command::new("/usr/bin/docker");
+        start.env_clear().args(["start", "-ai", id]);
+        let payload = body.to_string();
+        let result = {
+            let run = funfleet_core::capture(start, &payload, 262144, Duration::from_secs(150));
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    result=&mut run=>break Some(result),
+                    _=tokio::time::sleep(Duration::from_secs(2))=>{
+                        if !matches!(self.report(client,endpoint,token,"heartbeat",None).await,Ok(reply) if reply["stop"]==false) {
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        server.abort();
+        let _ = fs::remove_file(socket);
+        if !self.cleanup().await {
+            return Ok("unknown");
+        }
+        let Some(result) = result else {
+            return Ok("unknown");
+        };
         let (ok, output) = result?;
         if !ok {
             return Err("container failed".into());
@@ -212,9 +307,23 @@ pub(super) async fn work(
 ) {
     let config = Arc::new(config);
     let url = endpoint.join("/api/v2/runner/writes/claim").unwrap();
+    let reconcile = endpoint.join("/api/v2/runner/writes/reconcile").unwrap();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if ready.is_some_and(|p| !p.exists()) {
+            continue;
+        }
+        if let Ok(reply) = client
+            .post(reconcile.clone())
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(Some(task)) = reply.json::<Option<Assignment>>().await
+        {
+            let state = task.recover(&config).await;
+            if state != "unknown" {
+                let _ = task.report(client, endpoint, token, state, None).await;
+            }
             continue;
         }
         let Ok(reply) = client
