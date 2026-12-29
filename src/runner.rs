@@ -774,7 +774,7 @@ pub fn auth_status() -> Result<String, Error> {
         }
     };
     let token = configured("FUNFLEET_TOKEN");
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let token = if env::var_os("FUNFLEET_TOKEN").is_none()
         && env::var_os("FUNFLEET_NO_SAVED_AUTH").is_none()
         && super::local_auth::saved(&url.origin().ascii_serialization())?.is_some()

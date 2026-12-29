@@ -127,7 +127,7 @@ impl Console {
         } else {
             match std::env::var("FUNFLEET_TOKEN") {
                 Ok(value) => value,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 Err(std::env::VarError::NotPresent)
                     if std::env::var_os("FUNFLEET_NO_SAVED_AUTH").is_none() =>
                 {
