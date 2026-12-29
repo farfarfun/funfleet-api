@@ -206,6 +206,42 @@ fn schedule(db: &Connection, a: &Actor, p: &Request, mentions: Option<&[String]>
     Ok(did)
 }
 
+fn can_contribute(a: &Actor, acc: &im::Access) -> bool {
+    acc.allow_model
+        && !a.session.is_empty()
+        && a.role != "guest"
+        && (acc.project.is_none() || acc.internal)
+}
+
+// Supplements are ordinary public messages plus an explicit request to use
+// their text in the next step. They cannot modify a turn already in flight.
+pub(in crate::hub::team) fn supplement(
+    db: &Connection,
+    a: &Actor,
+    room: &str,
+    message: &str,
+    did: &str,
+    generation: i64,
+) -> Res<()> {
+    let acc = im::access(db, a, room)?;
+    if !can_contribute(a, &acc) {
+        return Err(DENIED);
+    }
+    let changed = db
+        .execute(
+            "INSERT INTO im_discussion_inputs(message,discussion,generation,session)
+        SELECT m.id,d.id,d.generation,?1 FROM im_accepting_inputs d
+        JOIN im_messages m ON m.room=d.room AND m.topic=d.topic AND m.id=?2
+        WHERE d.trigger_seq>=?3 AND d.id=?4 AND d.generation=?5 AND d.room=?6",
+            params![a.session, message, acc.visible_from, did, generation, room],
+        )
+        .map_err(sql)?;
+    if changed != 1 {
+        return Err(STALE);
+    }
+    audit(db, a, "discussion.supplement", message)
+}
+
 pub(super) fn mentioned(
     db: &Connection,
     a: &Actor,
@@ -241,13 +277,15 @@ fn show(db: &Connection, a: &Actor, did: &str) -> Res<Value> {
     let acc = im::access(db, a, &r)?;
     im::message(db, a, &r, &trigger)?;
     let mut result=db.query_row("SELECT topic,mode,status,reason,generation,calls,tokens,budget,deadline,
-        CASE WHEN room_version=?2 AND status='running' THEN preview END,initiator,max_calls
-        FROM im_discussions WHERE id=?1",params![did,acc.version],|row|Ok(json!({
+        CASE WHEN room_version=?2 AND status='running' THEN preview END,initiator,max_calls,
+        ?3 AND EXISTS(SELECT 1 FROM im_accepting_inputs WHERE id=?1)
+        FROM im_discussions WHERE id=?1",params![did,acc.version,can_contribute(a,&acc)],|row|Ok(json!({
             "id":did,"conversation_id":r,"trigger_id":trigger,"topic":row.get::<_,String>(0)?,
             "mode":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"reason":row.get::<_,Option<String>>(3)?,
             "generation":row.get::<_,i64>(4)?,"calls":row.get::<_,i64>(5)?,"tokens":row.get::<_,i64>(6)?,
             "budget":row.get::<_,i64>(7)?,"deadline":row.get::<_,i64>(8)?,"preview":row.get::<_,Option<String>>(9)?,
-            "initiator":row.get::<_,String>(10)?,"max_calls":row.get::<_,i64>(11)?
+            "initiator":row.get::<_,String>(10)?,"max_calls":row.get::<_,i64>(11)?,
+            "can_interject":row.get::<_,bool>(12)?
         }))).map_err(sql)?;
     // A downgrade can take effect independently of a conversation version
     // change. Never expose a prior internal turn or in-flight preview by ID.

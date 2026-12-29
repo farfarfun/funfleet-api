@@ -11,6 +11,7 @@ mod import;
 mod memory;
 mod model;
 mod sources;
+pub(super) use discussion::supplement;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const HIDDEN: StatusCode = StatusCode::NOT_FOUND;

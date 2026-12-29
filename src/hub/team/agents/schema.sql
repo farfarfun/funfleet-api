@@ -39,6 +39,20 @@ CREATE TABLE IF NOT EXISTS im_discussions(
 CREATE UNIQUE INDEX IF NOT EXISTS im_discussions_active ON im_discussions(room,topic)
     WHERE status IN('queued','running','stopping');
 CREATE INDEX IF NOT EXISTS im_discussions_queue ON im_discussions(status,created);
+CREATE TABLE IF NOT EXISTS im_discussion_inputs(
+    message TEXT PRIMARY KEY REFERENCES im_messages(id),
+    discussion TEXT NOT NULL REFERENCES im_discussions(id),
+    generation INTEGER NOT NULL, session TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS im_discussion_inputs_turn ON im_discussion_inputs(discussion,generation);
+CREATE VIEW IF NOT EXISTS im_accepting_inputs AS
+    SELECT d.id,d.room,d.topic,d.generation,t.seq AS trigger_seq FROM im_discussions d
+    JOIN im_rooms c ON c.id=d.room AND c.version=d.room_version AND c.allow_model AND NOT c.closed
+    JOIN im_messages t ON t.id=d.trigger_id AND NOT t.withdrawn
+    WHERE d.deadline>unixepoch() AND d.calls<d.max_calls
+    AND (d.status='queued' OR (d.status='running' AND
+        (d.calls<json_array_length(d.plan) OR (d.mode='host' AND d.calls=1))))
+    AND (SELECT count(*) FROM im_discussion_inputs WHERE discussion=d.id)<8;
 CREATE TABLE IF NOT EXISTS im_turns(
     id TEXT PRIMARY KEY,discussion TEXT NOT NULL REFERENCES im_discussions(id),step INTEGER NOT NULL,
     agent TEXT NOT NULL,version INTEGER NOT NULL,status TEXT NOT NULL,role TEXT NOT NULL,

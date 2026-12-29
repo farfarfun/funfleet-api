@@ -35,6 +35,10 @@ struct Message {
     generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<agents::Limits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discussion_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discussion_generation: Option<i64>,
 }
 
 fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<Option<Value>> {
@@ -43,8 +47,9 @@ fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<
             AND p.seq>=?3 AND (?4 OR p.id NOT IN im_restricted)),m.mentions,m.version,m.withdrawn,m.created,m.task,
         (SELECT json_group_array(json_object('id',f.id,'mime',f.mime,'name',f.name,'size',length(f.data)))
             FROM im_attachments f WHERE f.message=m.id),
-        (SELECT t.state FROM team_tasks t WHERE t.id=m.task)
-        FROM im_messages m WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (?4 OR m.id NOT IN im_restricted)",
+        (SELECT t.state FROM team_tasks t WHERE t.id=m.task),i.discussion,i.generation
+        FROM im_messages m LEFT JOIN im_discussion_inputs i ON i.message=m.id
+        WHERE m.room=?1 AND m.id=?2 AND m.seq>=?3 AND (?4 OR m.id NOT IN im_restricted)",
         params![r,mid,start,internal],|row|Ok(json!({
             "id":mid,"seq":row.get::<_,i64>(0)?,"kind":row.get::<_,String>(1)?,
             "author_id":row.get::<_,String>(2)?,"author_kind":row.get::<_,String>(3)?,
@@ -54,6 +59,8 @@ fn read(db: &Connection, r: &str, mid: &str, start: i64, internal: bool) -> Res<
             "version":row.get::<_,i64>(9)?,"withdrawn":row.get::<_,bool>(10)?,
             "created":row.get::<_,i64>(11)?,"task_id":row.get::<_,Option<String>>(12)?,
             "task_state":row.get::<_,Option<String>>(14)?,
+            "discussion_id":row.get::<_,Option<String>>(15)?,
+            "discussion_generation":row.get::<_,Option<i64>>(16)?,
             "attachments":serde_json::from_str::<Value>(&row.get::<_,String>(13)?).unwrap_or_default()
         }))).optional().map_err(sql)
 }
@@ -219,6 +226,25 @@ fn post_human(db: &Connection, a: &Actor, r: &str, origin: &str, mut m: Message)
     }
     let (mid, new) = insert(db, r, sender, &m, "text", None)?;
     if new {
+        if m.discussion_id.is_some() || m.discussion_generation.is_some() {
+            if m.text.len() > 2048
+                || !m.mentions.is_empty()
+                || !m.attachments.is_empty()
+                || !m.skills.is_empty()
+                || m.limits.is_some()
+                || m.reply_to.is_some()
+            {
+                return Err(BAD);
+            }
+            agents::supplement(
+                db,
+                a,
+                r,
+                &mid,
+                m.discussion_id.as_deref().ok_or(BAD)?,
+                m.discussion_generation.ok_or(BAD)?,
+            )?;
+        }
         if let Some(parent) = &m.reply_to {
             if db
                 .query_row(
