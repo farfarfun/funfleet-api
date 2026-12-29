@@ -6,6 +6,15 @@ use tokio::process::Command;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum View {
+    WriteReview {
+        workspace: String,
+        id: String,
+        lease: String,
+        path: String,
+        head: String,
+        digest: String,
+        action: String,
+    },
     WriteBaseline {
         workspace: String,
         path: String,
@@ -110,6 +119,14 @@ pub(super) fn writable_path(path: &str) -> bool {
         )
 }
 
+pub(super) fn digest(bytes: &[u8]) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
+    hash.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub(super) async fn write_source(root: &std::path::Path, path: &str) -> Option<(Value, String)> {
     if !writable_path(path) || !root.join(".git").is_dir() || root.join(".git").is_symlink() {
         return None;
@@ -152,12 +169,7 @@ pub(super) async fn write_source(root: &std::path::Path, path: &str) -> Option<(
     if content.contains('\0') || content.contains("PRIVATE KEY-----") {
         return None;
     }
-    let hash = ring::digest::digest(&ring::digest::SHA256, content.as_bytes());
-    let digest: String = hash
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let digest = digest(content.as_bytes());
     Some((
         json!({"head":head.trim(),"digest":digest,"dirty":dirty}),
         content,
@@ -280,6 +292,16 @@ pub(super) async fn read(
         {
             result.output = serde_json::json!(flags).to_string();
             result.success = true;
+        }
+        return result;
+    }
+    if matches!(&request.view, View::WriteReview { .. }) {
+        #[cfg(target_os = "linux")]
+        if std::env::var("FUNFLEET_WRITES").as_deref() == Ok("1")
+            && let Some(data) = write_runner::review(roots, &request.view).await
+        {
+            result.success = true;
+            result.output = data;
         }
         return result;
     }
@@ -477,7 +499,8 @@ pub(super) async fn read(
     };
     let mut cmd = git(root);
     match &request.view {
-        View::WriteBaseline { .. }
+        View::WriteReview { .. }
+        | View::WriteBaseline { .. }
         | View::Paths { .. }
         | View::ForkSnapshot { .. }
         | View::OpencodeModels { .. }
@@ -664,7 +687,7 @@ fn description(path: &std::path::Path) -> Option<String> {
     None
 }
 
-fn git(root: &std::path::Path) -> Command {
+pub(super) fn git(root: &std::path::Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .env_clear()
@@ -794,7 +817,11 @@ fn open_project_path(root: &std::path::Path, path: &str) -> Result<std::fs::File
 }
 
 #[cfg(unix)]
-fn read_regular(root: &std::path::Path, path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+pub(super) fn read_regular(
+    root: &std::path::Path,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let file = open_project_path(root, path)?;
     let meta = file.metadata().map_err(|_| "read-failed")?;

@@ -1667,6 +1667,7 @@ async fn inspect(
         view,
         project::View::ForkSnapshot { .. }
             | project::View::WriteBaseline { .. }
+            | project::View::WriteReview { .. }
             | project::View::QuotasWithoutKimi
             | project::View::PiModels
             | project::View::ClaudeModels
@@ -2773,6 +2774,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/events", get(events))
         .route("/api/events",get(sync::events))
         .route("/api/visibility",post(sync::visibility))
+        .route("/api/v2/writes/{id}/diff",get(writes::diff).layer(axum::middleware::map_response(auth::private_response)))
+        .route("/api/v2/writes/{id}/resolve",post(writes::resolve))
         .route("/api/v2/writes/{id}/stop",post(writes::stop))
         .route("/api/v2/runner/writes/reconcile",post(writes::reconcile))
         .route("/api/v2/writes/prepare",post(writes::prepare))

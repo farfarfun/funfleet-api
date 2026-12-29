@@ -10,6 +10,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             state TEXT NOT NULL DEFAULT 'requested'
         );
         CREATE TABLE IF NOT EXISTS write_runs(id TEXT PRIMARY KEY REFERENCES write_tasks(id),lease TEXT NOT NULL,dirty INTEGER);
+        CREATE TABLE IF NOT EXISTS write_decisions(id TEXT PRIMARY KEY REFERENCES write_tasks(id),action TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS write_watch(id TEXT PRIMARY KEY REFERENCES write_tasks(id),seen INTEGER NOT NULL);
         CREATE TRIGGER IF NOT EXISTS write_scope_fixed
         BEFORE UPDATE OF id,scope,generation,expires ON write_tasks
@@ -453,4 +454,116 @@ pub(super) async fn list(Tenant(hub): Tenant, h: HeaderMap, Query(thread): Query
         'expires',expires,'state',state,'dirty',dirty) FROM write_tasks LEFT JOIN write_runs USING(id)
         WHERE scope->>'thread'=?1 ORDER BY generation DESC LIMIT 100",[thread.thread])?;
     Ok(Json(json!({"tasks":tasks})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Resolution {
+    generation: i64,
+    action: String,
+}
+
+pub(super) async fn diff(Tenant(hub): Tenant, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    owner(&hub, &h)?;
+    review(&hub, &id, None).await
+}
+
+pub(super) async fn resolve(
+    Tenant(hub): Tenant,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Resolution>,
+) -> Reply {
+    owner(&hub, &h)?;
+    if !matches!(input.action.as_str(), "keep" | "discard") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    review(&hub, &id, Some(input)).await
+}
+
+async fn review(hub: &Hub, id: &str, resolution: Option<Resolution>) -> Reply {
+    let action = resolution.as_ref().map_or("diff", |r| r.action.as_str());
+    let final_state = if action == "keep" {
+        "kept"
+    } else {
+        "discarded"
+    };
+    let (scope, lease) = {
+        let db = hub.lock()?;
+        let task = read(&db, id)?;
+        if let Some(r) = &resolution {
+            if task["generation"] != r.generation {
+                return Err(StatusCode::CONFLICT);
+            }
+            if task["state"] == final_state {
+                return Ok(Json(task));
+            }
+        }
+        if task["state"] != "review" && !(action == "diff" && task["state"] == "kept") {
+            return Err(StatusCode::CONFLICT);
+        }
+        let scope: Scope = serde_json::from_value(task["scope"].clone()).map_err(|_| INTERNAL)?;
+        let lease: String = db
+            .query_row(
+                "SELECT lease FROM write_runs r JOIN machines m ON m.name=?2
+            WHERE r.id=?1 AND m.write_isolation AND m.project AND m.seen>=unixepoch()-15
+            AND ?3 IN (SELECT value FROM json_each(m.workspaces))",
+                params![id, scope.machine, scope.workspace],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| INTERNAL)?
+            .ok_or(StatusCode::CONFLICT)?;
+        if resolution.is_some() {
+            // Pin the first decision before the RPC. Lost replies can only retry that decision.
+            db.execute(
+                "INSERT OR IGNORE INTO write_decisions VALUES(?1,?2)",
+                params![id, action],
+            )
+            .map_err(|_| INTERNAL)?;
+            if !db
+                .query_row(
+                    "SELECT action=?2 FROM write_decisions WHERE id=?1",
+                    params![id, action],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|_| INTERNAL)?
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+        }
+        (scope, lease)
+    };
+    let Json(result) = request_inspection(
+        hub,
+        scope.machine,
+        project::View::WriteReview {
+            workspace: scope.workspace,
+            path: scope.path.clone(),
+            head: scope.head,
+            digest: scope.digest,
+            id: id.to_owned(),
+            lease,
+            action: action.into(),
+        },
+    )
+    .await?;
+    if !result.success {
+        return Err(StatusCode::CONFLICT);
+    }
+    let reply: Value = serde_json::from_str(&result.output).map_err(|_| INTERNAL)?;
+    if reply["copyId"] != id || reply["path"] != scope.path || reply["action"] != action {
+        return Err(StatusCode::CONFLICT);
+    }
+    if resolution.is_none() {
+        return Ok(Json(reply));
+    }
+    let db = hub.lock()?;
+    db.execute(
+        "UPDATE write_tasks SET state=?2 WHERE id=?1 AND state='review'",
+        params![id, final_state],
+    )
+    .map_err(|_| INTERNAL)?;
+    hub.notify();
+    Ok(Json(read(&db, id)?))
 }

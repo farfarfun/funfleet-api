@@ -102,15 +102,15 @@ async fn forward(
     Ok(([("content-type", "text/event-stream")], bytes))
 }
 
-impl Assignment {
-    fn name(&self) -> String {
-        let hash = ring::digest::digest(&ring::digest::SHA256, self.lease.as_bytes());
-        let id: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        format!("funfleet-{id}")
-    }
+fn run_name(lease: &str) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, lease.as_bytes());
+    let id: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    format!("funfleet-{id}")
+}
 
+impl Assignment {
     async fn cleanup(&self) -> bool {
-        let name = self.name();
+        let name = run_name(&self.lease);
         let label = format!("label=funfleet.run={name}");
         for attempt in 0..2 {
             let mut cmd = tokio::process::Command::new("/usr/bin/docker");
@@ -149,7 +149,7 @@ impl Assignment {
             return "absent";
         }
         if dir.is_symlink()
-            || fs::read_to_string(dir.join("run")).ok().as_deref() != Some(&self.name())
+            || fs::read_to_string(dir.join("run")).ok().as_deref() != Some(&run_name(&self.lease))
         {
             return "unknown";
         }
@@ -203,7 +203,7 @@ impl Assignment {
         }
         let dir = config.home.join(&self.id);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        fs::write(dir.join("run"), self.name())?;
+        fs::write(dir.join("run"), run_name(&self.lease))?;
         fs::write(dir.join("base"), &content)?;
         let socket = dir.join("model.sock");
         let listener = tokio::net::UnixListener::bind(&socket)?;
@@ -219,7 +219,7 @@ impl Assignment {
                 post(move |Json(body): Json<Value>| forward(auth, model, used, body)),
             )
             .layer(axum::extract::DefaultBodyLimit::max(524288));
-        let name = self.name();
+        let name = run_name(&self.lease);
         let mut cmd = funfleet_core::offline_container(&config.image, &name, false)?;
         cmd.args([
             "--label",
@@ -353,4 +353,92 @@ pub(super) async fn work(
             eprintln!("Write outcome not confirmed by Hub");
         }
     }
+}
+
+pub(super) async fn review(
+    roots: &BTreeMap<String, PathBuf>,
+    view: &project::View,
+) -> Option<String> {
+    let project::View::WriteReview {
+        workspace,
+        id,
+        lease,
+        path,
+        head,
+        digest,
+        action,
+    } = view
+    else {
+        return None;
+    };
+    if !history::local_id(Agent::Codex, id)
+        || !history::local_id(Agent::Codex, lease)
+        || !project::writable_path(path)
+    {
+        return None;
+    }
+    let config = Config::load(roots)?;
+    let dir = config.home.join(id);
+    let mut reply = json!({"action":action,"copyId":id,"path":path});
+    let run = run_name(lease);
+    if dir.is_symlink() {
+        return None;
+    }
+    if action == "discard" && !dir.try_exists().ok()? {
+        return Some(reply.to_string());
+    }
+    if project::read_regular(&dir, "run", 100).ok()? != run.as_bytes() {
+        return None;
+    }
+    match action.as_str() {
+        "discard" => {
+            for file in ["candidate", "base", "model.sock"] {
+                let target = dir.join(file);
+                if target.try_exists().ok()? {
+                    fs::remove_file(target).ok()?;
+                }
+            }
+            fs::remove_file(dir.join("run")).ok()?;
+            fs::remove_dir(dir).ok()?;
+        }
+        "diff" | "keep" => {
+            let base = project::read_regular(&dir, "base", 32768).ok()?;
+            if project::digest(&base) != *digest {
+                return None;
+            }
+            let candidate = dir.join("candidate");
+            if candidate.is_symlink() {
+                return None;
+            }
+            let mut diff = String::new();
+            if candidate.try_exists().ok()? {
+                project::read_regular(&dir, "candidate", 32768).ok()?;
+                let mut git = project::git(&dir);
+                git.kill_on_drop(true).args([
+                    "diff",
+                    "--no-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    "base",
+                    "candidate",
+                ]);
+                let out = tokio::time::timeout(Duration::from_secs(5), git.output())
+                    .await
+                    .ok()?
+                    .ok()?;
+                if !matches!(out.status.code(), Some(0 | 1)) {
+                    return None;
+                }
+                diff = String::from_utf8(out.stdout).ok()?;
+            }
+            let drift = project::write_source(roots.get(workspace)?, path)
+                .await
+                .is_none_or(|(meta, _)| meta["head"] != *head || meta["digest"] != *digest);
+            reply["diff"] = json!(diff);
+            reply["drift"] = json!(drift);
+        }
+        _ => return None,
+    }
+    Some(reply.to_string())
 }
