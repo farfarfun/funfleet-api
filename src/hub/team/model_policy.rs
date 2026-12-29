@@ -152,25 +152,52 @@ pub(super) async fn update(
     })
 }
 
+impl Policy {
+    fn permits_discussion(&self, access: &im::Access) -> bool {
+        self.discussion_origin.is_some()
+            && self.discussion_origin == gateway()
+            && (access.internal || self.allow_guests)
+    }
+}
+
+// These two hints are scoped to the caller. The selected Agent, materials
+// and execution resource still need their own checks when the user submits.
+pub(super) fn room_permissions(db: &Connection, access: &im::Access) -> Res<(bool, bool)> {
+    if !access.allow_model {
+        return Ok((false, false));
+    }
+    let available = models();
+    let discussion = gateway().is_some() && !available.is_empty();
+    let execution = access.internal && !available.is_empty();
+    if let Some(project) = &access.project
+        && let Some(p) = load(db, project)?
+    {
+        let enabled = p.models.iter().any(|m| available.contains(m));
+        return Ok((
+            enabled && p.permits_discussion(access),
+            enabled && execution && !p.runner_origins.is_empty(),
+        ));
+    }
+    Ok((discussion, execution))
+}
+
 pub(super) fn check_discussion(db: &Connection, a: &Actor, room: &str, model: &str) -> Res<()> {
     let access = im::access(db, a, room)?;
     if !access.allow_model {
         return Err(FORBIDDEN);
     }
-    let Some(project) = access.project else {
-        return Ok(());
-    };
-    let Some(p) = load(db, &project)? else {
-        return Ok(());
-    };
-    if p.discussion_origin.is_none()
-        || p.discussion_origin != gateway()
-        || (!access.internal && !p.allow_guests)
-        || p.models.is_empty()
-        || (!model.is_empty()
-            && (!p.models.iter().any(|m| m == model) || !models().iter().any(|m| m == model)))
+    if let Some(project) = &access.project
+        && let Some(p) = load(db, project)?
     {
-        return Err(FORBIDDEN);
+        let available = models();
+        if !p.permits_discussion(&access)
+            || !p
+                .models
+                .iter()
+                .any(|m| (model.is_empty() || m == model) && available.contains(m))
+        {
+            return Err(FORBIDDEN);
+        }
     }
     Ok(())
 }
