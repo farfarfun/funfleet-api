@@ -23,6 +23,7 @@ mod settings;
 mod steer;
 mod sync;
 mod telegram;
+mod title;
 mod translation;
 mod uploads;
 mod voice;
@@ -368,7 +369,7 @@ async fn snapshot(
         WHERE r.archived=0 AND r.native IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM sessions active WHERE active.thread=r.id AND active.state='running') LIMIT 64",[])?;
     Ok(Json(
-        json!({"serviceTier":service_tier,"transcriptionProviders":voice::configured(hub.owner),"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
+        json!({"titleSuggestionAvailable":model_endpoint("FUNFLEET_TITLE").is_some(),"serviceTier":service_tier,"transcriptionProviders":voice::configured(hub.owner),"translationAvailable":available,"translateInputByDefault":translate_default,"worktree":worktree,"desktopView":desktop,"maxInlineBytes":uploads::inline_bytes(),"maxUploadBytes":uploads::max_bytes(),"draftUploads":true,"terminalControlled":controlled,"owner":hub.owner,"readScope":hub.read_scope,"page":receipt,"notes":notes,"machines":machines,"sessions":sessions,"messages":messages,"approvals":approvals}),
     ))
 }
 
@@ -2202,6 +2203,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER,opencode_models INTEGER,kimi_models INTEGER,grok_models INTEGER,supervised_instance TEXT,copilot_modes INTEGER);
+        CREATE TEMP TABLE title_requests(thread TEXT,started INTEGER,active INTEGER);
         CREATE TEMP TABLE runner_restarts(machine TEXT PRIMARY KEY,instance TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS machine_labels(machine TEXT PRIMARY KEY,label TEXT,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,machine TEXT,agent TEXT,prompt TEXT,
@@ -2591,6 +2593,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/sessions/{id}/external-refs",get(refs::get).put(refs::put))
         .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
         .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
+        .route("/api/sessions/{id}/title-suggestion",post(title::suggest).layer(axum::middleware::map_response(auth::private_response)))
         .route("/api/sessions/{id}/copilot-agent-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/collaboration-mode",post(settings::set_mode))
         .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))

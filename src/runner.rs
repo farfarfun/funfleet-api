@@ -808,6 +808,7 @@ pub(super) fn clear_hub_credentials(cmd: &mut Command) {
         "FUNFLEET_ELEVENLABS_TRANSCRIPTION_KEY",
         "FUNFLEET_DEEPGRAM_TRANSCRIPTION_KEY",
         "FUNFLEET_TRANSLATION_KEY",
+        "FUNFLEET_TITLE_KEY",
         "TELEGRAM_BOT_TOKEN",
         "FUNFLEET_TELEGRAM_WEBHOOK_SECRET",
         "FUNFLEET_TOKEN",
