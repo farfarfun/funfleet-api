@@ -382,7 +382,7 @@ fn finish(db: &Connection, job: &Job, answer: &model::Answer) -> Res<()> {
             ..speaker.clone()
         });
     } else {
-        im::agent_reply(
+        let reply = im::agent_reply(
             db,
             &job.r,
             &speaker.agent,
@@ -392,6 +392,7 @@ fn finish(db: &Connection, job: &Job, answer: &model::Answer) -> Res<()> {
             &job.trigger,
             job.internal,
         )?;
+        sources::index(db, reply["id"].as_str().ok_or(INTERNAL)?, &job.turn_id).map_err(sql)?;
     }
     let status = if job.index + 1 < plan.len() {
         "queued"

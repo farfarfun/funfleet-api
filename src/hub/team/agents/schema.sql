@@ -46,3 +46,8 @@ CREATE TABLE IF NOT EXISTS im_turns(
     reserved INTEGER NOT NULL,used INTEGER,started INTEGER NOT NULL DEFAULT(unixepoch()),
     UNIQUE(discussion,step)
 );
+-- Only index text that actually reached a completed assistant reply.
+CREATE TABLE IF NOT EXISTS im_reply_inputs(
+    kind TEXT NOT NULL CHECK(kind IN ('message','memory')), source TEXT NOT NULL,
+    reply TEXT NOT NULL REFERENCES im_messages(id), PRIMARY KEY(kind,source,reply)
+) WITHOUT ROWID;

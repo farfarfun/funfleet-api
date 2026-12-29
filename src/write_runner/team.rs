@@ -312,7 +312,13 @@ pub async fn team_runner(root: &Path) -> Result<(), Error> {
         let result = execute(&lease, &mut gate, config.clone(), root, &machine)
             .await
             .unwrap_or_else(|_| json!({"state":"failed"}));
-        if gate.report(result.clone()).await.is_err() {
+        let ack = gate.report(result.clone()).await;
+        // Revocation can race the final result after the container has exited.
+        if ack.is_err()
+            || (result["state"] == "completed"
+                && ack.is_ok_and(|reply| reply["stop"] == true)
+                && gate.report(json!({"state":"cancelled"})).await.is_err())
+        {
             eprintln!(
                 "Outcome not acknowledged for {}; reconcile at the Hub",
                 lease.id

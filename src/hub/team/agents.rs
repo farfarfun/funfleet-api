@@ -10,6 +10,7 @@ mod discussion;
 mod import;
 mod memory;
 mod model;
+mod sources;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const HIDDEN: StatusCode = StatusCode::NOT_FOUND;
@@ -18,7 +19,15 @@ const STALE: StatusCode = StatusCode::CONFLICT;
 const BUSY: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("agents/schema.sql"))
+    let upgrade:bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='im_reply_inputs')",
+        [],|row|row.get(0)
+    )?;
+    db.execute_batch(include_str!("agents/schema.sql"))?;
+    if upgrade {
+        sources::backfill(db)?;
+    }
+    Ok(())
 }
 
 pub(super) fn routes() -> Router<Arc<Team>> {
@@ -59,9 +68,8 @@ pub(super) fn interrupt(db: &Connection, r: &str, reason: &str) -> Res<()> {
     Ok(())
 }
 
-pub(super) fn invalidate_source(db: &Connection, r: &str, mid: &str) -> Res<()> {
-    db.execute("UPDATE team_memories SET status='forgotten',text='',version=version+1,updated=unixepoch() WHERE source=?1
-        AND status!='forgotten'",[mid]).map_err(sql)?;
+pub(super) fn invalidate_source(db: &Connection, a: &Actor, r: &str, mid: &str) -> Res<()> {
+    sources::invalidate(db, a, "message", mid)?;
     interrupt(db, r, "SOURCE_CHANGED")
 }
 

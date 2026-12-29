@@ -36,6 +36,16 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE channel_consents ADD COLUMN template TEXT NOT NULL DEFAULT '';",
         )?;
     }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_bots') WHERE name='message_id')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "ALTER TABLE channel_bots ADD COLUMN message_id INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE channel_bots ADD COLUMN active INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
     Ok(())
 }
 

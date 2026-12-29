@@ -336,6 +336,7 @@ async fn update(
             _ => return Err(DENIED),
         };
         cancel(db, &key)?;
+        sources::invalidate(db, &a, "memory", &key)?;
         db.execute(
             "UPDATE team_memories SET status=?2,text=coalesce(?3,text),version=version+1,
             reviewer=?4,expires=coalesce(?5,expires),updated=unixepoch() WHERE id=?1",

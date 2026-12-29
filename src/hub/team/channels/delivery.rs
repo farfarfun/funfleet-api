@@ -294,12 +294,17 @@ fn claim(db: &Connection, cfg: &App) -> Res<Option<Dispatch>> {
                 .map_err(sql)?
                 == 0
         {
+            db.execute(
+                "DELETE FROM channel_consents WHERE route=?1 AND template<>?2",
+                params![row.route, cfg.template],
+            )
+            .map_err(sql)?;
             return discard("no_consent");
         }
         if cfg.provider == "telegram"
             && !db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM channel_bots WHERE scope=?1 AND subject=?2)",
+                    "SELECT EXISTS(SELECT 1 FROM channel_bots WHERE scope=?1 AND subject=?2 AND active=1)",
                     params![link.scope, link.who],
                     |r| r.get::<_, bool>(0),
                 )
@@ -413,6 +418,11 @@ pub(in crate::hub::team) fn start(team: Arc<Team>) {
                     let _ = team.system(|db| {
                         db.execute("DELETE FROM channel_drafts WHERE expires<=unixepoch()", [])
                             .map_err(sql)?;
+                        db.execute(
+                            "DELETE FROM channel_bots WHERE active=0 AND started<unixepoch()-300",
+                            [],
+                        )
+                        .map_err(sql)?;
                         db.execute(
                             "DELETE FROM channel_external_messages WHERE expires<=unixepoch()",
                             [],

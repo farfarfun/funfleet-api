@@ -95,7 +95,7 @@ fn review(db: &Connection, a: &Actor, link: &Link, input: &Choice) -> Res<Review
         if cfg.provider == "telegram" {
             let started: bool = db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM channel_bots WHERE scope=?1 AND subject=?2)",
+                    "SELECT EXISTS(SELECT 1 FROM channel_bots WHERE scope=?1 AND subject=?2 AND active=1)",
                     params![link.scope, link.who],
                     |r| r.get(0),
                 )

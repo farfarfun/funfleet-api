@@ -196,8 +196,12 @@ pub(super) async fn report(
         if matches!(t.state.as_str(),"unknown"|"completed"|"cancelled"|"failed"){return Err(CONFLICT);}
         if !enforce(db,&t)? || !enabled{
             let updated=task(db,&key)?;
-            if updated.state=="stopping" && matches!(p.update,Update::Cancelled|Update::Failed){
-                updated.state(db,"cancelled","STOP_CONFIRMED")?;
+            if updated.state=="stopping" {
+                match p.update {
+                    Update::Cancelled|Update::Failed=>updated.state(db,"cancelled","STOP_CONFIRMED")?,
+                    Update::Unknown=>updated.state(db,"unknown","RUNNER_UNCERTAIN")?,
+                    _=>(),
+                }
             }
             return Ok(Json(json!({"stop":true})));
         }

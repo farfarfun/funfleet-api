@@ -98,8 +98,14 @@ struct Target {
     topic: String,
 }
 
-fn target(db: &Connection, a: &Actor, link: &Link, event: &Event) -> Res<Option<Target>> {
-    if event.ambiguous || (event.reply.is_none() && event.thread.is_none()) {
+fn target(
+    db: &Connection,
+    a: &Actor,
+    link: &Link,
+    cfg: &App,
+    event: &Event,
+) -> Res<Option<Target>> {
+    if !cfg.push || event.ambiguous || (event.reply.is_none() && event.thread.is_none()) {
         return Ok(None);
     }
     // A dangling reply must not silently fall through to a thread, nor may an
@@ -121,8 +127,8 @@ fn target(db: &Connection, a: &Actor, link: &Link, event: &Event) -> Res<Option<
     let Some((route, room, generation)) = db
         .query_row(
             "SELECT id,room,generation FROM channel_routes WHERE connection=?1 AND mode='full'
-          AND (?2 IS NULL OR id=?2) AND (?3 IS NULL OR thread=?3)",
-            params![link.id, rid, event.thread],
+          AND (?2 IS NULL OR id=?2) AND (?3 IS NULL OR thread=?3) AND (?4 OR thread IS NULL)",
+            params![link.id, rid, event.thread, cfg.topics],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -165,21 +171,30 @@ fn target(db: &Connection, a: &Actor, link: &Link, event: &Event) -> Res<Option<
 
 fn route(db: &Connection, cfg: &App, event: &Event) -> Res<&'static str> {
     if cfg.provider == "telegram" && !event.ambiguous {
-        if matches!(
+        let start = matches!(
             event.text.split_whitespace().next(),
             Some("/start" | "/app")
-        ) {
+        );
+        if start || event.text.trim() == "/stop" {
+            // Keep the last stop as a tombstone. A delayed command cannot turn
+            // the bot back on or cancel a newer opt-in, even in the same second.
+            let message_id = event.external.parse::<i64>().map_err(|_| BAD)?;
+            let changed = db.execute(
+                "INSERT INTO channel_bots(scope,subject,started,message_id,active) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(scope,subject) DO UPDATE SET started=excluded.started,
+                    message_id=excluded.message_id,active=excluded.active
+                 WHERE (excluded.started,excluded.message_id) > (started,message_id)",
+                params![cfg.scope(), event.who, event.date, message_id, start],
+            ).map_err(sql)?;
+            if changed == 0 {
+                return Ok("ignored");
+            }
+            if start {
+                return Ok("open");
+            }
             db.execute(
-                "INSERT INTO channel_bots(scope,subject,started) VALUES(?1,?2,?3)
-                ON CONFLICT(scope,subject) DO UPDATE SET started=max(started,excluded.started)",
-                params![cfg.scope(), event.who, event.date],
-            )
-            .map_err(sql)?;
-            return Ok("open");
-        }
-        if event.text.trim() == "/stop" {
-            db.execute(
-                "DELETE FROM channel_bots WHERE scope=?1 AND subject=?2",
+                "DELETE FROM channel_previews WHERE connection IN (SELECT id FROM channel_connections
+                 WHERE scope=?1 AND subject=?2 AND active=1)",
                 params![cfg.scope(), event.who],
             )
             .map_err(sql)?;
@@ -217,7 +232,7 @@ fn route(db: &Connection, cfg: &App, event: &Event) -> Res<&'static str> {
     {
         return Err(STALE);
     }
-    if let Some(t) = target(db, &a, &link, event)? {
+    if let Some(t) = target(db, &a, &link, cfg, event)? {
         let origin = format!("channel:{}", link.id);
         let key = format!("{}:{}", link.id, digest(&event.id));
         let message = im::incoming(
