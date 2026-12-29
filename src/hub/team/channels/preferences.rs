@@ -305,17 +305,7 @@ pub(super) async fn admin(
         )
         .map_err(sql)?;
         if input.revoke {
-            let ids = rows(
-                db,
-                "SELECT id FROM channel_connections WHERE scope=?1 AND space=?2 AND active=1",
-                params![cfg.scope(), a.space],
-                |r| r.get::<_, String>(0),
-            )?;
-            for cid in ids {
-                pairing::disconnect(db, &Link::load(db, &cid)?)?;
-            }
-            db.execute("DELETE FROM channel_pairings WHERE scope=?1", [cfg.scope()])
-                .map_err(sql)?;
+            pairing::revoke_app(db, &cfg)?;
         }
         audit(
             db,

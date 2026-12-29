@@ -271,7 +271,33 @@ pub(in crate::hub::team) fn suspend_user(db: &Connection, user: &str) -> Res<()>
     Ok(())
 }
 
-pub(super) fn disconnect(db: &Connection, link: &Link) -> Res<()> {
+pub(super) fn revoke_app(db: &Connection, cfg: &App) -> Res<()> {
+    // An administrator can withdraw the app's authority, but only the
+    // verified user can release their platform identity for a new owner.
+    let scope = cfg.scope();
+    let connections = rows(
+        db,
+        "SELECT id FROM channel_connections WHERE scope=?1 AND space=?2 AND active=1",
+        params![scope, cfg.space],
+        |row| row.get::<_, String>(0),
+    )?;
+    for id in connections {
+        let link = Link::load(db, &id)?;
+        revoke(db, &link)?;
+        clear_grants(db, &link, "app_revoked")?;
+    }
+    // Also stop users who started the bot but have not yet finished pairing.
+    db.execute(
+        "UPDATE channel_bots SET active=0,started=max(started,unixepoch()) WHERE scope=?1",
+        [&scope],
+    )
+    .map_err(sql)?;
+    db.execute("DELETE FROM channel_pairings WHERE scope=?1", [&scope])
+        .map_err(sql)?;
+    Ok(())
+}
+
+fn disconnect(db: &Connection, link: &Link) -> Res<()> {
     revoke(db, link)?;
     clear_grants(db, link, "unlinked")?;
     db.execute(
