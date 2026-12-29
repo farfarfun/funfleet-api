@@ -975,6 +975,9 @@ fn update_session(hub: &Hub, db: &Connection, id: &str, edit: Edit) -> Result<()
     if edit.archived.is_some() {
         control::check(db, id, None)?;
     }
+    if edit.archived == Some(true) {
+        writes::ensure_settled(db, id)?;
+    }
     if db.execute("UPDATE sessions SET title=coalesce(?2,title),pinned=coalesce(?3,pinned),archived=coalesce(?4,archived),title_locked=coalesce(?5,title_locked),translate_input=coalesce(?6,translate_input)
         WHERE id=?1 AND thread=id AND (coalesce(?4,0)=0 OR NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running')))",
         params![id,edit.title,edit.pinned,edit.archived,edit.title_locked,edit.translate_input]).map_err(|_| INTERNAL)?==0 {return Err(StatusCode::CONFLICT)}
@@ -1059,6 +1062,7 @@ async fn remove(
     {
         return Err(StatusCode::NOT_FOUND);
     }
+    writes::ensure_settled(&db, &id)?;
     if db.execute("DELETE FROM sessions WHERE thread=?1 AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND thread=id AND archived=1) AND NOT EXISTS(SELECT 1 FROM session_jobs WHERE thread=?1 AND body->>'status'='running')
         AND NOT EXISTS(SELECT 1 FROM sessions WHERE thread=?1 AND state IN ('queued','running'))",[&id]).map_err(|_| INTERNAL)?==0 {
         return Err(StatusCode::CONFLICT);

@@ -30,6 +30,9 @@ pub(super) async fn dissolve(
     if impact(&tx, &id)? != expected {
         return Err(StatusCode::CONFLICT);
     }
+    for session in expected["sessions"].as_array().ok_or(INTERNAL)? {
+        writes::ensure_settled(&tx, session["id"].as_str().ok_or(INTERNAL)?)?;
+    }
     tx.execute(
         "UPDATE sessions SET state='cancelled' WHERE state IN ('running','queued')
         AND thread IN (SELECT id FROM sessions WHERE id=?1 OR leader=?1)",

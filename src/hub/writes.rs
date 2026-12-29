@@ -12,6 +12,15 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS write_runs(id TEXT PRIMARY KEY REFERENCES write_tasks(id),lease TEXT NOT NULL,dirty INTEGER);
         CREATE TABLE IF NOT EXISTS write_decisions(id TEXT PRIMARY KEY REFERENCES write_tasks(id),action TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS write_watch(id TEXT PRIMARY KEY REFERENCES write_tasks(id),seen INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS write_thread ON write_tasks((scope->>'thread'),generation);
+        CREATE TEMP VIEW write_targets AS
+            SELECT s.id AS thread, s.machine, s.workspace FROM sessions s JOIN machines m ON s.machine=m.name
+            WHERE s.thread=s.id AND s.agent='codex' AND s.archived=0 AND s.worktree IS NULL
+              AND m.seen>=unixepoch()-15 AND m.project AND m.write_isolation
+              AND 'codex' IN (SELECT value FROM json_each(m.agents))
+              AND s.workspace IN (SELECT value FROM json_each(m.workspaces))
+              AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=s.id)
+              AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=s.id AND expires>unixepoch());
         CREATE TRIGGER IF NOT EXISTS write_scope_fixed
         BEFORE UPDATE OF id,scope,generation,expires ON write_tasks
         BEGIN SELECT raise(ABORT,'immutable write scope'); END;
@@ -73,19 +82,29 @@ impl Scope {
 
     fn check_target(&self, db: &Connection) -> Result<(), StatusCode> {
         let ok: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN machines m ON s.machine=m.name
-             WHERE s.id=?1 AND s.thread=s.id AND s.agent='codex' AND s.archived=0
-               AND s.machine=?2 AND s.workspace=?3 AND s.worktree IS NULL
-               AND m.seen>=unixepoch()-15 AND m.project AND m.write_isolation AND 'codex' IN (SELECT value FROM json_each(m.agents))
-               AND s.workspace IN (SELECT value FROM json_each(m.workspaces))
-               AND NOT EXISTS(SELECT 1 FROM desktop_views WHERE thread=s.id)
-               AND NOT EXISTS(SELECT 1 FROM terminal_control WHERE thread=s.id AND expires>unixepoch()))",
+            "SELECT EXISTS(SELECT 1 FROM write_targets WHERE thread=?1 AND machine=?2 AND workspace=?3)",
             params![self.thread,self.machine,self.workspace],|r|r.get(0)).map_err(|_|INTERNAL)?;
         if !ok {
             return Err(StatusCode::CONFLICT);
         }
         Ok(())
     }
+}
+
+pub(super) fn ensure_settled(db: &Connection, thread: &str) -> Result<(), StatusCode> {
+    let pending: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM write_tasks WHERE scope->>'thread'=?1 AND
+         (state IN ('claimed','running','stopping','unknown','review') OR
+          (state IN ('requested','approved') AND expires>unixepoch())))",
+            [thread],
+            |r| r.get(0),
+        )
+        .map_err(|_| INTERNAL)?;
+    if pending {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
 }
 
 fn owner(hub: &Hub, h: &HeaderMap) -> Result<(), StatusCode> {
@@ -285,8 +304,10 @@ pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
     let tx = db.transaction().map_err(|_| INTERNAL)?;
     let id: Option<String> = tx
         .query_row(
-            "SELECT id FROM write_tasks WHERE state='approved' AND expires>unixepoch()
-        AND scope->>'machine'=?1 AND NOT EXISTS(SELECT 1 FROM write_tasks WHERE scope->>'machine'=?1
+            "SELECT id FROM write_tasks JOIN write_targets t ON t.thread=scope->>'thread'
+        AND t.workspace=scope->>'workspace' AND t.machine=scope->>'machine'
+        WHERE state='approved' AND expires>unixepoch() AND t.machine=?1
+        AND NOT EXISTS(SELECT 1 FROM write_tasks WHERE scope->>'machine'=?1
             AND state IN ('claimed','running','stopping','unknown')) ORDER BY generation LIMIT 1",
             [machine],
             |r| r.get(0),
@@ -297,10 +318,6 @@ pub(super) async fn claim(Tenant(hub): Tenant, h: HeaderMap) -> Reply {
         return Ok(Json(Value::Null));
     };
     let mut task = read(&tx, &id)?;
-    let scope: Scope = serde_json::from_value(task["scope"].clone()).map_err(|_| INTERNAL)?;
-    if scope.check_target(&tx).is_err() {
-        return Ok(Json(Value::Null));
-    }
     if tx.execute("UPDATE write_tasks SET state='claimed' WHERE id=?1 AND state='approved' AND expires>unixepoch()",[&id]).map_err(|_|INTERNAL)?!=1{
         return Err(StatusCode::CONFLICT);
     }
