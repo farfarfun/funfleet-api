@@ -379,6 +379,7 @@ pub(super) async fn agent_models(
     let kind = match uri.path().rsplit('/').next() {
         Some("claude-models") => "claude",
         Some("pi-models") => "pi",
+        Some("copilot-models") => "copilot",
         Some("grok-models") => "grok",
         Some("dsh-models") => "dsh",
         Some("kimi-models") => "kimi",
@@ -393,7 +394,7 @@ pub(super) async fn agent_models(
                     "SELECT machine,agent,workspace,worktree IS NOT NULL FROM sessions WHERE id=?1 AND thread=id AND archived=0",
                     [&id], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)),
                 ).optional().map_err(|_| INTERNAL)?.ok_or(StatusCode::NOT_FOUND)?;
-            if agent != kind || (matches!(kind, "opencode" | "grok") && tree) {
+            if agent != kind || (matches!(kind, "opencode" | "grok" | "copilot") && tree) {
                 return Err(StatusCode::BAD_REQUEST);
             }
             (machine, Some(workspace))
@@ -401,16 +402,16 @@ pub(super) async fn agent_models(
             (id, query.cwd)
         };
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(agents) WHERE name=?1 AND value=?2 AND project AND
-            CASE ?2 WHEN 'grok' THEN grok_models WHEN 'dsh' THEN dsh_models WHEN 'kimi' THEN kimi_models WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
+            CASE ?2 WHEN 'copilot' THEN copilot_models WHEN 'grok' THEN grok_models WHEN 'dsh' THEN dsh_models WHEN 'kimi' THEN kimi_models WHEN 'pi' THEN pi_models WHEN 'opencode' THEN opencode_models ELSE claude_models END
             AND seen>=unixepoch()-15)",params![name,kind],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
             return Err(StatusCode::CONFLICT);
         }
-        if matches!(kind,"grok"|"kimi"|"opencode") && !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,cwd],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
+        if matches!(kind,"grok"|"kimi"|"opencode"|"copilot") && !db.query_row("SELECT EXISTS(SELECT 1 FROM machines,json_each(workspaces) WHERE name=?1 AND value=?2)",params![name,cwd],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)? {
             return Err(StatusCode::BAD_REQUEST);
         }
         (name, cwd.unwrap_or_default())
     };
-    let cache_key = if matches!(kind, "opencode" | "grok") {
+    let cache_key = if matches!(kind, "opencode" | "grok" | "copilot") {
         format!("{kind}:{workspace}")
     } else {
         kind.to_owned()
@@ -433,6 +434,7 @@ pub(super) async fn agent_models(
         &hub,
         name.clone(),
         match kind {
+            "copilot" => project::View::CopilotModels { workspace },
             "grok" => project::View::GrokModels { workspace },
             "dsh" => project::View::DshModels,
             "kimi" => project::View::KimiModels,
@@ -453,7 +455,9 @@ pub(super) async fn agent_models(
     } else {
         let models: Vec<Value> =
             serde_json::from_str(&data.output).map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if kind == "dsh" {
+        if kind == "copilot" {
+            project::model_aliases(Agent::Copilot, &models)
+        } else if kind == "dsh" {
             project::model_aliases(Agent::Dsh, &models)
         } else if matches!(kind, "kimi" | "grok") {
             project::model_aliases(

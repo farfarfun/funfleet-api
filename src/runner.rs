@@ -522,6 +522,8 @@ async fn run_slot(
         project_paths: cfg!(unix),
         pi_models: true,
         claude_models: true,
+        copilot_models: agents.contains(&Agent::Copilot)
+            && env::var("FUNFLEET_COPILOT_MODELS").as_deref() == Ok("1"),
         grok_models: agents.contains(&Agent::Grok),
         dsh_models: agents.contains(&Agent::Dsh)
             && env::var("FUNFLEET_DSH_MODELS").as_deref() == Ok("1"),

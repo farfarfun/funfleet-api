@@ -172,6 +172,8 @@ struct Poll {
     #[serde(default)]
     grok_models: bool,
     #[serde(default)]
+    copilot_models: bool,
+    #[serde(default)]
     codex_fork: bool,
     platform: Option<String>,
     version: Option<String>,

@@ -11,6 +11,9 @@ pub(super) enum View {
     ClaudeModels,
     KimiModels,
     DshModels,
+    CopilotModels {
+        workspace: String,
+    },
     GrokModels {
         workspace: String,
     },
@@ -197,7 +200,8 @@ pub(super) async fn read(
         return result;
     }
     let alias = match &request.view {
-        View::GrokModels { workspace }
+        View::CopilotModels { workspace }
+        | View::GrokModels { workspace }
         | View::OpencodeModels { workspace }
         | View::ForkSnapshot { workspace, .. }
         | View::LocalHistory { workspace, .. }
@@ -249,6 +253,7 @@ pub(super) async fn read(
     let catalog_agent = match request.view {
         View::ClaudeModels => Some(Agent::Claude),
         View::PiModels => Some(Agent::Pi),
+        View::CopilotModels { .. } => Some(Agent::Copilot),
         View::GrokModels { .. } => Some(Agent::Grok),
         View::DshModels => Some(Agent::Dsh),
         View::KimiModels => Some(Agent::Kimi),
@@ -262,6 +267,7 @@ pub(super) async fn read(
                     Agent::Claude => runner::claude_models().await,
                     Agent::Kimi => kimi_models().await,
                     Agent::Dsh => acp::dsh_models(root).await,
+                    Agent::Copilot => copilot_models(root).await,
                     Agent::Grok => {
                         let mut cmd = runner::agent_command(agent);
                         cmd.current_dir(root)
@@ -348,6 +354,7 @@ pub(super) async fn read(
         View::Paths { .. }
         | View::ForkSnapshot { .. }
         | View::OpencodeModels { .. }
+        | View::CopilotModels { .. }
         | View::GrokModels { .. }
         | View::DshModels
         | View::KimiModels
@@ -1168,4 +1175,32 @@ fn grok_model_list_ignores_unrelated_text() {
         ),
         [json!({"modelId":"other"}), json!({"modelId":"test"})]
     );
+}
+
+async fn copilot_models(root: &std::path::Path) -> std::io::Result<String> {
+    if std::env::var("FUNFLEET_COPILOT_MODELS").as_deref() != Ok("1") {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut cmd = runner::agent_command(Agent::Copilot);
+    cmd.current_dir(root)
+        .args(["--headless", "--stdio", "--no-auto-update"]);
+    let mut pipe = funfleet_core::Lines::spawn(cmd, 1048576)?;
+    pipe.send_frame(br#"{"jsonrpc":"2.0","id":1,"method":"models.list","params":{}}"#)
+        .await?;
+    for _ in 0..32 {
+        let reply: Value = serde_json::from_slice(&pipe.receive_frame().await?)?;
+        if reply.get("id").is_none() {
+            continue;
+        }
+        if reply["id"] != 1 || reply.get("method").is_some() || reply.get("error").is_some() {
+            break;
+        }
+        let result = &reply["result"];
+        let rows = result
+            .as_array()
+            .or_else(|| result.get("models")?.as_array())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        return Ok(json!(model_aliases(Agent::Copilot, rows)).to_string());
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
 }

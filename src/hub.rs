@@ -269,7 +269,7 @@ async fn snapshot(
         .map_err(|_| INTERNAL)?;
     let mut machines = query(
         &db,
-        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'opencodeModels',opencode_models,'dshModels',dsh_models,'kimiModels',kimi_models,'grokModels',grok_models,'supervisedRestart',json(iif(supervised_instance IS NULL,'false','true')),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
+        "SELECT json_object('name',name,'displayName',(SELECT label FROM machine_labels WHERE machine=machines.name),'worktrees',worktrees,'codexPlan',json(iif(codex_plan,'true','false')),'codexModels',json(codex_models),'codexCatalog',json(catalog),'opencodeModels',opencode_models,'dshModels',dsh_models,'kimiModels',kimi_models,'copilotModels',copilot_models,'grokModels',grok_models,'supervisedRestart',json(iif(supervised_instance IS NULL,'false','true')),'workspaces',json(workspaces),'project',project,'agents',json(agents),'online',seen>=unixepoch()-15) FROM machines ORDER BY name",
         [],
     )?;
     for machine in &mut machines {
@@ -1667,6 +1667,7 @@ async fn inspect(
         project::View::ForkSnapshot { .. }
             | project::View::PiModels
             | project::View::ClaudeModels
+            | project::View::CopilotModels { .. }
             | project::View::GrokModels { .. }
             | project::View::DshModels
             | project::View::KimiModels
@@ -1758,6 +1759,8 @@ async fn poll(
                     request.quotas
                 } else if matches!(item.job.view, project::View::ForkSnapshot { .. }) {
                     request.project && request.pinned_fork
+                } else if matches!(item.job.view, project::View::CopilotModels { .. }) {
+                    request.project && request.copilot_models
                 } else if matches!(item.job.view, project::View::GrokModels { .. }) {
                     request.project && request.grok_models
                 } else if matches!(item.job.view, project::View::DshModels) {
@@ -1857,14 +1860,14 @@ fn dispatch(
     let workspaces = serde_json::to_string(&roots).map_err(|_| INTERNAL)?;
     let agents = serde_json::to_string(&request.agents).map_err(|_| INTERNAL)?;
     let quotas = request.quotas && request.agents.iter().any(Agent::supports_quotas);
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND opencode_models=?12 AND project=?13 AND kimi_models=?14 AND grok_models=?15 AND supervised_instance IS ?16 AND copilot_modes=?17 AND dsh_models=?18 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.opencode_models,request.project,request.kimi_models,request.grok_models,request.supervised_instance,request.copilot_modes,request.dsh_models],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name=?1 AND agents=?2 AND workspaces=?3 AND codex_models IS ?4 AND worktrees=?5 AND codex_plan=?6 AND quotas=?7 AND opencode_modes=?8 AND fork_snapshot=?9 AND claude_modes=?10 AND codex_tiers=?11 AND opencode_models=?12 AND project=?13 AND kimi_models=?14 AND grok_models=?15 AND supervised_instance IS ?16 AND copilot_modes=?17 AND dsh_models=?18 AND copilot_models=?19 AND seen>=unixepoch()-15)",params![name,agents,workspaces,models,request.worktrees,plan,quotas,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.opencode_models,request.project,request.kimi_models,request.grok_models,request.supervised_instance,request.copilot_modes,request.dsh_models,request.copilot_models],|r|r.get::<_,bool>(0)).map_err(|_|INTERNAL)?{
         db.execute("DELETE FROM agent_catalog WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("DELETE FROM quota_cache WHERE machine=?1",[name]).map_err(|_|INTERNAL)?;
         db.execute("INSERT INTO broadcast(kind,target) VALUES('machine-updated',?1)",[name]).map_err(|_|INTERNAL)?;
         hub.notify();
     }
     db.execute(
-        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+        "INSERT OR REPLACE INTO machines VALUES(?1,?2,unixepoch(),?3,?4,?5,?6,?7,?8,?9,?10,coalesce((SELECT first_seen FROM machines WHERE name=?1),unixepoch()),?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         params![
             name,
             agents,
@@ -1873,7 +1876,7 @@ fn dispatch(
             models,
             request.worktrees,
             plan,
-            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models,request.claude_models,request.opencode_models,request.kimi_models,request.grok_models,request.supervised_instance,request.copilot_modes,request.dsh_models
+            quotas,request.platform,request.version,catalog,request.opencode_modes,request.pinned_fork,request.claude_modes,request.codex_tiers,request.project_paths,request.codex_fork,request.pi_models,request.claude_models,request.opencode_models,request.kimi_models,request.grok_models,request.supervised_instance,request.copilot_modes,request.dsh_models,request.copilot_models
         ],
     )
     .map_err(|_| INTERNAL)?;
@@ -2218,7 +2221,7 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
         CREATE TEMP TRIGGER replace_review AFTER UPDATE ON approvals BEGIN DELETE FROM telegram_reviews WHERE task=OLD.task; END;
         CREATE TEMP TABLE agent_catalog(machine TEXT,agent TEXT,models TEXT NOT NULL,fetched INTEGER NOT NULL,PRIMARY KEY(machine,agent));
         CREATE TEMP TABLE quota_cache(machine TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL);
-        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER,opencode_models INTEGER,kimi_models INTEGER,grok_models INTEGER,supervised_instance TEXT,copilot_modes INTEGER,dsh_models INTEGER);
+        CREATE TEMP TABLE machines(name TEXT PRIMARY KEY, agents TEXT, seen INTEGER,project INTEGER,workspaces TEXT,codex_models TEXT,worktrees INTEGER,codex_plan INTEGER,quotas INTEGER,platform TEXT,version TEXT,first_seen INTEGER,catalog TEXT,opencode_modes INTEGER,fork_snapshot INTEGER,claude_modes INTEGER,codex_tiers INTEGER,project_paths INTEGER,codex_fork INTEGER,pi_models INTEGER,claude_models INTEGER,opencode_models INTEGER,kimi_models INTEGER,grok_models INTEGER,supervised_instance TEXT,copilot_modes INTEGER,dsh_models INTEGER,copilot_models INTEGER);
         CREATE TEMP TABLE live_efforts(task TEXT PRIMARY KEY,body TEXT NOT NULL);
         CREATE TEMP TABLE title_requests(thread TEXT,started INTEGER,active INTEGER);
         CREATE TEMP TABLE runner_restarts(machine TEXT PRIMARY KEY,instance TEXT NOT NULL,expires INTEGER NOT NULL);
@@ -2680,6 +2683,8 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/machines/{id}/spawn",post(machine::spawn))
         .route("/api/machines/{id}/paths/exists",post(machine_paths))
         .route("/api/machines/{id}/list-directory",post(machine_directory))
+        .route("/api/machines/{id}/copilot-models",get(machine::agent_models))
+        .route("/api/sessions/{id}/copilot-models",get(machine::agent_models))
         .route("/api/machines/{id}/grok-models",get(machine::agent_models))
         .route("/api/sessions/{id}/grok-models",get(machine::agent_models))
         .route("/api/machines/{id}/dsh-models",get(machine::agent_models))
