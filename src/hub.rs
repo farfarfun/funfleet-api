@@ -22,6 +22,7 @@ mod scratch;
 mod settings;
 mod steer;
 mod sync;
+mod team;
 mod telegram;
 mod title;
 mod translation;
@@ -2824,6 +2825,7 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .layer(axum::Extension(devices::Relay::configured(hub_id)?))
         .layer(axum::Extension(hub_id))
         .with_state(Arc::new(registry))
+        .merge(team::routes(&owner_hub,port)?)
         .fallback_service(ServeDir::new("web"));
     if env::var("FUNFLEET_GITHUB_RECHECK").as_deref() == Ok("1")
         && env::var_os("FUNFLEET_GITHUB_KEY").is_some()

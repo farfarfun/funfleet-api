@@ -1,0 +1,160 @@
+//! External identities are never inferred from the v1 namespace bindings.
+//! Only a verified device and its original, recently authenticated browser can pair.
+mod delivery;
+mod inbox;
+mod pairing;
+mod platform;
+mod preferences;
+
+use super::*;
+use axum::extract::DefaultBodyLimit;
+use platform::{App, app};
+use std::collections::BTreeMap;
+
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const DENIED: StatusCode = StatusCode::FORBIDDEN;
+const MISSING: StatusCode = StatusCode::NOT_FOUND;
+const CONFLICT: StatusCode = StatusCode::CONFLICT;
+const STALE: StatusCode = StatusCode::GONE;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const INVALID: StatusCode = StatusCode::UNAUTHORIZED;
+const LIMITED: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+
+pub(super) use delivery::{enqueue, leave, start};
+
+pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(include_str!("channels/schema.sql"))
+}
+
+pub(super) fn routes() -> Router<Arc<Team>> {
+    Router::new()
+        .route("/api/v2/channels", get(preferences::index))
+        .route("/api/v2/channels/pair/start", post(pairing::begin))
+        .route("/api/v2/channels/pair/preview", post(pairing::preview))
+        .route("/api/v2/channels/pair/approve", post(pairing::approve))
+        .route("/api/v2/channels/pair/check", post(pairing::check))
+        .route("/api/v2/channels/pair/finish", post(pairing::finish))
+        .route("/api/v2/channels/unlink", post(pairing::unlink))
+        .route("/api/v2/channels/preview", post(preferences::preview))
+        .route("/api/v2/channels/confirm", post(preferences::confirm))
+        .route("/api/v2/channels/consent", post(preferences::consent))
+        .route("/api/v2/channels/admin", post(preferences::admin))
+        .route("/api/v2/channels/resolve", post(preferences::resolve))
+        .route("/api/v2/channels/pending", get(inbox::pending))
+        .route("/api/v2/channels/pending/preview", post(inbox::preview))
+        .route("/api/v2/channels/pending/confirm", post(inbox::confirm))
+        .route("/callbacks/{provider}/{app}", post(inbox::callback))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionId {
+    connection_id: String,
+}
+
+struct Link {
+    id: String,
+    app: String,
+    scope: String,
+    who: String,
+    space: String,
+    user: String,
+    session: String,
+    account: String,
+}
+
+impl Link {
+    fn load(db: &Connection, id: &str) -> Res<Self> {
+        db.query_row(
+            "SELECT id,app,scope,subject,space,user,session,account FROM channel_connections WHERE id=?1 AND active=1",
+            [id],
+            |r| Ok(Self{ id:r.get(0)?,app:r.get(1)?,scope:r.get(2)?,who:r.get(3)?,space:r.get(4)?,user:r.get(5)?,session:r.get(6)?,account:r.get(7)? }),
+        ).optional().map_err(sql)?.ok_or(MISSING)
+    }
+
+    fn owned(db: &Connection, a: &Actor, id: &str) -> Res<Self> {
+        let link = Self::load(db, id)?;
+        if link.space != a.space || link.user != a.user {
+            return Err(MISSING);
+        }
+        Ok(link)
+    }
+
+    fn valid(&self, db: &Connection, cfg: &App) -> Res<Actor> {
+        if self.scope != cfg.scope() || self.app != cfg.app || self.space != cfg.space {
+            return Err(MISSING);
+        }
+        available(db, cfg)?;
+        active_device(db, &self.space, &self.user, &self.session)
+    }
+}
+
+fn paused(db: &Connection, cfg: &App) -> Res<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channel_control WHERE app=?1 AND scope=?2 AND paused=1)",
+        params![cfg.app, cfg.scope()],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
+fn available(db: &Connection, cfg: &App) -> Res<()> {
+    if !cfg.enabled || paused(db, cfg)? {
+        return Err(UNAVAILABLE);
+    }
+    Ok(())
+}
+
+// Rejections must not roll back the counter for unauthenticated guesses.
+// A separate system transaction commits before identity validation/network I/O.
+fn limit(team: &Team, kind: &str, bucket: &str, maximum: i64, interval: i64) -> Res<()> {
+    let count = team.system(|db| {
+        db.query_row(
+            "INSERT INTO channel_limits(kind,bucket,until_at,count) VALUES(?1,?2,unixepoch()+?3,1)
+             ON CONFLICT(kind,bucket) DO UPDATE SET
+                count=CASE WHEN until_at<=unixepoch() THEN 1 ELSE count+1 END,
+                until_at=CASE WHEN until_at<=unixepoch() THEN unixepoch()+?3 ELSE until_at END RETURNING count",
+            params![kind,bucket,interval], |r| r.get::<_,i64>(0)
+        ).map_err(sql)
+    })?;
+    if count > maximum {
+        return Err(LIMITED);
+    }
+    Ok(())
+}
+
+fn rows<P: rusqlite::Params, T>(
+    db: &Connection,
+    query: &str,
+    args: P,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Res<Vec<T>> {
+    db.prepare(query)
+        .map_err(sql)?
+        .query_map(args, read)
+        .map_err(sql)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sql)
+}
+
+fn mask(subject: &str) -> String {
+    let suffix: String = subject
+        .chars()
+        .skip(subject.chars().count().saturating_sub(4).max(1))
+        .collect();
+    format!("••••{suffix}")
+}
+
+fn label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-:.".contains(&c))
+}

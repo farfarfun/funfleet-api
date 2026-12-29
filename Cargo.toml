@@ -8,6 +8,8 @@ funfleet-core = { path = "../funfleet-core" }
 axum = {version="0.8",features=["multipart"]}
 base64 = "0.22"
 ring = "0.17"
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+jsonwebtoken = { version = "9.3", default-features = false }
 time = {version="0.3",features=["parsing"]}
 webauthn-rs = {version="0.6.3",default-features=false}
 futures-util = {version="0.3",default-features=false,features=["std","sink"]}

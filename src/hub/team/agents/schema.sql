@@ -1,0 +1,48 @@
+CREATE TABLE IF NOT EXISTS team_assets(
+    id TEXT PRIMARY KEY, space TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
+    scope TEXT NOT NULL, project TEXT, head INTEGER NOT NULL DEFAULT 1,
+    published INTEGER, enabled INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0,
+    builtin INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE INDEX IF NOT EXISTS team_asset_scope ON team_assets(space,kind,scope,project);
+CREATE TABLE IF NOT EXISTS team_asset_versions(
+    asset TEXT NOT NULL REFERENCES team_assets(id), version INTEGER NOT NULL,
+    body TEXT NOT NULL CHECK(json_valid(body)), reviewed_by TEXT, created INTEGER NOT NULL DEFAULT(unixepoch()),
+    PRIMARY KEY(asset,version)
+);
+CREATE VIEW IF NOT EXISTS team_agents AS
+    SELECT a.*,v.body, v.body->>'name' AS name FROM team_assets a JOIN team_asset_versions v
+    ON v.asset=a.id AND v.version=a.published WHERE a.kind='agent';
+INSERT OR IGNORE INTO team_assets(id,space,owner,kind,scope,published,builtin)
+    VALUES('codex','*','','agent','space',1,1);
+INSERT OR IGNORE INTO team_asset_versions(asset,version,body,reviewed_by)
+    VALUES('codex',1,'{"name":"Codex","persona":"Discuss the current topic concisely. Answer in the user language.","rules":"No tools, no execution.","engine":"codex","model":"","skills":[],"proactive":false}','system');
+
+CREATE TABLE IF NOT EXISTS team_memories(
+    id TEXT PRIMARY KEY, space TEXT NOT NULL, agent TEXT NOT NULL REFERENCES team_assets(id),
+    author TEXT NOT NULL, scope TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, reviewer TEXT, expires INTEGER,
+    source TEXT REFERENCES im_messages(id), source_version INTEGER, room TEXT, seq INTEGER,
+    created INTEGER NOT NULL DEFAULT(unixepoch()), updated INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE INDEX IF NOT EXISTS team_memories_scope ON team_memories(space,agent,scope,target,status);
+CREATE INDEX IF NOT EXISTS team_memories_source ON team_memories(source);
+CREATE TABLE IF NOT EXISTS im_discussions(
+    id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES im_rooms(id),topic TEXT NOT NULL,
+    trigger_id TEXT NOT NULL UNIQUE REFERENCES im_messages(id),initiator TEXT NOT NULL,session TEXT,
+    room_version INTEGER NOT NULL,mode TEXT NOT NULL,host TEXT,status TEXT NOT NULL,reason TEXT,
+    generation INTEGER NOT NULL DEFAULT 1,budget INTEGER NOT NULL,max_calls INTEGER NOT NULL,
+    calls INTEGER NOT NULL DEFAULT 0,tokens INTEGER NOT NULL DEFAULT 0,
+    deadline INTEGER NOT NULL,plan TEXT NOT NULL,skills TEXT NOT NULL,preview TEXT,
+    created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE UNIQUE INDEX IF NOT EXISTS im_discussions_active ON im_discussions(room,topic)
+    WHERE status IN('queued','running','stopping');
+CREATE INDEX IF NOT EXISTS im_discussions_queue ON im_discussions(status,created);
+CREATE TABLE IF NOT EXISTS im_turns(
+    id TEXT PRIMARY KEY,discussion TEXT NOT NULL REFERENCES im_discussions(id),step INTEGER NOT NULL,
+    agent TEXT NOT NULL,version INTEGER NOT NULL,status TEXT NOT NULL,role TEXT NOT NULL,
+    skills TEXT NOT NULL,memories TEXT NOT NULL,sources TEXT NOT NULL,model TEXT NOT NULL,
+    reserved INTEGER NOT NULL,used INTEGER,started INTEGER NOT NULL DEFAULT(unixepoch()),
+    UNIQUE(discussion,step)
+);

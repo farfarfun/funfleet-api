@@ -1,0 +1,408 @@
+//! User identities and project permissions are isolated from the v1 namespace registry.
+use super::*;
+use axum::{
+    extract::State,
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::time::Duration;
+
+mod agents;
+mod channels;
+mod im;
+mod oidc;
+mod projects;
+
+type Res<T> = Result<T, StatusCode>;
+const INVALID: StatusCode = StatusCode::UNAUTHORIZED;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
+const MISSING: StatusCode = StatusCode::NOT_FOUND;
+const CONFLICT: StatusCode = StatusCode::CONFLICT;
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+
+fn sql(e: rusqlite::Error) -> StatusCode {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation) => CONFLICT,
+        Some(
+            rusqlite::ErrorCode::DatabaseBusy
+            | rusqlite::ErrorCode::DatabaseLocked
+            | rusqlite::ErrorCode::DiskFull
+            | rusqlite::ErrorCode::ReadOnly,
+        ) => UNAVAILABLE,
+        _ => {
+            eprintln!("team database failure: {:?}", e.sqlite_error_code());
+            INTERNAL
+        }
+    }
+}
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn secret() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+fn digest(s: &str) -> String {
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, s.as_bytes()))
+}
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+fn valid_name(s: &str, limit: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control)
+}
+
+struct Team {
+    db: Mutex<Connection>,
+    origin: String,
+    testing: bool,
+    client: reqwest::Client,
+    oidc: oidc::Config,
+    changes: tokio::sync::watch::Sender<u64>,
+    generation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Actor {
+    user: String,
+    space: String,
+    role: String,
+    session: String,
+}
+
+fn cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = h
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|s| s.trim().split_once('='))
+        .filter(|(key, _)| *key == name)
+        .map(|(_, v)| v);
+    let val = values.next()?;
+    if values.next().is_some() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+impl FromRequestParts<Arc<Team>> for Actor {
+    type Rejection = StatusCode;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        team: &Arc<Team>,
+    ) -> Res<Self> {
+        let h = &parts.headers;
+        let browser = !h.contains_key("authorization");
+        let token = if browser {
+            if !matches!(
+                parts.method,
+                axum::http::Method::GET | axum::http::Method::HEAD
+            ) {
+                team.same_origin(h)?;
+            }
+            cookie(h, team.cookie_name()).ok_or(INVALID)?
+        } else {
+            credential(h)?
+        };
+        if token.len() != 64 {
+            return Err(INVALID);
+        }
+        let key = digest(token);
+        let space = h
+            .get("x-funfleet-space")
+            .map(|v| v.to_str().map_err(|_| BAD))
+            .transpose()?;
+        let actor = {
+            let db = team.db.lock().map_err(|_| INTERNAL)?;
+            let (user,bound):(String,Option<String>)=db.query_row("SELECT user,space FROM login_sessions WHERE session=?1 AND revoked IS NULL AND expires>unixepoch()",[&key],
+                |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?.ok_or(INVALID)?;
+            if browser != bound.is_none() {
+                return Err(INVALID);
+            }
+            let selected = if let Some(selected) = space.or(bound.as_deref()) {
+                selected.to_owned()
+            } else {
+                db.query_row("SELECT space FROM space_members WHERE user=?1 ORDER BY space='default' DESC,space LIMIT 1",
+                    [&user],|r|r.get(0)).optional().map_err(sql)?.ok_or(INVALID)?
+            };
+            active_device(&db, &selected, &user, &key)?
+        };
+        if !browser {
+            let path = parts.uri.path();
+            if !path.starts_with("/api/v2/conversations/")
+                && !path.starts_with("/api/v2/channels/")
+                && !matches!(
+                    path,
+                    "/api/v2/me"
+                        | "/api/v2/auth/logout"
+                        | "/api/v2/conversations"
+                        | "/api/v2/channels"
+                        | "/api/v2/events"
+                )
+            {
+                return Err(FORBIDDEN);
+            }
+        }
+        if browser
+            && parts.method != axum::http::Method::GET
+            && parts.uri.path() != "/api/v2/auth/logout"
+        {
+            team.check_upstream(&actor, parts.uri.path()).await?;
+        }
+        Ok(actor)
+    }
+}
+fn current(db: &Connection, space: &str, user: &str) -> Res<Actor> {
+    let role = db
+        .query_row(
+            "SELECT role FROM space_members s JOIN users u ON s.user=u.id
+        WHERE s.space=?1 AND s.user=?2 AND u.enabled",
+            params![space, user],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(INVALID)?;
+    Ok(Actor {
+        user: user.into(),
+        space: space.into(),
+        role,
+        session: String::new(),
+    })
+}
+fn active_device(db: &Connection, space: &str, user: &str, session: &str) -> Res<Actor> {
+    let mut a = current(db, space, user)?;
+    db.query_row(
+        "SELECT 1 FROM login_sessions WHERE session=?1 AND user=?2 AND (space IS NULL OR space=?3)
+        AND revoked IS NULL AND expires>unixepoch()",
+        params![session, user, space],
+        |_| Ok(()),
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or(INVALID)?;
+    a.session = session.into();
+    Ok(a)
+}
+fn require_recent(db: &Connection, a: &Actor) -> Res<()> {
+    db.query_row(
+        "SELECT 1 FROM login_sessions WHERE session=?1 AND user=?2 AND revoked IS NULL
+        AND expires>unixepoch() AND space IS NULL AND auth_time>=unixepoch()-300",
+        params![a.session, a.user],
+        |_| Ok(()),
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or(FORBIDDEN)
+}
+fn issue_device(db: &Connection, a: &Actor, device: &str) -> Res<String> {
+    require_recent(db, a)?;
+    let token = secret();
+    db.execute(
+        "INSERT INTO login_sessions(session,id,user,device,sid,space,expires,auth_time)
+        SELECT ?1,?2,user,?3,sid,?4,expires,auth_time FROM login_sessions WHERE session=?5",
+        params![digest(&token), id(), device, a.space, a.session],
+    )
+    .map_err(sql)?;
+    Ok(token)
+}
+fn revoke_device(db: &Connection, user: &str, session: &str) -> Res<()> {
+    db.execute("UPDATE login_sessions SET revoked=unixepoch() WHERE user=?1 AND session=?2 AND revoked IS NULL",
+        params![user,session]).map_err(sql)?;
+    db.execute("DELETE FROM upstream_tokens WHERE session=?1", [session])
+        .map_err(sql)?;
+    Ok(())
+}
+fn project_role(db: &Connection, a: &Actor, project: &str) -> Res<String> {
+    if a.role == "guest" {
+        return Err(MISSING);
+    }
+    db.query_row(
+        "SELECT m.role FROM project_members m JOIN projects p ON p.id=m.project
+        WHERE p.space=?1 AND m.user=?2 AND m.project=?3",
+        params![a.space, a.user, project],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or(MISSING)
+}
+fn audit(db: &Connection, a: &Actor, action: &str, target: &str) -> Res<()> {
+    db.execute(
+        "INSERT INTO audit_log(space,user,action,target) VALUES(?1,?2,?3,?4)",
+        params![a.space, a.user, action, target],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+impl Team {
+    fn same_origin(&self, h: &HeaderMap) -> Res<()> {
+        if h.get("origin").and_then(|v| v.to_str().ok()) != Some(self.origin.as_str()) {
+            return Err(FORBIDDEN);
+        }
+        Ok(())
+    }
+    fn cookie_name(&self) -> &'static str {
+        if self.testing {
+            "ff_team"
+        } else {
+            "__Host-ff_team"
+        }
+    }
+    fn system<T>(&self, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+        let mut db = self.db.lock().map_err(|_| INTERNAL)?;
+        let before = db.total_changes();
+        let tx = db.transaction().map_err(sql)?;
+        let v = f(&tx)?;
+        tx.commit().map_err(sql)?;
+        if db.total_changes() != before {
+            self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        Ok(v)
+    }
+    fn tx<T>(&self, a: &Actor, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+        self.system(|db| {
+            if &active_device(db, &a.space, &a.user, &a.session)? != a {
+                return Err(INVALID);
+            }
+            f(db)
+        })
+    }
+    fn read<T>(&self, a: &Actor, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+        let db = self.db.lock().map_err(|_| INTERNAL)?;
+        if &active_device(&db, &a.space, &a.user, &a.session)? != a {
+            return Err(INVALID);
+        }
+        f(&db)
+    }
+}
+async fn events(State(team): State<Arc<Team>>, a: Actor) -> Res<impl IntoResponse> {
+    let mut rx = team.changes.subscribe();
+    rx.mark_changed();
+    let s = futures_util::stream::unfold((team, a, rx), |(team, a, mut rx)| async move {
+        loop {
+            let changed = tokio::time::timeout(Duration::from_secs(2), rx.changed()).await;
+            team.read(&a, |_| Ok(())).ok()?;
+            if let Ok(result) = changed {
+                result.ok()?;
+                let rev = *rx.borrow_and_update();
+                let e = Event::default()
+                    .id(format!("{}:{rev}", team.generation))
+                    .data("refresh");
+                return Some((Ok::<_, std::convert::Infallible>(e), (team, a, rx)));
+            }
+        }
+    });
+    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+}
+async fn private(mut response: Response) -> Response {
+    let status = response.status();
+    if (status.is_client_error() || status.is_server_error())
+        && !response.headers().contains_key("content-type")
+    {
+        let code = match status {
+            BAD => "BAD_REQUEST",
+            INVALID => "AUTH_REQUIRED",
+            FORBIDDEN => "FORBIDDEN",
+            MISSING => "NOT_FOUND",
+            CONFLICT => "CONFLICT",
+            StatusCode::GONE => "CURSOR_EXPIRED",
+            StatusCode::TOO_MANY_REQUESTS => "RATE_LIMITED",
+            UNAVAILABLE => "UNAVAILABLE",
+            _ => "REQUEST_FAILED",
+        };
+        response = (status, Json(json!({"error":code}))).into_response();
+    }
+    let h = response.headers_mut();
+    h.insert("cache-control", "private, no-store".parse().unwrap());
+    h.insert("referrer-policy", "no-referrer".parse().unwrap());
+    h.insert("x-content-type-options", "nosniff".parse().unwrap());
+    h.insert("x-request-id", id().parse().unwrap());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        h.insert("retry-after", "60".parse().unwrap());
+    }
+    response
+}
+async fn capabilities(State(team): State<Arc<Team>>) -> Json<Value> {
+    Json(
+        json!({"team":true,"origin":team.origin,"channels":env::var_os("FUNFLEET_CHANNELS").is_some(),
+        "discussion":env::var_os("FUNFLEET_TEAM_MODEL_URL").is_some()}),
+    )
+}
+
+fn database() -> Result<Connection, Error> {
+    let path = "funfleet.team.sqlite";
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if f.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err("team database must be private (0600)".into());
+        }
+    }
+    let mut db = Connection::open(path)?;
+    db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;PRAGMA secure_delete=ON;")?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if !(0..=1).contains(&version) {
+        return Err("unsupported team database version".into());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(include_str!("team/schema.sql"))?;
+    im::init(&tx)?;
+    agents::init(&tx)?;
+    channels::init(&tx)?;
+    tx.execute_batch("PRAGMA user_version=1;")?;
+    tx.commit()?;
+    Ok(db)
+}
+pub(super) fn routes(owner: &Hub, port: u16) -> Result<Router, Error> {
+    let Some(origin) = env::var_os("FUNFLEET_TEAM_ORIGIN") else {
+        return Ok(Router::new());
+    };
+    let origin = origin.into_string().map_err(|_| "invalid team origin")?;
+    let testing = cfg!(debug_assertions)
+        && env::var("FUNFLEET_TEAM_TEST").as_deref() == Ok("1")
+        && origin == format!("http://127.0.0.1:{port}");
+    let url = reqwest::Url::parse(&origin)?;
+    if url.origin().ascii_serialization() != origin || (!testing && url.scheme() != "https") {
+        return Err("FUNFLEET_TEAM_ORIGIN must be an exact HTTPS origin".into());
+    }
+    let oidc = oidc::Config::load(testing, owner)?;
+    let db = database()?;
+    let team = Arc::new(Team {
+        db: Mutex::new(db),
+        origin,
+        testing,
+        oidc,
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(12))
+            .build()?,
+        changes: tokio::sync::watch::channel(0).0,
+        generation: id(),
+    });
+    agents::start(team.clone());
+    channels::start(team.clone());
+    Ok(Router::new()
+        .route("/api/v2/capabilities", get(capabilities))
+        .route("/api/v2/events", get(events))
+        .merge(oidc::routes())
+        .merge(projects::routes())
+        .merge(im::routes())
+        .merge(agents::routes())
+        .merge(channels::routes())
+        .layer(axum::middleware::map_response(private))
+        .with_state(team))
+}

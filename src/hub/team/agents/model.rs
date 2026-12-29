@@ -1,0 +1,121 @@
+use super::*;
+
+pub(super) struct Answer {
+    pub(super) text: String,
+    pub(super) used: i64,
+}
+
+type Outcome<T> = Result<T, &'static str>;
+
+fn completed(response: &Value) -> Outcome<Answer> {
+    if response["status"] != "completed" || response.get("error").is_some_and(|v| !v.is_null()) {
+        return Err("INCOMPLETE");
+    }
+    let mut text = String::new();
+    for item in response["output"].as_array().ok_or("INCOMPLETE")? {
+        match item["type"].as_str() {
+            Some("reasoning") => continue,
+            Some("message") if item["role"] == "assistant" => {
+                for part in item["content"].as_array().ok_or("INCOMPLETE")? {
+                    if part["type"] != "output_text" {
+                        return Err("UNSAFE_OUTPUT");
+                    }
+                    text.push_str(part["text"].as_str().ok_or("INCOMPLETE")?);
+                }
+            }
+            _ => return Err("UNSAFE_OUTPUT"),
+        }
+    }
+    let used = response["usage"]["total_tokens"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or("METERING_UNAVAILABLE")?;
+    if text.trim().is_empty() || text.len() > 16_384 || text.contains('\0') {
+        return Err("INCOMPLETE");
+    }
+    Ok(Answer { text, used })
+}
+
+// The destination is supplied by the operator, never by a room or an agent.
+// Production requires a dedicated HTTPS endpoint and a separate credential.
+pub(super) async fn request(
+    testing: bool,
+    payload: &Value,
+    mut preview: impl FnMut(&str) -> Outcome<()>,
+) -> Outcome<Answer> {
+    let url = std::env::var("FUNFLEET_TEAM_MODEL_URL").map_err(|_| "MODEL_DISABLED")?;
+    let url = reqwest::Url::parse(&url).map_err(|_| "MODEL_DISABLED")?;
+    let local = testing && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    if (!local && url.scheme() != "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().ends_with("/responses")
+    {
+        return Err("MODEL_DISABLED");
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|_| "MODEL_DISABLED")?;
+    let mut request = client.post(url).json(payload);
+    if !local {
+        let key = std::env::var("FUNFLEET_TEAM_MODEL_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or("MODEL_DISABLED")?;
+        request = request.bearer_auth(key);
+    }
+    let mut response = request.send().await.map_err(|_| "MODEL_UNAVAILABLE")?;
+    if !response.status().is_success() {
+        return Err("MODEL_UNAVAILABLE");
+    }
+    let streaming = response
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.starts_with("text/event-stream"));
+    let mut buf = Vec::new();
+    let mut size = 0;
+    let mut text = String::new();
+    while let Some(bytes) = response.chunk().await.map_err(|_| "INCOMPLETE")? {
+        size += bytes.len();
+        if size > 512 * 1024 {
+            return Err("OUTPUT_TOO_LARGE");
+        }
+        buf.extend_from_slice(&bytes);
+        if !streaming {
+            continue;
+        }
+        while let Some(end) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=end).collect();
+            let line = std::str::from_utf8(&line).map_err(|_| "INCOMPLETE")?.trim();
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let obj: Value = serde_json::from_str(data).map_err(|_| "INCOMPLETE")?;
+            match obj["type"].as_str() {
+                Some("response.output_text.delta") => {
+                    text.push_str(obj["delta"].as_str().ok_or("INCOMPLETE")?);
+                    if text.len() > 16_384 {
+                        return Err("OUTPUT_TOO_LARGE");
+                    }
+                    preview(&text)?;
+                }
+                Some("response.completed") => return completed(&obj["response"]),
+                Some("response.failed" | "response.incomplete" | "error") => {
+                    return Err("INCOMPLETE");
+                }
+                _ => {}
+            }
+        }
+    }
+    if streaming {
+        return Err("INCOMPLETE");
+    }
+    completed(&serde_json::from_slice(&buf).map_err(|_| "INCOMPLETE")?)
+}
