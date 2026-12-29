@@ -316,6 +316,34 @@ fn changed(db: &Connection, r: &str, kind: &str) -> Res<()> {
     Ok(())
 }
 
+fn reset_floor(db: &Connection, room: &str, seq: i64) -> Res<()> {
+    db.execute(
+        "INSERT INTO im_model_floor(room,seq) VALUES(?1,?2)
+        ON CONFLICT(room) DO UPDATE SET seq=excluded.seq",
+        params![room, seq + 1],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+pub(in crate::hub::team) fn reset_model_access(db: &Connection, project: &str) -> Res<()> {
+    let mut stmt = db
+        .prepare("SELECT id,seq FROM im_rooms WHERE project=?1 AND NOT closed")
+        .map_err(sql)?;
+    let rooms = stmt
+        .query_map([project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?;
+    for (room, seq) in rooms {
+        reset_floor(db, &room, seq)?;
+        changed(db, &room, "settings")?;
+    }
+    Ok(())
+}
+
 async fn update(
     State(team): State<Arc<Team>>,
     a: Actor,
@@ -348,12 +376,7 @@ async fn update(
             }
         }
         if widen {
-            db.execute(
-                "INSERT INTO im_model_floor(room,seq) VALUES(?1,?2)
-                ON CONFLICT(room) DO UPDATE SET seq=excluded.seq",
-                params![r, previous_access.seq + 1],
-            )
-            .map_err(sql)?;
+            reset_floor(db, &r, previous_access.seq)?;
         }
         policy(
             db,

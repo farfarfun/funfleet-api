@@ -11,6 +11,7 @@ mod agents;
 mod channels;
 mod im;
 mod legacy;
+mod model_policy;
 mod oidc;
 mod operations;
 mod projects;
@@ -402,7 +403,7 @@ fn database() -> Result<(Connection, std::fs::File), Error> {
     let mut db = Connection::open(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;PRAGMA secure_delete=ON;")?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !(0..=3).contains(&version) {
+    if !(0..=4).contains(&version) {
         return Err("unsupported team database version".into());
     }
     let tx = db.transaction()?;
@@ -413,20 +414,24 @@ fn database() -> Result<(Connection, std::fs::File), Error> {
     )? {
         return Err("invalid team Agent history boundary".into());
     }
-    if version == 3 && !tx.query_row(
+    if version >= 3 && !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='team_project_agents')
          AND EXISTS(SELECT 1 FROM pragma_table_info('im_invites') WHERE name='invitation_id')",[],
         |row|row.get::<_,bool>(0),
     )? {
         return Err("incomplete team authorization schema".into());
     }
+    if version >= 4 {
+        // A missing policy table must never turn restrictions into default access.
+        tx.prepare("SELECT project,policy FROM team_model_policies")?;
+    }
     tx.execute_batch(include_str!("team/schema.sql"))?;
     im::init(&tx)?;
     agents::init(&tx)?;
     channels::init(&tx)?;
     tasks::init(&tx)?;
-    // Older Hubs cannot enforce project Agent policies or directed invitations.
-    tx.execute_batch("PRAGMA user_version=3;")?;
+    // Older Hubs cannot enforce project-specific model authorizations.
+    tx.execute_batch("PRAGMA user_version=4;")?;
     tx.commit()?;
     Ok((db, file))
 }

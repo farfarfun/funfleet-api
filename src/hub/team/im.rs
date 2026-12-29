@@ -8,7 +8,7 @@ mod attachments;
 mod messages;
 mod rooms;
 pub(super) use messages::{Route, incoming, message, project_sources, publish};
-pub(super) use rooms::{claim_invite, list, revoke_project, room};
+pub(super) use rooms::{claim_invite, list, reset_model_access, revoke_project, room};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const HIDDEN: StatusCode = StatusCode::NOT_FOUND;

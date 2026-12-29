@@ -49,27 +49,14 @@ pub(super) async fn request(
     payload: &Value,
     mut preview: impl FnMut(&str) -> Outcome<()>,
 ) -> Outcome<Answer> {
-    let allowed = std::env::var("FUNFLEET_TEAM_MODELS")
-        .or_else(|_| std::env::var("FUNFLEET_TEAM_MODEL"))
-        .unwrap_or_else(|_| "gpt-5.4".into());
-    if !allowed
-        .split(',')
-        .map(str::trim)
-        .any(|name| !name.is_empty() && payload["model"] == name)
+    if !model_policy::models()
+        .iter()
+        .any(|name| payload["model"].as_str() == Some(name.as_str()))
     {
         return Err("MODEL_NOT_ALLOWED");
     }
-    let url = std::env::var("FUNFLEET_TEAM_MODEL_URL").map_err(|_| "MODEL_DISABLED")?;
-    let url = reqwest::Url::parse(&url).map_err(|_| "MODEL_DISABLED")?;
-    let local = testing && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
-    if (testing && !local)
-        || (!local && url.scheme() != "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.path().ends_with("/responses")
-    {
+    let url = model_policy::endpoint().ok_or("MODEL_DISABLED")?;
+    if testing != (url.scheme() == "http") {
         return Err("MODEL_DISABLED");
     }
     let client = reqwest::Client::builder()
@@ -80,7 +67,7 @@ pub(super) async fn request(
         .build()
         .map_err(|_| "MODEL_DISABLED")?;
     let mut request = client.post(url).json(payload);
-    if !local {
+    if !testing {
         let key = std::env::var("FUNFLEET_TEAM_MODEL_KEY")
             .ok()
             .filter(|k| !k.trim().is_empty())

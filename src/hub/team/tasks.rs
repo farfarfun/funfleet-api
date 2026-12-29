@@ -136,20 +136,13 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
     if agent["engine"] != "codex" {
         return Err(FORBIDDEN);
     }
-    let default = env::var("FUNFLEET_TEAM_MODEL").unwrap_or_else(|_| "gpt-5.4".into());
+    let default = model_policy::default_model();
     let model = agent["model"]
         .as_str()
         .filter(|m| !m.is_empty())
         .unwrap_or(&default)
         .to_owned();
-    if !valid_model(&model)
-        || !env::var("FUNFLEET_TEAM_MODELS")
-            .unwrap_or(default)
-            .split(',')
-            .any(|v| v.trim() == model)
-    {
-        return Err(FORBIDDEN);
-    }
+    model_policy::check_execution(db, &p.project, &model, None)?;
     agent["model"] = json!(model);
     let runtime = json!({"agent":agent,"sources":sources,"instruction":p.instruction});
     if runtime.to_string().len() > 64 * 1024 {

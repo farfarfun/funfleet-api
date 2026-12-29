@@ -216,13 +216,12 @@ pub(super) async fn report(
         match p.update{
             Update::Prepare{head,file_digest,dirty,provider}=>{
                 if t.state!="running"||t.progress!="CLAIMED"{return Err(CONFLICT);}
-                let url=reqwest::Url::parse(&provider).map_err(|_|BAD)?;
                 if !(matches!(head.len(),40|64) && valid_hex(&head) && file_digest.len()==64 && valid_hex(&file_digest)
-                    && url.origin().ascii_serialization()==provider
-                    && (if team.testing {url.scheme()=="http" && url.host_str()==Some("127.0.0.1")}else{url.scheme()=="https"})){
+                    && model_policy::runner_origin(&provider,team.testing)){
                     return Err(BAD);
                 }
                 let (a,scope)=t.delegation(db)?;
+                model_policy::check_execution(db, &t.plan.project, scope.preview["agent"]["model"].as_str().ok_or(INTERNAL)?, Some(&provider))?;
                 let operation=json!({"head":head,"file_digest":file_digest,"dirty":dirty,"provider":provider,
                     "path":t.plan.path,"action":t.plan.action,"model":scope.preview["agent"]["model"],"calls":1});
                 let signature=digest(&json!([t.id,t.generation,t.user,t.fingerprint,operation]).to_string());
@@ -240,9 +239,11 @@ pub(super) async fn report(
             Update::Begin{approval,digest}=>{
                 if t.state!="running"||t.progress!="APPROVED"{return Err(CONFLICT);}
                 let (a,scope)=t.delegation(db)?;
-                if db.execute("UPDATE task_approvals SET status='consumed',consumed=unixepoch()
-                    WHERE id=?1 AND task=?2 AND digest=?3 AND status='approved' AND approver=?4 AND expires>unixepoch()",
-                    params![approval,key,digest,a.user]).map_err(sql)?!=1{return Err(CONFLICT);}
+                let provider:String = db.query_row("UPDATE task_approvals SET status='consumed',consumed=unixepoch()
+                    WHERE id=?1 AND task=?2 AND digest=?3 AND status='approved' AND approver=?4 AND expires>unixepoch()
+                    RETURNING operation->>'provider'", params![approval,key,digest,a.user], |r| r.get(0))
+                    .optional().map_err(sql)?.ok_or(CONFLICT)?;
+                model_policy::check_execution(db, &t.plan.project, scope.preview["agent"]["model"].as_str().ok_or(INTERNAL)?, Some(&provider))?;
                 t.state(db,"running","EXECUTING")?;
                 reply["context"]=scope.runtime;
             }

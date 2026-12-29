@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS projects(
     id TEXT PRIMARY KEY,space TEXT NOT NULL REFERENCES spaces(id),name TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS team_model_policies(
+    project TEXT PRIMARY KEY REFERENCES projects(id),policy TEXT NOT NULL CHECK(json_valid(policy))
+);
 CREATE TABLE IF NOT EXISTS project_members(
     project TEXT NOT NULL REFERENCES projects(id),user TEXT NOT NULL REFERENCES users(id),
     role TEXT NOT NULL CHECK(role IN('owner','admin','developer','viewer')),PRIMARY KEY(project,user)

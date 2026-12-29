@@ -9,6 +9,10 @@ pub(super) fn routes() -> Router<Arc<Team>> {
         .route("/api/v2/invitations/{invite}/revoke", post(revoke))
         .route("/api/v2/projects", get(list).post(create))
         .route("/api/v2/projects/{project}", get(detail))
+        .route(
+            "/api/v2/projects/{project}/model-policy",
+            get(model_policy::detail).post(model_policy::update),
+        )
         .route("/api/v2/projects/{project}/members", post(member))
         .route("/api/v2/projects/{project}/transfer", post(transfer))
         .route("/api/v2/projects/{project}/leave", post(leave))
@@ -51,7 +55,7 @@ fn manager(role: &str) -> Res<()> {
     }
     Ok(())
 }
-fn revise(db: &Connection, project: &str, expected: Option<i64>) -> Res<i64> {
+pub(super) fn revise(db: &Connection, project: &str, expected: Option<i64>) -> Res<i64> {
     let version = db
         .query_row(
             "UPDATE projects SET version=version+1
@@ -354,7 +358,7 @@ async fn detail(State(team): State<Arc<Team>>, a: Actor, Path(p): Path<String>) 
         let resources=if role=="viewer"{vec![]}else{query(db,"SELECT json_object('id',id,'machine',machine,'root',root,'actions',json(actions),
                 'enabled',json(iif(enabled,'true','false'))) FROM project_resources WHERE project=?1 ORDER BY rowid",[&p])?};
         let blockers = if role == "owner" { archive_blockers(db, &p)? } else { Vec::new() };
-        Ok(Json(json!({"id":p,"name":name,"role":role,"version":version,"members":members,"resources":resources,
+        Ok(Json(json!({"id":p,"name":name,"role":role,"version":version,"members":members,"resources":resources,"model_policy":role!="viewer",
             "can_archive":role=="owner" && blockers.is_empty(),"archive_blockers":blockers})))
     })
 }
