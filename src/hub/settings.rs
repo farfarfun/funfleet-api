@@ -49,7 +49,7 @@ pub(super) fn contract(db: &Connection, id: i64) -> Result<bool, StatusCode> {
     )
     .map_err(|_| INTERNAL)
 }
-pub(super) fn spawn_defaults(db: &Connection) -> Result<Value, StatusCode> {
+fn saved_defaults(db: &Connection) -> Result<Value, StatusCode> {
     let raw: String = db
         .query_row("SELECT defaults FROM hub_settings WHERE id=1", [], |r| {
             r.get(0)
@@ -58,10 +58,24 @@ pub(super) fn spawn_defaults(db: &Connection) -> Result<Value, StatusCode> {
     serde_json::from_str(&raw).map_err(|_| INTERNAL)
 }
 
+pub(super) fn spawn_defaults(db: &Connection) -> Result<Value, StatusCode> {
+    let mut defaults = saved_defaults(db)?;
+    if codex_only() {
+        defaults["agent"] = json!("codex");
+        defaults["permissionMode"] = json!("default");
+        defaults["models"]
+            .as_object_mut()
+            .ok_or(INTERNAL)?
+            .retain(|agent, _| agent == "codex");
+    }
+    Ok(defaults)
+}
+
 fn settings(db: &Connection, owner: bool) -> Result<Value, StatusCode> {
     let defaults = spawn_defaults(db)?;
+    let multi = !codex_only();
     Ok(
-        json!({"githubPrAwareness":refs::enabled(db)?,"sessionSummaryContract":contract(db,1)?,"piSummaryContract":contract(db,2)?,"sessionSummaryInChat":show_summary(db)?,
+        json!({"githubPrAwareness":refs::enabled(db)?,"sessionSummaryContract":multi.then(||contract(db,1)).transpose()?,"piSummaryContract":multi.then(||contract(db,2)).transpose()?,"sessionSummaryInChat":show_summary(db)?,
         "autoBridgeTransientModelErrors":false,"translateInputByDefault":translation::default_enabled(db)?,"translationAvailable":translation::available(),
         "followUpDefault":follow_up(db)?,"agentTitlePolicy":policy(db)?,
         "peerSpawnDefaults":defaults,"canEdit":owner}),
@@ -99,6 +113,17 @@ pub(super) async fn put(
     hub.authorize(&h)?;
     if !hub.owner {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if codex_only()
+        && (patch.session_summary_contract.is_some()
+            || patch.pi_summary_contract.is_some()
+            || patch.peer_spawn_defaults.as_ref().is_some_and(|d| {
+                d.agent.is_some_and(|a| a != Agent::Codex)
+                    || d.permission_mode.as_deref().is_some_and(|m| m != "default")
+                    || d.models.keys().any(|a| a != "codex")
+            }))
+    {
+        return Err(StatusCode::BAD_REQUEST);
     }
     if patch.translate_input_by_default == Some(true) && !translation::available() {
         return Err(StatusCode::BAD_REQUEST);
@@ -161,13 +186,17 @@ pub(super) async fn put(
         )
         .map_err(|_| INTERNAL)?;
     }
-    let mut result = settings(&tx, true)?;
     if let Some(patch) = patch.peer_spawn_defaults {
-        let defaults = &mut result["peerSpawnDefaults"];
-        if let Some(agent) = patch.agent {
+        // A temporary Codex-only policy must not overwrite other agents' saved defaults.
+        let mut defaults = saved_defaults(&tx)?;
+        if !codex_only()
+            && let Some(agent) = patch.agent
+        {
             defaults["agent"] = json!(agent);
         }
-        if let Some(mode) = patch.permission_mode {
+        if !codex_only()
+            && let Some(mode) = patch.permission_mode
+        {
             if !matches!(mode.as_str(), "plan" | "default") {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -199,6 +228,7 @@ pub(super) async fn put(
         )
         .map_err(|_| INTERNAL)?;
     }
+    let result = settings(&tx, true)?;
     let unlock = patch.agent_title_policy.as_deref() == Some("allow_rename");
     if unlock {
         clear_auto_locks(&tx).map_err(|_| INTERNAL)?;
