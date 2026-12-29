@@ -1,4 +1,5 @@
 use super::*;
+mod response;
 mod team;
 use axum::{Json, Router, http::StatusCode, routing::post};
 use reqwest::{Client, Url};
@@ -81,18 +82,26 @@ async fn forward(
     if body["model"] != model || body["stream"] != true || used.swap(true, Ordering::SeqCst) {
         return Err(StatusCode::FORBIDDEN);
     }
-    if let Some(gate) = gate
-        && !gate.authorized().await
-    {
-        return Err(StatusCode::FORBIDDEN);
+    if let Some(gate) = &gate {
+        if !body["previous_response_id"].is_null()
+            || !body["conversation"].is_null()
+            || body["background"] == true
+            || !gate.authorized().await
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
     body["tools"] = json!([]);
     body["tool_choice"] = json!("none");
     body["store"] = json!(false);
     body["max_output_tokens"] = json!(8192);
-    let mut reply = Client::builder()
+    let mut relay = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(120));
+    if gate.is_some() {
+        relay = relay.no_proxy();
+    }
+    let mut reply = relay
         .build()
         .map_err(|_| bad)?
         .post(config.url.clone())
@@ -108,6 +117,9 @@ async fn forward(
             return Err(bad);
         }
         bytes.extend_from_slice(&part);
+    }
+    if gate.is_some() {
+        bytes = response::team_stream(&bytes).ok_or(bad)?;
     }
     Ok(([("content-type", "text/event-stream")], bytes))
 }

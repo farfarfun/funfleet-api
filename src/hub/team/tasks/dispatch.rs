@@ -2,12 +2,16 @@ use super::*;
 
 const LEASE_SECONDS: i64 = 30;
 
+pub(super) fn leased(t: &Task) -> bool {
+    t.seen.is_some_and(|seen| seen > now() - LEASE_SECONDS)
+}
+
 fn enforce(db: &Connection, t: &Task) -> Res<bool> {
     if matches!(
         t.state.as_str(),
         "queued" | "waiting" | "running" | "stopping"
     ) {
-        if t.seen.is_some_and(|time| time + LEASE_SECONDS <= now()) {
+        if t.state != "queued" && !leased(t) {
             t.state(db, "unknown", "LEASE_LOST")?;
             return Ok(false);
         }
@@ -77,7 +81,7 @@ pub(super) async fn approve(
         require_recent(db, &a)?;
         let t = task(db, &key)?;
         t.owner(db, &a, p.generation)?;
-        if t.state != "waiting" || t.expires <= now() {
+        if t.state != "waiting" || t.expires <= now() || !leased(&t) {
             return Err(CONFLICT);
         }
         t.delegation(db)?;

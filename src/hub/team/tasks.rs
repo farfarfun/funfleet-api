@@ -98,6 +98,21 @@ fn allowed(db: &Connection, a: &Actor, p: &Plan) -> Res<Checked> {
         return Err(FORBIDDEN);
     }
     let sources = sources(db, a, p)?;
+    // Explicitly selecting messages does not authorize retroactive uploads.
+    // This limit applies to model dispatch, not human access to prior tasks.
+    let model_floor: i64 = db
+        .query_row(
+            "SELECT coalesce((SELECT seq FROM im_model_floor WHERE room=?1),1)",
+            [&p.room],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if sources
+        .iter()
+        .any(|m| m["seq"].as_i64().is_none_or(|seq| seq < model_floor))
+    {
+        return Err(FORBIDDEN);
+    }
     let (machine, root, revision): (String, String, i64) = db
         .query_row(
             "SELECT r.machine,r.root,p.version FROM project_resources r
@@ -504,7 +519,11 @@ impl Task {
                     if let Some(raw) = snapshot {
                         out["agent_snapshot"] = serde_json::from_str(&raw).map_err(|_| INTERNAL)?;
                     }
-                    if self.user == a.user && self.state == "waiting" {
+                    if self.user == a.user
+                        && self.state == "waiting"
+                        && self.expires > now()
+                        && dispatch::leased(self)
+                    {
                         let pending=query(db,"SELECT json_object('id',id,'digest',digest,'operation',json(operation),'expires',expires)
                             FROM task_approvals WHERE task=?1 AND status='pending' AND expires>unixepoch()",[&self.id])?;
                         out["approval"] = pending.into_iter().next().unwrap_or_default();
