@@ -388,12 +388,29 @@ fn database() -> Result<(Connection, std::fs::File), Error> {
         if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
             return Err("team database must be private (0600) and unlinked".into());
         }
-        // Hold flock across migration, recovery and the lifetime of all workers.
-        // SQLite's own byte-range locks still coordinate transactions.
+        // Darwin's flock conflicts with SQLite's POSIX byte-range locks, even
+        // for two descriptors in this process. Let SQLite own the lock there.
+        #[cfg(not(target_os = "macos"))]
         file.try_lock()
             .map_err(|_| "team database already in use")?;
     }
     let mut db = Connection::open(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        // This Hub uses a single connection. Retain its exclusive lock across
+        // commits so neither a second Hub nor offline recovery can enter.
+        db.busy_timeout(Duration::ZERO)?;
+        let mode: String = db.query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))?;
+        if mode != "exclusive" {
+            return Err("exclusive team database lock unavailable".into());
+        }
+        match db.execute_batch("BEGIN EXCLUSIVE; COMMIT;") {
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                return Err("team database already in use".into());
+            }
+            result => result?,
+        }
+    }
     db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;PRAGMA secure_delete=ON;")?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if !(0..=4).contains(&version) {
