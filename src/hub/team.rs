@@ -1,4 +1,4 @@
-//! User identities and project permissions are isolated from the v1 namespace registry.
+//! Workspace membership and resource permissions are independent of the login provider.
 use super::*;
 use axum::{
     extract::State,
@@ -12,6 +12,7 @@ mod channels;
 mod im;
 mod legacy;
 mod model_policy;
+#[path = "identity/oidc.rs"]
 mod oidc;
 mod operations;
 mod projects;
@@ -60,9 +61,19 @@ fn valid_name(s: &str, limit: usize) -> bool {
     !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control)
 }
 
-struct Team {
-    db: Mutex<Connection>,
+pub(super) struct Store {
+    pub(super) db: Mutex<Connection>,
     file: std::fs::File,
+}
+impl std::ops::Deref for Team {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+struct Team {
+    store: Arc<Store>,
+    console: Option<Arc<Hub>>,
     monitor: operations::Monitor,
     origin: String,
     testing: bool,
@@ -140,6 +151,21 @@ impl FromRequestParts<Arc<Team>> for Actor {
                 AND (?2 IS NULL OR id=?2)",params![key,expected],
                 |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?.ok_or(INVALID)?;
             if browser != bound.is_none() {
+                return Err(INVALID);
+            }
+            // A browser must reauthenticate after a restart clears the in-memory
+            // upstream session. Never reuse a session with a changed binding.
+            if browser
+                && team.console.is_some()
+                && !db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM upstream_tokens t JOIN oidc_subjects b
+                 ON b.subject=t.subject WHERE t.session=?1 AND b.user=?2 AND b.issuer=?3)",
+                        params![key, user, team.oidc.issuer],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(sql)?
+            {
                 return Err(INVALID);
             }
             let selected = if let Some(selected) = space.or(bound.as_deref()) {
@@ -358,15 +384,18 @@ async fn private(mut response: Response) -> Response {
     }
     response
 }
-async fn capabilities(State(team): State<Arc<Team>>) -> Json<Value> {
-    Json(
-        json!({"team":true,"origin":team.origin,"channels":env::var_os("FUNFLEET_CHANNELS").is_some(),
+async fn capabilities(State(team): State<Arc<Team>>) -> Reply {
+    let mut result = json!({"team":true,"origin":team.origin,"channels":env::var_os("FUNFLEET_CHANNELS").is_some(),
         "discussion":model_policy::endpoint().is_some() && !model_policy::models().is_empty(),
-        "engines":if model_policy::chat_endpoint().is_some() {vec!["codex","chat"]} else {vec!["codex"]}}),
-    )
+        "engines":if model_policy::chat_endpoint().is_some() {vec!["codex","chat"]} else {vec!["codex"]}});
+    if let Some(hub) = &team.console {
+        result["login"] = json!("casdoor");
+        result["bindingRequired"] = json!(oidc::needs_binding(&team, hub)?);
+    }
+    Ok(Json(result))
 }
 
-fn database() -> Result<(Connection, std::fs::File), Error> {
+pub(super) fn database() -> Result<Arc<Store>, Error> {
     let path = "funfleet.team.sqlite";
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -435,6 +464,7 @@ fn database() -> Result<(Connection, std::fs::File), Error> {
         // A missing policy table must never turn restrictions into default access.
         tx.prepare("SELECT project,policy FROM team_model_policies")?;
     }
+    tx.execute_batch(include_str!("identity/schema.sql"))?;
     tx.execute_batch(include_str!("team/schema.sql"))?;
     im::init(&tx)?;
     agents::init(&tx)?;
@@ -443,11 +473,23 @@ fn database() -> Result<(Connection, std::fs::File), Error> {
     // Older Hubs cannot enforce project-specific model authorizations.
     tx.execute_batch("PRAGMA user_version=4;")?;
     tx.commit()?;
-    Ok((db, file))
+    Ok(Arc::new(Store {
+        db: Mutex::new(db),
+        file,
+    }))
 }
-pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<Router, Error> {
+pub(super) fn mount(
+    app: Router,
+    registry: &Registry,
+    port: u16,
+    owner: &Arc<Hub>,
+    exclusive: bool,
+) -> Result<Router, Error> {
     let Some(origin) = env::var_os("FUNFLEET_TEAM_ORIGIN") else {
-        return Ok(Router::new());
+        if exclusive {
+            return Err("Casdoor requires FUNFLEET_TEAM_ORIGIN".into());
+        }
+        return Ok(app);
     };
     let origin = origin.into_string().map_err(|_| "invalid team origin")?;
     let testing = cfg!(debug_assertions)
@@ -460,10 +502,13 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
     let oidc = oidc::Config::load(testing, registry)?;
     model_policy::validate_key(registry)?;
     let legacy = legacy::load(registry, &oidc.issuer)?;
-    let (db, file) = database()?;
+    let store = match &owner.account.store {
+        Some(store) => store.clone(),
+        None => database()?,
+    };
     let team = Arc::new(Team {
-        db: Mutex::new(db),
-        file,
+        store,
+        console: exclusive.then(|| owner.clone()),
         monitor: operations::Monitor::new(),
         origin,
         testing,
@@ -476,20 +521,27 @@ pub(super) fn routes(registry: &HashMap<String, Arc<Hub>>, port: u16) -> Result<
         changes: tokio::sync::watch::channel(0).0,
         generation: id(),
     });
+    let app = if exclusive {
+        oidc::protect(app, &team)?
+    } else {
+        app
+    };
     agents::start(team.clone());
     channels::start(team.clone());
     tasks::start(team.clone());
-    Ok(Router::new()
-        .route("/api/v2/capabilities", get(capabilities))
-        .route("/api/v2/events", get(events))
-        .route("/api/v2/audit/health", get(operations::health))
-        .merge(oidc::routes())
-        .merge(legacy::routes())
-        .merge(projects::routes())
-        .merge(im::routes())
-        .merge(agents::routes())
-        .merge(channels::routes())
-        .merge(tasks::routes())
-        .layer(axum::middleware::map_response(private))
-        .with_state(team))
+    Ok(app.merge(
+        Router::new()
+            .route("/api/v2/capabilities", get(capabilities))
+            .route("/api/v2/events", get(events))
+            .route("/api/v2/audit/health", get(operations::health))
+            .merge(oidc::routes())
+            .merge(legacy::routes())
+            .merge(projects::routes())
+            .merge(im::routes())
+            .merge(agents::routes())
+            .merge(channels::routes())
+            .merge(tasks::routes())
+            .layer(axum::middleware::map_response(private))
+            .with_state(team),
+    ))
 }

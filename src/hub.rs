@@ -1,5 +1,6 @@
 mod activity;
-mod auth;
+mod identity;
+use identity as auth;
 mod branch;
 mod cloudflare;
 mod control;
@@ -55,6 +56,7 @@ struct Inspection {
 }
 
 struct Hub {
+    account: identity::Account,
     read_scope: String,
     namespace: String,
     signer: ring::hmac::Key,
@@ -147,7 +149,7 @@ impl Hub {
 
     fn authorize(&self, h: &HeaderMap) -> Result<(), StatusCode> {
         let token = credential(h)?;
-        if token == self.token || auth::verify(self, token) {
+        if self.account.enabled && (token == self.token || auth::verify(self, token)) {
             Ok(())
         } else {
             Err(StatusCode::UNAUTHORIZED)
@@ -2502,6 +2504,11 @@ fn open(path: &str, name: &str, namespace: Namespace) -> Result<Arc<Hub>, Error>
     CREATE TABLE IF NOT EXISTS external_refs(thread TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,body TEXT NOT NULL);")?;
     sync::init(&db)?;
     Ok(Arc::new(Hub {
+        account: identity::Account::load(
+            &db,
+            path == "funfleet.sqlite"
+                && (identity::casdoor_only()? || env::var_os("FUNFLEET_TEAM_ORIGIN").is_none()),
+        )?,
         read_scope,
         namespace: name.to_owned(),
         signer: ring::hmac::Key::generate(
@@ -2571,8 +2578,9 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             hubs.push(open(&format!("funfleet-{name}.sqlite"), ns, namespace)?);
         }
     }
+    let exclusive = identity::casdoor_only()?;
     let mut passkey_routes = Router::new();
-    if let Ok(raw) = env::var("FUNFLEET_PASSKEY_ORIGIN") {
+    if !exclusive && let Ok(raw) = env::var("FUNFLEET_PASSKEY_ORIGIN") {
         let db = hubs[0].db.lock().map_err(|_| "hub locked")?;
         let service = passkeys::init(&db, &raw)?;
         passkey_routes = passkey_routes
@@ -2626,20 +2634,52 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             }
         }
     }
-    let team_routes = team::routes(&registry, port)?;
-    let app = Router::new().merge(passkey_routes)
+    let registry = Arc::new(registry);
+    // Machine routes always use their own credentials, independent of the
+    // configured user login provider.
+    let machines = Router::new()
+        .route(
+            "/health",
+            get(move || async move {
+                Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id.to_string(),"capabilities":{}}))
+            }),
+        )
+        .route("/api/v1/peer", post(peer::tool))
+        .route("/api/v2/runner/writes/reconcile",post(writes::reconcile))
+        .route("/api/v2/runner/writes/claim",post(writes::claim))
+        .route("/api/v2/runner/writes/{id}/report",post(writes::report))
+        .route("/api/v1/runner/import", post(import::ingest))
+        .route("/api/v1/runner/import-desktop",post(import::ingest))
+        .route("/api/v1/runner/import-tools",post(import::ingest))
+        .route("/api/v1/runner/import-images",post(import::ingest))
+        .route("/api/v1/runner/import-workspace", post(import::ingest))
+        .route("/api/v1/runner", get(machine::status))
+        .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
+        .route("/api/v1/poll", post(poll))
+        .with_state(registry.clone());
+    let login = passkey_routes
         .route("/api/auth", post(auth::exchange))
-        .route("/api/pairing",post(auth::pairing))
-        .route("/api/bind",post(telegram::bind))
+        .route("/api/pairing", post(auth::pairing))
+        .route("/api/bind", post(telegram::bind))
+        .route(
+            "/api/telegram/webhook",
+            post(telegram::webhook).layer(axum::extract::DefaultBodyLimit::max(65536)),
+        )
+        .route_layer(axum::middleware::map_response(auth::private_response));
+    let app = Router::new()
         .route(
             "/api/settings/github-credential",
-            get(github::get).put(github::put).delete(github::clear).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            get(github::get)
+                .put(github::put)
+                .delete(github::clear)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/settings/github-credential/recheck",
             post(github::recheck),
         )
         .route_layer(axum::middleware::map_response(auth::private_response))
+        .merge(if exclusive { Router::new() } else { login })
         .nest("/api/work-graph", graph::routes())
         .route("/api/sessions/{id}/jobs", get(jobs::list))
         .route(
@@ -2652,62 +2692,169 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
                 .patch(jobs::write)
                 .delete(jobs::clear),
         )
-        .route("/api/sessions/{id}/skills",get(catalog))
-        .route("/api/sessions/{id}/directory",get(session_directory))
-        .route("/api/sessions/{id}/file",get(session_file))
-        .route("/api/sessions/{id}/files",get(session_files))
-        .route("/api/sessions/{id}/git-status",get(session_git))
-        .route("/api/sessions/{id}/git-diff-numstat",get(session_git))
-        .route("/api/sessions/{id}/git-diff-file",get(session_git))
-        .route("/api/sessions/{id}/slash-commands",get(catalog))
-        .route("/api/sessions/{id}/external-refs",get(refs::get).put(refs::put))
-        .route("/api/sessions/{id}/external-refs/primary/status",post(github::pr_status))
-        .route("/api/sessions/{id}/external-refs/primary",axum::routing::put(refs::primary))
-        .route("/api/sessions/{id}/external-refs/upsert",post(refs::add))
-        .route("/api/sessions/{id}/external-refs/remove-primary",post(refs::remove))
-        .route("/api/sessions/{id}/title-suggestion",post(title::suggest).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/sessions/{id}/opencode-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/sessions/{id}/kimi-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/sessions/{id}/grok-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/sessions/{id}/copilot-reasoning-effort-options",get(settings::effort_options).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/sessions/{id}/copilot-agent-mode",post(settings::set_mode))
-        .route("/api/sessions/{id}/collaboration-mode",post(settings::set_mode))
-        .route("/api/sessions/{id}/permission-mode",post(settings::set_mode))
-        .route("/api/sessions/{id}/fork-preview",post(branch::preview))
+        .route("/api/sessions/{id}/skills", get(catalog))
+        .route("/api/sessions/{id}/directory", get(session_directory))
+        .route("/api/sessions/{id}/file", get(session_file))
+        .route("/api/sessions/{id}/files", get(session_files))
+        .route("/api/sessions/{id}/git-status", get(session_git))
+        .route("/api/sessions/{id}/git-diff-numstat", get(session_git))
+        .route("/api/sessions/{id}/git-diff-file", get(session_git))
+        .route("/api/sessions/{id}/slash-commands", get(catalog))
+        .route(
+            "/api/sessions/{id}/external-refs",
+            get(refs::get).put(refs::put),
+        )
+        .route(
+            "/api/sessions/{id}/external-refs/primary/status",
+            post(github::pr_status),
+        )
+        .route(
+            "/api/sessions/{id}/external-refs/primary",
+            axum::routing::put(refs::primary),
+        )
+        .route("/api/sessions/{id}/external-refs/upsert", post(refs::add))
+        .route(
+            "/api/sessions/{id}/external-refs/remove-primary",
+            post(refs::remove),
+        )
+        .route(
+            "/api/sessions/{id}/title-suggestion",
+            post(title::suggest).layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/sessions/{id}/opencode-reasoning-effort-options",
+            get(settings::effort_options)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/sessions/{id}/kimi-reasoning-effort-options",
+            get(settings::effort_options)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/sessions/{id}/grok-reasoning-effort-options",
+            get(settings::effort_options)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/sessions/{id}/copilot-reasoning-effort-options",
+            get(settings::effort_options)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/sessions/{id}/copilot-agent-mode",
+            post(settings::set_mode),
+        )
+        .route(
+            "/api/sessions/{id}/collaboration-mode",
+            post(settings::set_mode),
+        )
+        .route(
+            "/api/sessions/{id}/permission-mode",
+            post(settings::set_mode),
+        )
+        .route("/api/sessions/{id}/fork-preview", post(branch::preview))
         .route("/api/sessions/{id}/fork", post(branch::fork))
         .route("/api/sessions/{id}/rewind", post(branch::rewind))
         .route("/api/sessions/{id}/branch", post(branch::create))
         .route("/api/sessions/{id}/receipts", post(receipts::register))
-        .route("/api/v1/sessions/{id}/screen",get(control::view).put(control::publish).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/v1/sessions/{id}/screens/{slot}",get(control::view).put(control::publish).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/v1/sessions/{id}/screen/input",post(control::input).layer(axum::extract::DefaultBodyLimit::max(8192)).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/v1/sessions/{id}/screens/{slot}/input",post(control::input).layer(axum::extract::DefaultBodyLimit::max(8192)).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/sessions/{id}/switch",post(control::release))
-        .route("/api/v1/sessions/{id}/terminal",post(control::claim))
-        .route("/api/v1/peer", post(peer::tool))
+        .route(
+            "/api/v1/sessions/{id}/screen",
+            get(control::view)
+                .put(control::publish)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/screens/{slot}",
+            get(control::view)
+                .put(control::publish)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/screen/input",
+            post(control::input)
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/screens/{slot}/input",
+            post(control::input)
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route("/api/sessions/{id}/switch", post(control::release))
+        .route("/api/v1/sessions/{id}/terminal", post(control::claim))
         .route(
             "/api/devices/register",
             post(devices::register).delete(devices::unregister),
         )
-        .route("/api/push/vapid-public-key",get(web_push::public_key).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/push/subscribe",post(web_push::subscribe).delete(web_push::unsubscribe).layer(axum::extract::DefaultBodyLimit::max(8192)))
-        .route("/api/telegram/webhook",post(telegram::webhook).layer(axum::extract::DefaultBodyLimit::max(65536)))
-        .route("/api/sessions/{id}/uploads",post(uploads::start))
-        .route("/api/sessions/{id}/uploads/{upload}/chunk",post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)))
-        .route("/api/sessions/{id}/uploads/{upload}/finalize",post(uploads::finalize))
-        .route("/api/sessions/{id}/uploads/{upload}/abort",post(uploads::abort))
-        .route("/api/sessions/{id}/upload",post(uploads::upload).layer(axum::extract::DefaultBodyLimit::max(4*uploads::max_bytes().div_ceil(3)+4096)))
-        .route("/api/sessions/{id}/upload/delete",post(uploads::remove))
-        .route("/api/sessions/{id}/messages",get(messages::history).post(messages::send))
-        .route("/api/sessions/{id}/messages/{message}/retry",post(messages::retry))
-        .route("/api/sessions/{id}/messages/{message}/steer",post(messages::redirect))
-        .route("/api/sessions/{id}/messages/{message}/context",get(messages::context))
-        .route("/api/sessions/{id}/messages/queued-state",post(messages::queued_state))
-        .route("/api/sessions/{id}/messages/{message}",axum::routing::delete(messages::cancel))
+        .route(
+            "/api/push/vapid-public-key",
+            get(web_push::public_key).layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/push/subscribe",
+            post(web_push::subscribe)
+                .delete(web_push::unsubscribe)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route("/api/sessions/{id}/uploads", post(uploads::start))
+        .route(
+            "/api/sessions/{id}/uploads/{upload}/chunk",
+            post(uploads::chunk).layer(axum::extract::DefaultBodyLimit::max(uploads::CHUNK_MAX)),
+        )
+        .route(
+            "/api/sessions/{id}/uploads/{upload}/finalize",
+            post(uploads::finalize),
+        )
+        .route(
+            "/api/sessions/{id}/uploads/{upload}/abort",
+            post(uploads::abort),
+        )
+        .route(
+            "/api/sessions/{id}/upload",
+            post(uploads::upload).layer(axum::extract::DefaultBodyLimit::max(
+                4 * uploads::max_bytes().div_ceil(3) + 4096,
+            )),
+        )
+        .route("/api/sessions/{id}/upload/delete", post(uploads::remove))
+        .route(
+            "/api/sessions/{id}/messages",
+            get(messages::history).post(messages::send),
+        )
+        .route(
+            "/api/sessions/{id}/messages/{message}/retry",
+            post(messages::retry),
+        )
+        .route(
+            "/api/sessions/{id}/messages/{message}/steer",
+            post(messages::redirect),
+        )
+        .route(
+            "/api/sessions/{id}/messages/{message}/context",
+            get(messages::context),
+        )
+        .route(
+            "/api/sessions/{id}/messages/queued-state",
+            post(messages::queued_state),
+        )
+        .route(
+            "/api/sessions/{id}/messages/{message}",
+            axum::routing::delete(messages::cancel),
+        )
         .route("/api/hub-settings", get(settings::get).put(settings::put))
-        .route("/api/sessions/{id}/scratchlist/limits",get(scratch::limits))
-        .route("/api/sessions/{id}/scratchlist/upload",post(scratch::upload))
-        .route("/api/sessions/{id}/scratchlist/attachments/{file}",get(scratch::download).delete(scratch::discard))
+        .route(
+            "/api/sessions/{id}/scratchlist/limits",
+            get(scratch::limits),
+        )
+        .route(
+            "/api/sessions/{id}/scratchlist/upload",
+            post(scratch::upload),
+        )
+        .route(
+            "/api/sessions/{id}/scratchlist/attachments/{file}",
+            get(scratch::download).delete(scratch::discard),
+        )
         .route(
             "/api/sessions/{id}/scratchlist",
             get(scratch::list).post(scratch::create),
@@ -2720,63 +2867,125 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
             "/api/sessions/{id}/read-state",
             axum::routing::put(read::acknowledge),
         )
-        .route("/api/sessions/{id}/service-tier",post(settings::set_model))
-        .route("/api/sessions/{id}/model",post(settings::set_model))
-        .route("/api/sessions/{id}/effort",post(settings::set_model))
-        .route("/api/sessions/{id}/model-reasoning-effort",post(settings::set_model))
-        .route("/api/sessions/{id}/blocked-ack",axum::routing::put(graph::acknowledge))
+        .route("/api/sessions/{id}/service-tier", post(settings::set_model))
+        .route("/api/sessions/{id}/model", post(settings::set_model))
+        .route("/api/sessions/{id}/effort", post(settings::set_model))
+        .route(
+            "/api/sessions/{id}/model-reasoning-effort",
+            post(settings::set_model),
+        )
+        .route(
+            "/api/sessions/{id}/blocked-ack",
+            axum::routing::put(graph::acknowledge),
+        )
         .route("/api/activity", get(activity::activity))
-        .route("/api/voice/transcription/providers",get(voice::providers))
-        .route("/api/voice/transcription",post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26*1024*1024)))
-        .route("/api/usage/quotas",get(quotas::all))
-        .route("/api/machines",get(machine::list))
-        .route("/api/machines/{id}/spawn",post(machine::spawn))
-        .route("/api/machines/{id}/paths/exists",post(machine_paths))
-        .route("/api/machines/{id}/list-directory",post(machine_directory))
-        .route("/api/machines/{id}/copilot-models",get(machine::agent_models))
-        .route("/api/sessions/{id}/copilot-models",get(machine::agent_models))
-        .route("/api/machines/{id}/grok-models",get(machine::agent_models))
-        .route("/api/sessions/{id}/grok-models",get(machine::agent_models))
-        .route("/api/machines/{id}/agy-models",get(machine::agent_models))
-        .route("/api/machines/{id}/dsh-models",get(machine::agent_models))
-        .route("/api/sessions/{id}/dsh-models",get(machine::agent_models))
-        .route("/api/machines/{id}/kimi-models",get(machine::agent_models))
-        .route("/api/sessions/{id}/kimi-models",get(machine::agent_models))
-        .route("/api/machines/{id}/opencode-model-variants",get(machine::agent_models))
-        .route("/api/machines/{id}/opencode-models",get(machine::agent_models))
-        .route("/api/sessions/{id}/opencode-models",get(machine::agent_models))
-        .route("/api/machines/{id}/claude-models",get(machine::agent_models))
-        .route("/api/machines/{id}/pi-models",get(machine::agent_models))
-        .route("/api/sessions/{id}/pi-models",get(machine::agent_models))
-        .route("/api/machines/{id}/codex-models",get(machine::codex_models))
-        .route("/api/sessions/{id}/codex-models",get(machine::codex_models))
-        .route("/api/machines/{id}",axum::routing::patch(machine::rename))
-        .route("/api/machines/{id}/restart-runner",post(machine::restart))
-        .route("/api/machines/{id}/agent-availability",get(machine::availability))
-        .route("/api/machines/{id}/usage-query/settings",get(quotas::settings).put(quotas::save_settings))
-        .route("/api/machines/{id}/usage-query/test",post(quotas::test_settings))
-        .route("/api/machines/{id}/usage-query/query",post(quotas::usage_query))
-        .route("/api/machines/{id}/agent-quotas",get(quotas::one))
+        .route("/api/voice/transcription/providers", get(voice::providers))
+        .route(
+            "/api/voice/transcription",
+            post(voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(26 * 1024 * 1024)),
+        )
+        .route("/api/usage/quotas", get(quotas::all))
+        .route("/api/machines", get(machine::list))
+        .route("/api/machines/{id}/spawn", post(machine::spawn))
+        .route("/api/machines/{id}/paths/exists", post(machine_paths))
+        .route("/api/machines/{id}/list-directory", post(machine_directory))
+        .route(
+            "/api/machines/{id}/copilot-models",
+            get(machine::agent_models),
+        )
+        .route(
+            "/api/sessions/{id}/copilot-models",
+            get(machine::agent_models),
+        )
+        .route("/api/machines/{id}/grok-models", get(machine::agent_models))
+        .route("/api/sessions/{id}/grok-models", get(machine::agent_models))
+        .route("/api/machines/{id}/agy-models", get(machine::agent_models))
+        .route("/api/machines/{id}/dsh-models", get(machine::agent_models))
+        .route("/api/sessions/{id}/dsh-models", get(machine::agent_models))
+        .route("/api/machines/{id}/kimi-models", get(machine::agent_models))
+        .route("/api/sessions/{id}/kimi-models", get(machine::agent_models))
+        .route(
+            "/api/machines/{id}/opencode-model-variants",
+            get(machine::agent_models),
+        )
+        .route(
+            "/api/machines/{id}/opencode-models",
+            get(machine::agent_models),
+        )
+        .route(
+            "/api/sessions/{id}/opencode-models",
+            get(machine::agent_models),
+        )
+        .route(
+            "/api/machines/{id}/claude-models",
+            get(machine::agent_models),
+        )
+        .route("/api/machines/{id}/pi-models", get(machine::agent_models))
+        .route("/api/sessions/{id}/pi-models", get(machine::agent_models))
+        .route(
+            "/api/machines/{id}/codex-models",
+            get(machine::codex_models),
+        )
+        .route(
+            "/api/sessions/{id}/codex-models",
+            get(machine::codex_models),
+        )
+        .route("/api/machines/{id}", axum::routing::patch(machine::rename))
+        .route("/api/machines/{id}/restart-runner", post(machine::restart))
+        .route(
+            "/api/machines/{id}/agent-availability",
+            get(machine::availability),
+        )
+        .route(
+            "/api/machines/{id}/usage-query/settings",
+            get(quotas::settings).put(quotas::save_settings),
+        )
+        .route(
+            "/api/machines/{id}/usage-query/test",
+            post(quotas::test_settings),
+        )
+        .route(
+            "/api/machines/{id}/usage-query/query",
+            post(quotas::usage_query),
+        )
+        .route("/api/machines/{id}/agent-quotas", get(quotas::one))
         .route("/api/usage/summary", get(activity::usage))
         .route("/api/storage/sqlite", get(activity::storage))
+        .route("/api/sessions", get(messages::list))
         .route(
-            "/health",
-            get(move || async move {
-                Json(json!({"status":"ok","protocolVersion":1,"hubId":hub_id.to_string(),"capabilities":{}}))
-            }),
+            "/api/sessions/search",
+            post(messages::inventory).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
-        .route("/api/sessions",get(messages::list))
-        .route("/api/sessions/search",post(messages::inventory).layer(axum::extract::DefaultBodyLimit::max(8192)))
-        .route("/api/sessions/content-search", get(messages::search_get).post(messages::search_post).layer(axum::extract::DefaultBodyLimit::max(260*1024)))
-        .route("/api/sessions/{id}/content-search",get(messages::search_thread))
-        .route("/api/sessions/scratchlist-status",get(messages::scratch_status))
-        .route("/api/sessions/{id}/pin",axum::routing::put(pin_session))
-        .route("/api/sessions/{id}/summary",axum::routing::patch(patch_summary))
-        .route("/api/sessions/{id}/archive",post(archive))
-        .route("/api/sessions/{id}/resume",post(reopen).layer(axum::extract::DefaultBodyLimit::max(4096)))
-        .route("/api/sessions/{id}/reopen",post(reopen))
-        .route("/api/sessions/{id}/abort",post(abort_turn))
-        .route("/api/sessions/{id}", get(messages::detail).patch(patch_title).delete(remove))
+        .route(
+            "/api/sessions/content-search",
+            get(messages::search_get)
+                .post(messages::search_post)
+                .layer(axum::extract::DefaultBodyLimit::max(260 * 1024)),
+        )
+        .route(
+            "/api/sessions/{id}/content-search",
+            get(messages::search_thread),
+        )
+        .route(
+            "/api/sessions/scratchlist-status",
+            get(messages::scratch_status),
+        )
+        .route("/api/sessions/{id}/pin", axum::routing::put(pin_session))
+        .route(
+            "/api/sessions/{id}/summary",
+            axum::routing::patch(patch_summary),
+        )
+        .route("/api/sessions/{id}/archive", post(archive))
+        .route(
+            "/api/sessions/{id}/resume",
+            post(reopen).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/sessions/{id}/reopen", post(reopen))
+        .route("/api/sessions/{id}/abort", post(abort_turn))
+        .route(
+            "/api/sessions/{id}",
+            get(messages::detail).patch(patch_title).delete(remove),
+        )
         .route("/api/sessions/{id}/export", get(messages::export))
         .route("/api/v1/sessions/{id}", post(edit).delete(remove))
         .route("/api/v1/sessions/{id}/decision", post(decide))
@@ -2787,46 +2996,78 @@ pub async fn hub_with_relay(relay: bool) -> Result<(), Error> {
         .route("/api/v1/sessions/{id}/queue", post(queue_edit))
         .route("/api/v1/sessions/{id}/cancel", post(cancel))
         .route("/api/v1/events", get(events))
-        .route("/api/events",get(sync::events))
-        .route("/api/visibility",post(sync::visibility))
-        .route("/api/v2/writes/{id}/diff",get(writes::diff).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/v2/writes/{id}/resolve",post(writes::resolve))
-        .route("/api/v2/writes/{id}/stop",post(writes::stop))
-        .route("/api/v2/runner/writes/reconcile",post(writes::reconcile))
-        .route("/api/v2/writes/prepare",post(writes::prepare))
-        .route("/api/v2/runner/writes/claim",post(writes::claim))
-        .route("/api/v2/runner/writes/{id}/report",post(writes::report))
-        .route("/api/v2/writes",post(writes::request).get(writes::list).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/v2/writes/{id}",get(writes::get_task).layer(axum::middleware::map_response(auth::private_response)))
-        .route("/api/v2/writes/{id}/approve",post(writes::approve))
+        .route("/api/events", get(sync::events))
+        .route("/api/visibility", post(sync::visibility))
+        .route(
+            "/api/v2/writes/{id}/diff",
+            get(writes::diff).layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route("/api/v2/writes/{id}/resolve", post(writes::resolve))
+        .route("/api/v2/writes/{id}/stop", post(writes::stop))
+        .route("/api/v2/writes/prepare", post(writes::prepare))
+        .route(
+            "/api/v2/writes",
+            post(writes::request)
+                .get(writes::list)
+                .layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route(
+            "/api/v2/writes/{id}",
+            get(writes::get_task).layer(axum::middleware::map_response(auth::private_response)),
+        )
+        .route("/api/v2/writes/{id}/approve", post(writes::approve))
         .route("/api/v1/fleet", get(snapshot))
-        .route("/api/v1/sessions", post(create).layer(axum::extract::DefaultBodyLimit::max((4*uploads::inline_bytes().div_ceil(3)+131072).max(2097152))))
+        .route(
+            "/api/v1/sessions",
+            post(create).layer(axum::extract::DefaultBodyLimit::max(
+                (4 * uploads::inline_bytes().div_ceil(3) + 131072).max(2097152),
+            )),
+        )
         .route("/api/v1/machines/{name}/project", post(inspect))
-        .route("/api/opencode/sessions",get(import::list).layer(axum::Extension(Agent::Opencode)))
-        .route("/api/opencode/import-sessions",post(import::selected).layer(axum::Extension(Agent::Opencode)))
-        .route("/api/codex/sessions",get(import::list).layer(axum::Extension(Agent::Codex)))
-        .route("/api/codex/sync-session",post(import::selected).layer(axum::Extension(Agent::Codex)))
-        .route("/api/pi/sessions",get(import::list).layer(axum::Extension(Agent::Pi)))
-        .route("/api/pi/import-sessions",post(import::selected).layer(axum::Extension(Agent::Pi)))
-        .route("/api/claude/sessions",get(import::list).layer(axum::Extension(Agent::Claude)))
-        .route("/api/claude/import-sessions",post(import::selected).layer(axum::Extension(Agent::Claude)))
-        .route("/api/v1/runner/import", post(import::ingest))
-        .route("/api/v1/runner/import-desktop",post(import::ingest))
-        .route("/api/v1/runner/import-tools",post(import::ingest))
-        .route("/api/v1/runner/import-images",post(import::ingest))
-        .route("/api/v1/runner/import-workspace", post(import::ingest))
-        .route("/api/v1/runner", get(machine::status))
+        .route(
+            "/api/opencode/sessions",
+            get(import::list).layer(axum::Extension(Agent::Opencode)),
+        )
+        .route(
+            "/api/opencode/import-sessions",
+            post(import::selected).layer(axum::Extension(Agent::Opencode)),
+        )
+        .route(
+            "/api/codex/sessions",
+            get(import::list).layer(axum::Extension(Agent::Codex)),
+        )
+        .route(
+            "/api/codex/sync-session",
+            post(import::selected).layer(axum::Extension(Agent::Codex)),
+        )
+        .route(
+            "/api/pi/sessions",
+            get(import::list).layer(axum::Extension(Agent::Pi)),
+        )
+        .route(
+            "/api/pi/import-sessions",
+            post(import::selected).layer(axum::Extension(Agent::Pi)),
+        )
+        .route(
+            "/api/claude/sessions",
+            get(import::list).layer(axum::Extension(Agent::Claude)),
+        )
+        .route(
+            "/api/claude/import-sessions",
+            post(import::selected).layer(axum::Extension(Agent::Claude)),
+        )
         .route("/api/v1/codex", post(machine::codex_start))
         .route("/api/v1/codex/resume", get(control::codex_resume))
-        .route("/api/v1/runner/sessions/{id}/stop", post(machine::stop))
         .route("/api/v1/sessions/{id}/steer", post(steer::submit))
-        .route("/api/v1/poll", post(poll))
+        .with_state(registry.clone());
+    let app = team::mount(app, &registry, port, &owner_hub, exclusive)?
+        .merge(machines)
         .layer(axum::Extension(web_push::Push::configured(&owner_hub)?))
-        .layer(axum::Extension(telegram::Sender::configured(owner_hub.clone())?))
+        .layer(axum::Extension(telegram::Sender::configured(
+            owner_hub.clone(),
+        )?))
         .layer(axum::Extension(devices::Relay::configured(hub_id)?))
         .layer(axum::Extension(hub_id))
-        .with_state(Arc::new(registry))
-        .merge(team_routes)
         .fallback_service(ServeDir::new("web"));
     if env::var("FUNFLEET_GITHUB_RECHECK").as_deref() == Ok("1")
         && env::var_os("FUNFLEET_GITHUB_KEY").is_some()

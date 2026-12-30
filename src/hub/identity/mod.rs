@@ -4,13 +4,106 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::hmac;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) fn casdoor_only() -> Result<bool, Error> {
+    match std::env::var("FUNFLEET_LOGIN") {
+        Ok(mode) if mode == "casdoor" => Ok(true),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => Err("unknown FUNFLEET_LOGIN".into()),
+    }
+}
+
+/// A token identifies one local user. The default workspace and membership
+/// are initialized before login and never recreated on subsequent sign-ins.
+pub(super) struct Account {
+    pub(super) id: String,
+    pub(super) enabled: bool,
+    pub(super) store: Option<Arc<team::Store>>,
+}
+impl Account {
+    pub(super) fn load(db: &Connection, unified: bool) -> Result<Self, Error> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS console_account(
+            slot INTEGER PRIMARY KEY CHECK(slot=1), user TEXT NOT NULL UNIQUE);",
+        )?;
+        let prior: Option<String> = db
+            .query_row("SELECT user FROM console_account WHERE slot=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let fresh = prior.is_none();
+        let id = prior.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let tx = db.unchecked_transaction()?;
+        if fresh {
+            tx.execute("INSERT INTO console_account VALUES(1,?1)", [&id])?;
+        }
+        let store = if unified {
+            Some(team::database()?)
+        } else {
+            None
+        };
+        let enabled = match &store {
+            Some(store) => {
+                let directory = store.db.lock().map_err(|_| "locked directory")?;
+                let directory_tx = directory.unchecked_transaction()?;
+                let enabled = Self::provision(&directory_tx, &id, fresh)?;
+                directory_tx.commit()?;
+                enabled
+            }
+            None => {
+                // Isolated legacy namespaces must never claim a shared team's resources.
+                tx.execute_batch(include_str!("schema.sql"))?;
+                Self::provision(&tx, &id, fresh)?
+            }
+        };
+        tx.commit()?;
+        Ok(Self { id, enabled, store })
+    }
+    fn provision(tx: &Connection, id: &str, fresh: bool) -> Result<bool, Error> {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS console_grants(
+            space TEXT PRIMARY KEY REFERENCES spaces(id),user TEXT NOT NULL REFERENCES users(id));",
+        )?;
+        if fresh
+            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            tx.execute("INSERT INTO users(id,name) VALUES(?1,'Owner')", [id])?;
+            tx.execute(
+                "INSERT INTO space_members VALUES('default',?1,'owner')",
+                [id],
+            )?;
+            tx.execute("INSERT INTO console_grants VALUES('default',?1)", [id])?;
+        }
+        // Fail closed on a mismatched workspace backup. Never grant access to
+        // an existing admin merely because they own a team.
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("console and team databases do not match".into());
+        }
+        let enabled = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users u JOIN space_members m ON m.user=u.id
+          JOIN console_grants g ON g.user=m.user AND g.space=m.space
+          WHERE u.id=?1 AND u.enabled AND m.space='default' AND m.role='owner')",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(enabled)
+    }
+}
+
 const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 const LIFE: u64 = 4 * 3600;
 pub(super) type LoginResult = Result<axum::response::Response, StatusCode>;
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
-    uid: u64,
+    uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
     ns: String,
     iat: u64,
     exp: u64,
@@ -69,7 +162,7 @@ pub(super) async fn exchange(
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        return issue(hub, json!({"id":1,"firstName":"Paired device"}));
+        return issue(hub, json!({"firstName":"Paired device"}));
     }
     if let Some(session) = login.passkey_session {
         if login.access_token.is_some() || login.cloudflare.is_some() || login.init_data.is_some() {
@@ -95,7 +188,7 @@ pub(super) async fn exchange(
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    issue_session(hub, json!({"id":1,"firstName":"Web User"}), None, deadline)
+    issue_session(hub, json!({"firstName":"Web User"}), None, deadline)
 }
 
 pub(super) fn issue(hub: &Hub, user: Value) -> LoginResult {
@@ -119,13 +212,32 @@ pub(super) fn session_body(
     session: Option<&str>,
     deadline: Option<u64>,
 ) -> Result<Value, StatusCode> {
+    let token = signed_token(hub, None, deadline)?;
+    let mut reply = json!({"token":token,"user":user});
+    reply["user"]["id"] = json!(hub.account.id);
+    reply["space"] = json!("default");
+    if let Some(value) = session {
+        reply["passkeySession"] = json!(value);
+    }
+    Ok(reply)
+}
+
+pub(super) fn signed_token(
+    hub: &Hub,
+    session: Option<String>,
+    deadline: Option<u64>,
+) -> Result<String, StatusCode> {
+    if !hub.account.enabled {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let iat = now().ok_or(INTERNAL)?;
     let exp = deadline.unwrap_or(u64::MAX).min(iat + LIFE);
     if exp <= iat {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let claims = Claims {
-        uid: 1,
+        uid: hub.account.id.clone(),
+        session,
         ns: hub.namespace.clone(),
         iat,
         exp,
@@ -133,11 +245,7 @@ pub(super) fn session_body(
     let payload = B64.encode(serde_json::to_vec(&claims).map_err(|_| INTERNAL)?);
     let input = format!("{HEADER}.{payload}");
     let signature = B64.encode(hmac::sign(&hub.signer, input.as_bytes()).as_ref());
-    let mut reply = json!({"token":format!("{input}.{signature}"),"user":user});
-    if let Some(value) = session {
-        reply["passkeySession"] = json!(value);
-    }
-    Ok(reply)
+    Ok(format!("{input}.{signature}"))
 }
 
 fn claims(token: &str) -> Option<Claims> {
@@ -172,21 +280,54 @@ pub(super) fn verify(hub: &Hub, token: &str) -> bool {
     let (Some(c), Some(now)) = (claims(token), now()) else {
         return false;
     };
-    c.uid == 1 && c.ns == hub.namespace && c.iat <= now && now < c.exp && c.exp - c.iat <= LIFE
+    c.uid == hub.account.id
+        && c.ns == hub.namespace
+        && c.iat <= now
+        && now < c.exp
+        && c.exp - c.iat <= LIFE
 }
 
 pub(super) fn stream_expiry(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     h: &HeaderMap,
 ) -> Result<impl Future<Output = ()> + use<>, StatusCode> {
     hub.authorize(h)?;
     let token = credential(h)?;
-    let exp = if token == hub.token {
-        None
+    let (exp, session) = if token == hub.token {
+        (None, None)
     } else {
-        Some(claims(token).ok_or(StatusCode::UNAUTHORIZED)?.exp)
+        let c = claims(token).ok_or(StatusCode::UNAUTHORIZED)?;
+        (Some(c.exp), c.session)
     };
-    Ok(wait_for_expiry(exp))
+    let hub = hub.clone();
+    Ok(async move {
+        let Some(session) = session else {
+            return wait_for_expiry(exp).await;
+        };
+        // An open browser stream must also stop after logout or suspension.
+        let revoked = async move {
+            loop {
+                let active = hub
+                    .account
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.db.lock().ok())
+                    .and_then(|db| {
+                        db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM login_sessions s JOIN users u ON u.id=s.user
+                     JOIN space_members m ON m.user=u.id AND m.space='default'
+                     JOIN console_grants g ON g.user=m.user AND g.space=m.space
+                     WHERE s.id=?1 AND s.revoked IS NULL AND s.expires>unixepoch() AND u.enabled AND m.role='owner')",
+                     [&session],|r|r.get::<_,bool>(0)).ok()
+                    });
+                if active != Some(true) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! { _=wait_for_expiry(exp)=>(), _=revoked=>() }
+    })
 }
 
 async fn wait_for_expiry(exp: Option<u64>) {

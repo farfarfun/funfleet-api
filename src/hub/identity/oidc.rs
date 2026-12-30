@@ -7,6 +7,10 @@ use openidconnect::{
 };
 use std::str::FromStr;
 
+#[path = "console.rs"]
+mod console;
+pub(super) use console::{needs_binding, protect};
+
 const CASDOOR: &str = "https://id.farfarfun.com";
 const CALLBACK: &str = "/api/v2/auth/oidc/callback";
 const LIFE: i64 = 900;
@@ -85,6 +89,11 @@ async fn start(
     Json(input): Json<Start>,
 ) -> Res<Response> {
     team.same_origin(&h)?;
+    if let Some(hub) = &team.console {
+        if input.bootstrap.is_some() != needs_binding(&team, hub)? {
+            return Err(FORBIDDEN);
+        }
+    }
     let device = input.device.unwrap_or_else(|| "Web".into());
     if !valid_name(&device, 96) || (input.invite.is_some() && input.bootstrap.is_some()) {
         return Err(BAD);
@@ -255,6 +264,10 @@ impl Team {
     pub(super) async fn check_upstream(&self, a: &Actor, path: &str) -> Res<()> {
         let audit_read = path.starts_with("/api/v2/audit");
         let sensitive = audit_read
+            || (self.console.is_some()
+                && (path == "/api/v1/sessions"
+                    || path.starts_with("/api/v2/writes")
+                    || path.ends_with("/messages")))
             || path == "/api/v2/discussions"
             || path
                 .strip_prefix("/api/v2/conversations/")
@@ -422,7 +435,22 @@ impl Team {
     }
 }
 
-fn enroll(db: &Connection, issuer: &str, identity: &Identity, flow: &Flow, token: &str) -> Res<()> {
+fn enroll(db: &Connection, team: &Team, identity: &Identity, flow: &Flow, token: &str) -> Res<()> {
+    let issuer = &team.oidc.issuer;
+    // Only the independent binding proof may attach an external identity to
+    // the pre-existing account. The unique indexes arbitrate racing callbacks.
+    if let Some(hub) = &team.console
+        && flow.bootstrap
+    {
+        if identity.auth_time < now() - 300 {
+            return Err(FORBIDDEN);
+        }
+        db.execute(
+            "INSERT INTO oidc_subjects(issuer,subject,user) VALUES(?1,?2,?3)",
+            params![issuer, identity.subject, hub.account.id],
+        )
+        .map_err(sql)?;
+    }
     let known: Option<String> = db
         .query_row(
             "SELECT user FROM oidc_subjects WHERE issuer=?1 AND subject=?2",
@@ -456,7 +484,7 @@ fn enroll(db: &Connection, issuer: &str, identity: &Identity, flow: &Flow, token
     {
         return Err(FORBIDDEN);
     }
-    if flow.bootstrap {
+    if flow.bootstrap && team.console.is_none() {
         if identity.auth_time < now() - 300
             || db
                 .execute(
@@ -501,7 +529,9 @@ fn enroll(db: &Connection, issuer: &str, identity: &Identity, flow: &Flow, token
     audit(
         db,
         &a,
-        if flow.bootstrap {
+        if flow.bootstrap && team.console.is_some() {
+            "auth.bind"
+        } else if flow.bootstrap {
             "auth.bootstrap"
         } else {
             "auth.login"
@@ -544,7 +574,7 @@ async fn finish(team: &Team, h: &HeaderMap, q: Callback) -> Res<(String, i64)> {
         if let Some(old) = old {
             db.execute("UPDATE login_sessions SET revoked=unixepoch() WHERE session=?1 AND space IS NULL AND revoked IS NULL",[old]).map_err(sql)?;
         }
-        enroll(db, &team.oidc.issuer, &identity, &flow, &token)
+        enroll(db, team, &identity, &flow, &token)
     })?;
     Ok((token, identity.expires - now()))
 }
@@ -555,7 +585,17 @@ async fn callback(
 ) -> Response {
     let redirect = |url| (StatusCode::FOUND, [("location", url)]).into_response();
     let response = match finish(&team, &h, q).await {
-        Ok((token, life)) => set_cookie(&team, redirect("/?team=1"), "", &token, life),
+        Ok((token, life)) => set_cookie(
+            &team,
+            redirect(if team.console.is_some() {
+                "/"
+            } else {
+                "/?team=1"
+            }),
+            "",
+            &token,
+            life,
+        ),
         Err(UNAVAILABLE) => redirect("/?team=1&error=UNAVAILABLE"),
         Err(FORBIDDEN) => redirect("/?team=1&error=FORBIDDEN"),
         Err(_) => redirect("/?team=1&error=AUTH_REQUIRED"),
@@ -628,7 +668,9 @@ async fn me(State(team): State<Arc<Team>>, a: Actor) -> Reply {
             WHERE s.session=?1",[&a.session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(sql)?;
         let spaces=query(db,"SELECT json_object('id',p.id,'name',p.name,'role',m.role) FROM space_members m
             JOIN spaces p ON p.id=m.space JOIN login_sessions s ON s.user=m.user WHERE s.session=?1 AND (s.space IS NULL OR s.space=m.space) ORDER BY p.id",[&a.session])?;
-        Ok(Json(json!({"id":a.user,"name":name,"space":a.space,"role":a.role,"spaces":spaces,"session":session,"expires_at":expires,"server_time":now()})))
+        let mut result=json!({"id":a.user,"name":name,"space":a.space,"role":a.role,"spaces":spaces,"session":session,"expires_at":expires,"server_time":now()});
+        if let Some(hub)=&team.console {result["console"]=json!(console::allowed(db,hub,&a)?);}
+        Ok(Json(result))
     })
 }
 async fn devices(State(team): State<Arc<Team>>, a: Actor) -> Reply {
