@@ -16,6 +16,7 @@ mod model_policy;
 mod oidc;
 mod operations;
 mod projects;
+mod refresh;
 mod tasks;
 
 type Res<T> = Result<T, StatusCode>;
@@ -80,7 +81,7 @@ struct Team {
     client: reqwest::Client,
     oidc: oidc::Config,
     legacy: Vec<legacy::Grant>,
-    changes: tokio::sync::watch::Sender<u64>,
+    changes: refresh::Changes,
     generation: String,
 }
 
@@ -142,7 +143,7 @@ impl FromRequestParts<Arc<Team>> for Actor {
             .map(|v| v.to_str().map_err(|_| BAD))
             .transpose()?;
         let actor = {
-            let db = team.db.lock().map_err(|_| INTERNAL)?;
+            let db = team.lock()?;
             let expected = h
                 .get("x-funfleet-session")
                 .map(|v| v.to_str().map_err(|_| INVALID))
@@ -301,7 +302,16 @@ impl Team {
         }
     }
     fn system<T>(&self, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
-        let mut db = self.db.lock().map_err(|_| INTERNAL)?;
+        self.transaction(None, f)
+    }
+    fn lock(&self) -> Res<std::sync::MutexGuard<'_, Connection>> {
+        let start = std::time::Instant::now();
+        let db = self.db.lock().map_err(|_| INTERNAL)?;
+        self.monitor.lock_acquired(start);
+        Ok(db)
+    }
+    fn transaction<T>(&self, space: Option<&str>, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+        let mut db = self.lock()?;
         agents::expire(self, &db)?;
         let before = db.total_changes();
         let start = std::time::Instant::now();
@@ -313,7 +323,7 @@ impl Team {
         })();
         if result.is_ok() && db.total_changes() != before {
             self.monitor.write(start, false);
-            self.changes.send_modify(|n| *n = n.wrapping_add(1));
+            self.changes.notify(space);
         } else if result
             .as_ref()
             .is_err_and(|status| status.is_server_error())
@@ -323,7 +333,15 @@ impl Team {
         result
     }
     fn tx<T>(&self, a: &Actor, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
-        self.system(|db| {
+        self.authorized_tx(a, None, f)
+    }
+    fn authorized_tx<T>(
+        &self,
+        a: &Actor,
+        space: Option<&str>,
+        f: impl FnOnce(&Connection) -> Res<T>,
+    ) -> Res<T> {
+        self.transaction(space, |db| {
             if &active_device(db, &a.space, &a.user, &a.session)? != a {
                 return Err(INVALID);
             }
@@ -331,7 +349,7 @@ impl Team {
         })
     }
     fn read<T>(&self, a: &Actor, f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
-        let db = self.db.lock().map_err(|_| INTERNAL)?;
+        let db = self.lock()?;
         agents::expire(self, &db)?;
         if &active_device(&db, &a.space, &a.user, &a.session)? != a {
             return Err(INVALID);
@@ -340,7 +358,7 @@ impl Team {
     }
 }
 async fn events(State(team): State<Arc<Team>>, a: Actor) -> Res<impl IntoResponse> {
-    let mut rx = team.changes.subscribe();
+    let mut rx = team.changes.subscribe(&a.space);
     rx.mark_changed();
     let s = futures_util::stream::unfold((team, a, rx), |(team, a, mut rx)| async move {
         loop {
@@ -520,7 +538,7 @@ pub(super) fn mount(
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .build()?,
-        changes: tokio::sync::watch::channel(0).0,
+        changes: refresh::Changes::default(),
         generation: id(),
     });
     let app = if exclusive {

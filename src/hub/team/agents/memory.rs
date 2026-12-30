@@ -372,7 +372,7 @@ pub(in crate::hub::team) fn expire(team: &Team, db: &Connection) -> Res<()> {
         audit(&tx, &system, "memory.expire", &key)?;
     }
     tx.commit().map_err(sql)?;
-    team.changes.send_modify(|n| *n = n.wrapping_add(1));
+    team.changes.notify(None);
     Ok(())
 }
 

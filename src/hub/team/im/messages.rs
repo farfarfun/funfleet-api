@@ -444,7 +444,7 @@ async fn send(
     Path(r): Path<String>,
     Json(m): Json<Message>,
 ) -> Reply {
-    team.tx(&a, |db| {
+    team.authorized_tx(&a, Some(&a.space), |db| {
         // The message endpoint is shared with Web. Restrict the fields too,
         // including references to files the same user uploaded on Web.
         if (!m.attachments.is_empty()
@@ -720,7 +720,7 @@ async fn receipt(
     Path(r): Path<String>,
     Json(p): Json<Receipt>,
 ) -> Reply {
-    team.tx(&a, |db| {
+    team.authorized_tx(&a, Some(&a.space), |db| {
         let acc = access(db, &a, &r)?;
         if p.generation != acc.generation {
             return Err(STALE);
