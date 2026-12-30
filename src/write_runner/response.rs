@@ -58,10 +58,15 @@ pub(super) fn team_stream(bytes: &[u8]) -> Option<Vec<u8>> {
         if data.trim() == "[DONE]" && completed.is_some() {
             continue;
         }
+        let event: Value = serde_json::from_str(data).ok()?;
+        // Some Responses gateways attach metadata before or after the final
+        // frame. It is never a result, tool invocation or source of usage.
+        if event["type"] == "response.metadata" {
+            continue;
+        }
         if completed.is_some() {
             return None;
         }
-        let event: Value = serde_json::from_str(data).ok()?;
         match event["type"].as_str()? {
             "response.created"
             | "response.queued"
@@ -149,6 +154,21 @@ mod tests {
         assert!(output.contains("评审"));
         assert!(!output.contains("private"));
         assert_eq!(output.matches("data: ").count(), 3);
+    }
+
+    #[test]
+    fn strips_gateway_metadata_without_changing_the_completion_contract() {
+        let metadata = frame(json!({"type":"response.metadata","extra":"private"}));
+        let done = frame(completed());
+        let expected = team_stream(done.as_bytes()).unwrap();
+        let source = format!("{metadata}{done}{metadata}data: [DONE]\n\n");
+        assert_eq!(team_stream(source.as_bytes()).unwrap(), expected);
+        assert!(team_stream(metadata.as_bytes()).is_none());
+        assert!(team_stream(format!("{done}{metadata}{done}").as_bytes()).is_none());
+        let tool =
+            frame(json!({"type":"response.output_item.added","item":{"type":"function_call"}}));
+        assert!(team_stream(format!("{metadata}{tool}{done}").as_bytes()).is_none());
+        assert!(team_stream(format!("{done}{metadata}{tool}").as_bytes()).is_none());
     }
 
     #[test]
