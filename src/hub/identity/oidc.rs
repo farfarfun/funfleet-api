@@ -314,7 +314,10 @@ impl Team {
         match self.user_info(&access, &subject).await {
             // A read of the audit dashboard must not trigger a new SSE refresh.
             Ok(Some(_)) if audit_read => Ok(()),
-            Ok(Some(_)) => self.tx(a, |db| {
+            // This cache lives in the connection's TEMP database. Revalidate
+            // the device after the network round trip without notifying every
+            // SSE subscriber or counting a business write for a cache update.
+            Ok(Some(_)) => self.read(a, |db| {
                 db.execute(
                     "UPDATE upstream_tokens SET checked=unixepoch() WHERE session=?1",
                     [&a.session],

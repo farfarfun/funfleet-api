@@ -184,7 +184,9 @@ impl FromRequestParts<Arc<Team>> for Actor {
             return Err(FORBIDDEN);
         }
         if browser
-            && (parts.method != axum::http::Method::GET || route.starts_with("/api/v2/audit"))
+            && (parts.method != axum::http::Method::GET
+                || route.starts_with("/api/v2/audit")
+                || (team.console.is_some() && route == "/api/v2/me"))
             && route != "/api/v2/auth/logout"
         {
             team.check_upstream(&actor, route).await?;
